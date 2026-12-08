@@ -1,0 +1,123 @@
+name: Build Windows installers
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Install Tesseract (reads scanned documents) and Inno Setup
+        run: |
+          choco install tesseract -y --no-progress
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+
+      - name: Build CasebookServer.exe
+        run: >
+          pyinstaller --noconfirm --noconsole --name CasebookServer
+          --icon packaging/casebook.ico
+          --add-data "static;static"
+          --collect-submodules uvicorn
+          --collect-all pypdfium2 --collect-all pypdfium2_raw
+          --collect-data reportlab --collect-data tzdata
+          --hidden-import win32com.client --hidden-import pythoncom
+          --collect-all faster_whisper --collect-all ctranslate2 --collect-all av
+          --collect-all tokenizers --collect-submodules huggingface_hub
+          casebook_server.py
+
+      - name: Bundle Tesseract
+        run: Copy-Item "C:\Program Files\Tesseract-OCR" "dist\CasebookServer\tesseract" -Recurse
+
+      - name: Smoke test the server
+        shell: pwsh
+        run: |
+          $env:CASEBOOK_HOME = "$env:RUNNER_TEMP\cbhome"
+          $env:CASEBOOK_NO_BACKUP = "1"
+          $p = Start-Process -FilePath "dist\CasebookServer\CasebookServer.exe" -PassThru
+          $ok = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep 2
+            try {
+              $r = Invoke-RestMethod -SkipCertificateCheck "https://localhost:8765/api/setup-needed"
+              if ($r.needed -eq $true) { $ok = $true; break }
+            } catch {}
+          }
+          $page = Invoke-WebRequest -SkipCertificateCheck "https://localhost:8765/"
+          Stop-Process -Id $p.Id -Force
+          if (Test-Path "$env:CASEBOOK_HOME\server.log") { Get-Content "$env:CASEBOOK_HOME\server.log" }
+          if (-not $ok) { throw "Server did not start" }
+          if ($page.Content -notmatch "Vellum") { throw "Front page missing" }
+          if (-not (Test-Path "dist\CasebookServer\tesseract\tesseract.exe")) { throw "Tesseract missing" }
+          Write-Host "Server started and answered over HTTPS"
+
+      - name: Test voice notes in the packaged app
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          Write-Host "$(Get-Date -Format T) making a spoken test file"
+          Add-Type -AssemblyName System.Speech
+          $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+          $wav = "$env:RUNNER_TEMP\note.wav"
+          $s.SetOutputToWaveFile($wav)
+          $s.Speak("Hello, this is a test voice note about the client's asylum appeal hearing next week.")
+          $s.Dispose()
+          Write-Host "$(Get-Date -Format T) wav: $((Get-Item $wav).Length) bytes"
+          $env:CASEBOOK_HOME = "$env:RUNNER_TEMP\cbhome"
+          $env:CASEBOOK_WHISPER_MODEL = "tiny"
+          $env:CASEBOOK_MODELS = "$env:RUNNER_TEMP\models"
+          Write-Host "$(Get-Date -Format T) plain Python check"
+          python -c "import os,sys; from app import voice; t,i=voice._run(sys.argv[1],'transcribe'); print(i.language, t)" $wav
+          Write-Host "$(Get-Date -Format T) packaged app check"
+          $out = "$env:RUNNER_TEMP\note.txt"
+          $p = Start-Process -FilePath "dist\CasebookServer\CasebookServer.exe" -ArgumentList "--selftest-voice", "`"$wav`"", "`"$out`"" -PassThru
+          if (-not $p.WaitForExit(480000)) { Stop-Process -Id $p.Id -Force; Write-Host "timed out" }
+          if (Test-Path "$env:CASEBOOK_HOME\server.log") { Get-Content "$env:CASEBOOK_HOME\server.log" -Tail 40 }
+          if (-not (Test-Path $out)) { throw "Voice test produced nothing (exit $($p.ExitCode))" }
+          $t = Get-Content $out -Raw
+          Write-Host $t
+          if ($t -notmatch "(?i)voice note|asylum|appeal") { throw "Transcript doesn't match" }
+
+      - name: Build installers
+        shell: pwsh
+        run: |
+          $env:CASEBOOK_VERSION = "0.1.${{ github.run_number }}"
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" packaging\server.iss
+          if ($LASTEXITCODE) { throw "server installer failed" }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" packaging\client.iss
+          if ($LASTEXITCODE) { throw "client installer failed" }
+          # Vellum-named copies for people; the old names stay for the updater already installed on office PCs
+          Copy-Item dist-installers\Casebook-Main-PC-Setup.exe dist-installers\Vellum-Main-PC-Setup.exe
+          Copy-Item dist-installers\Casebook-App-Setup.exe dist-installers\Vellum-App-Setup.exe
+          Get-ChildItem dist-installers
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Vellum-installers
+          path: dist-installers/*.exe
+          retention-days: 30
+
+      - name: Publish as the "latest" download
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag 2>$null
+          $global:LASTEXITCODE = 0
+          gh release create latest (Get-ChildItem dist-installers\*.exe).FullName --title "Vellum 0.1.${{ github.run_number }}" --notes "Test build from ${{ github.sha }}. Use made-up data only." --prerelease --target ${{ github.sha }}

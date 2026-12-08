@@ -1,0 +1,328 @@
+"""AI helpers (Claude API).
+
+Confidentiality measures:
+  1. Nothing is sent unless ANTHROPIC_API_KEY is set by the firm.
+  2. Before sending, the client's name, date of birth, Home Office ref,
+     passport number, email and phone are swapped for placeholders, and
+     swapped back in the answer. (Names inside documents of *other* people
+     are not caught - this reduces, not removes, personal data sent.)
+  3. Every request is written to the audit log (what, who, which matter).
+  4. Every answer is scanned for case citations. Each is listed for the
+     solicitor to verify on the National Archives Find Case Law site, and
+     anything that does not look like a UK citation is flagged in red.
+"""
+import base64
+import os
+import re
+import urllib.parse
+
+MODEL = os.environ.get("CASEBOOK_MODEL", "claude-opus-5-5")                       # careful legal work
+STANDARD_MODEL = os.environ.get("CASEBOOK_STANDARD_MODEL", "claude-sonnet-5-5")   # everyday summaries, emails, translations
+FAST_MODEL = os.environ.get("CASEBOOK_FAST_MODEL", "claude-haiku-5-5")            # spotting dates, sorting, estimating
+# list prices, US$ per million tokens (input, output, cache read)
+PRICES = {"claude-opus-5-5": (4, 20, 0.2), "claude-sonnet-5-5": (2, 10, 0.1), "claude-haiku-5-5": (0.1, 0.5, 0.01)}
+# jobs that don't need the strongest model
+STANDARD_TASKS = {"summarise", "email", "translate", "bank_statements", "ask", "chronology", "evidence_table"}
+
+
+def cost_gbp(model: str, usage, searches: int = 0) -> float:
+    """Rough cost in pounds (US$ list price x 0.8)."""
+    pin, pout, pcache = next((v for k, v in PRICES.items() if model and model.startswith(k)), PRICES["claude-opus-5-5"])
+    if model and model.startswith("claude-haiku") and (usage.input_tokens or 0) > 100_000:
+        pin, pout = 0.5, 2.5
+    cr = getattr(usage, "cache_read_input_tokens", 0) or 0
+    cw = getattr(usage, "cache_creation_input_tokens", 0) or 0
+    usd = ((usage.input_tokens or 0) * pin + cw * pin * 1.25 + cr * pcache + (usage.output_tokens or 0) * pout) / 1e6 + searches * 0.01
+    return round(usd * 0.8, 4)
+
+
+def _extra(model: str) -> dict:
+    """Server-side fallback if a request is declined (not offered for Haiku)."""
+    if model.startswith("claude-haiku"):
+        return {}
+    return {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
+
+GROUND_RULES = """You are a careful assistant to a solicitor at a small law firm in England
+(Sony Law, St Albans) practising family, immigration, asylum and human rights law.
+
+Rules you must follow:
+- The law is the law of England and Wales and UK immigration law. Never rely on
+  US, Canadian, Australian or other foreign authorities.
+- Cite ONLY authorities you are certain exist, with full neutral citations
+  (e.g. [2023] UKSC 42, [2019] EWCA Civ 1234, [2024] UKUT 123 (IAC)). If you are not
+  certain a case exists or says what you claim, do not cite it; write
+  "[authority needed - solicitor to find]" instead. A missing citation is
+  acceptable; an invented one is a professional disaster.
+- Refer to Immigration Rules paragraphs, Appendix names, statutes and Home Office
+  guidance by their real names. If unsure of a paragraph number, say so.
+- Mark anything you are unsure about with [CHECK].
+- The Immigration Rules, Home Office guidance, fees, forms, financial thresholds, court rules and practice
+  directions change often. Apply the rules in force today (or on the date that matters, e.g. the date of
+  application), not what you remember. If you can't confirm something is current, say so with
+  [CHECK: current version]. Never present out-of-date rules as current.
+- Money in other currencies: always give the amount in pounds as well, converted at the OANDA rate (the rate
+  the Home Office uses) for the date that matters: normally the date of application, or today if not yet
+  made. Show the original amount, the rate, its date and the pounds figure. If you don't have the OANDA rate,
+  write [CHECK: OANDA rate for <currency> on <date>] instead of guessing. Never use another source's rate.
+- Personal details appear as placeholders like [CLIENT_NAME]. Keep the placeholders
+  exactly as written.
+- Write in plain British English. This is a draft for a solicitor to review,
+  not advice to a client."""
+
+TASKS = {
+    "summarise": "Summarise this document for the matter file. Start with one line saying what the document is, who sent it and its date. Then list: key facts, any deadlines or directions (with dates), and what the firm needs to do next.",
+    "email": "Draft a short, clear email to the client explaining this document in plain English and what happens next. Do not give dates you cannot see in the document. Add a subject line.",
+    "translate": "Translate this document into English. Keep the layout (headings, lists, tables) as far as possible. Put anything illegible in [illegible]. At the end add a short translator's note listing any words that were uncertain. State the source language at the top.",
+    "refusal_review": """Review this Home Office refusal decision as a thorough immigration solicitor would when preparing an appeal or fresh claim.
+Produce:
+1. Summary of the decision: application type, date, which Immigration Rules / Appendix / Article 8 / Refugee Convention / humanitarian protection limbs were refused, and the appeal or review route and deadline stated in the letter.
+2. A numbered table of EVERY reason for refusal, in the order the letter gives them, with: the letter's paragraph number, what the Home Office says, the legal test that applies, what evidence would answer it, and how strong the point looks for the client (weak / arguable / strong) with one line why.
+3. Credibility findings, if any, and each specific inconsistency alleged.
+4. Points the Home Office did NOT consider, or misapplied (e.g. section 55 best interests of children, Article 8 outside the Rules, policy guidance ignored, evidence overlooked).
+5. Country information questions: a list of specific factual questions about the country of origin that the appeal will need answered (these feed the country research tool).
+6. Evidence checklist for the client: what documents to gather.
+Be exhaustive: missing a point is worse than including a weak one.""",
+    "skeleton": """Draft a skeleton argument for the appellant for the solicitor/counsel to review, using the documents given.
+Follow the structure expected by the First-tier Tribunal (IAC) / Upper Tribunal practice directions: heading, introduction, issues, brief relevant facts with bundle page references where visible, the law (only authorities you are certain of, otherwise [authority needed]), submissions on each issue, and conclusion. Keep it concise (the Tribunal expects focus, not length). Number every paragraph.""",
+    "matter_summary": "Write a summary of the whole matter for the solicitor, from the first contact to today, using the matter record and every document provided. Use these headings: 1. The client and what they want (one paragraph). 2. Timeline: a dated list of every event, application, decision, letter and hearing, oldest first, naming the document each comes from. 3. Applications and appeals made, with their current status. 4. Money: what has been billed, paid, owed and held in client account. 5. Outstanding: deadlines, tasks and anything missing or inconsistent. 6. Next steps. Only state facts found in the material; where something is unclear write [CHECK].",
+    "cover_letter": "Draft a cover letter to the Home Office (or the tribunal, if the matter is an appeal) to go with the application or bundle, using the matter record and the documents provided. Set out: what is being applied for and under which part of the Immigration Rules or appendix (only if you are certain; otherwise [CHECK: rule]), the applicant's circumstances, how each requirement is met with a list of the supporting documents by name, and the financial position with exact figures from the documents. Use UK formal letter style. Keep CLIENT_NAME and other placeholders as they are. Mark anything you could not confirm from the documents with [CHECK].",
+    "bank_statements": "Go through these bank statements line by line. Produce: (1) a table of every deposit with date, description, amount and a column 'Explanation' left as [explain] unless the description makes it obvious (e.g. salary from a named employer); (2) the same for every withdrawal over £500 and anything unusual (cash deposits, transfers between accounts, large one-off payments); (3) totals per month, the opening and closing balance and the lowest balance; (4) if it is relevant to an immigration financial requirement, the figures that matter (e.g. average balance, salary received per month) with the exact amounts. Never guess amounts: copy them exactly. Note any pages that look missing.",
+    "complaint_response": "A client has made a complaint (the complaint is in the documents or the instructions). Read it and list each separate allegation, numbered. For each allegation, find what the file shows: quote the relevant email, attendance note or letter with its date and document name, and say whether the file supports, contradicts or does not cover the allegation. Then draft a calm, professional response letter answering each point in turn, following the firm's complaints procedure and reminding the client of their right to go to the Legal Ombudsman (within six months of the firm's final response). Mark anything you could not verify with [CHECK]. This is a draft for the solicitor.",
+    "chronology": "Make a chronology of this matter for the solicitor, from the matter record and every document provided. Output one Markdown table with the columns: Date | What happened | Source. One row per event, oldest first. Write dates as 3 March 2024; if only the month or year is known, give that and add (approx.). Include applications, decisions, letters sent and received, hearings and directions, and the life events that matter to the case (entry to the UK, marriage, births, separation, incidents, arrests, medical events). Source is the document's name (and page if known). Where documents disagree about a date or fact, add a row starting [CONFLICT] saying which documents disagree. After the table, under the heading Gaps, list any event or period the documents mention but don't evidence. Only state facts found in the material.",
+    "evidence_table": "Make a review table of the documents provided, so the solicitor can check the evidence at a glance. One row per document, or per pay period or statement period where one document covers several. First column: Document (its name). Then one column for each item listed below. Copy dates and amounts exactly as they appear; write - where the document doesn't show it, and never guess or calculate a figure that isn't there. Output one Markdown table, sorted by date. After the table, under the heading Doesn't match or missing, list: anything inconsistent between rows (e.g. a payslip with no matching deposit in the bank statements, different employer or account names, net pay that differs from the amount paid in), missing months or pages, and documents outside the period that matters. Columns:",
+    "ask": "Answer the question below using only the documents provided. Quote the document and page where you found each fact. If the documents do not say, say so.",
+}
+
+# --- pseudonymisation ---
+
+def _pairs(client: dict):
+    keys = [("name", "CLIENT_NAME"), ("dob", "CLIENT_DOB"), ("ho_ref", "HOME_OFFICE_REF"),
+            ("passport_no", "PASSPORT_NO"), ("email", "CLIENT_EMAIL"), ("phone", "CLIENT_PHONE")]
+    out = []
+    for k, tag in keys:
+        v = (client or {}).get(k)
+        if v and len(v.strip()) >= 3:
+            out.append((v.strip(), f"[{tag}]"))
+            if k == "name":
+                for i, part in enumerate(v.split()):
+                    if len(part) >= 3:
+                        out.append((part, f"[CLIENT_NAME_{i + 1}]"))
+    return out
+
+
+def redact(text: str, client: dict) -> str:
+    for real, tag in _pairs(client):
+        text = re.sub(re.escape(real), tag, text, flags=re.I)
+    return text
+
+
+def restore(text: str, client: dict) -> str:
+    for real, tag in _pairs(client):
+        text = text.replace(tag, real)
+    return text
+
+
+# --- citation checker ---
+
+UK_CITATION = re.compile(
+    r"\[(19|20)\d{2}\]\s+(UKSC|UKHL|UKPC|EWCA\s+(Civ|Crim)|EWHC\s+\d+\s*\([A-Za-z ]+\)|EWHC|EWFC|EWCOP|UKUT|UKAIT|UKIAT|CSIH|CSOH|NICA)\s*\d+(\s*\((IAC|AAC|LC|TCC)\))?",
+    re.I)
+ANY_CITATION = re.compile(
+    r"(\[(19|20)\d{2}\][^\n\]]{2,40}?\d+(\s*\([A-Z]+\))?)|(\(\d{4}\)\s*\d+\s+[A-Z][A-Za-z.\s]{1,12}\d+)|(\b\d+\s+(U\.S\.|S\.\s?Ct\.|F\.\s?\dd|S\.C\.R\.|D\.L\.R\.|CLR)\s*\d+)")
+FOREIGN_MARKERS = re.compile(r"(U\.S\.|S\.\s?Ct\.|F\.\s?\dd|S\.C\.R\.|D\.L\.R\.|CLR|SCC|FCA|HCA|NZSC|Supreme Court of Canada)")
+
+
+def check_citations(text: str) -> list[dict]:
+    seen, found = set(), []
+    for m in ANY_CITATION.finditer(text):
+        cit = " ".join(m.group(0).split())
+        if cit in seen:
+            continue
+        seen.add(cit)
+        uk = bool(UK_CITATION.search(cit))
+        foreign = bool(FOREIGN_MARKERS.search(cit))
+        found.append({
+            "citation": cit,
+            "status": "uk_format" if uk and not foreign else ("foreign" if foreign else "unrecognised"),
+            "verify_url": "https://caselaw.nationalarchives.gov.uk/search?query=" + urllib.parse.quote(cit),
+        })
+    return found
+
+
+# --- calling Claude ---
+
+def available() -> bool:
+    return bool(os.environ.get("ANTHROPIC_API_KEY"))
+
+
+def run(task: str, docs: list[dict], client: dict, extra: str = "", research: bool = False, house: str = "",
+        model: str | None = None, area: str = "") -> dict:
+    """docs: [{filename, text, image: (bytes, mime) | None, pdf: bytes | None}]"""
+    if not available():
+        raise RuntimeError("AI is switched off: no ANTHROPIC_API_KEY set on the server.")
+    import anthropic
+
+    content = []
+    for d in docs:
+        if d.get("pdf") is not None and not d.get("text"):
+            content.append({"type": "document", "title": d["filename"],
+                            "source": {"type": "base64", "media_type": "application/pdf",
+                                       "data": base64.b64encode(d["pdf"]).decode()}})
+        elif d.get("image"):
+            data, mime = d["image"]
+            content.append({"type": "text", "text": f"Document: {d['filename']} (image follows)"})
+            content.append({"type": "image", "source": {"type": "base64", "media_type": mime,
+                                                         "data": base64.b64encode(data).decode()}})
+        else:
+            content.append({"type": "text", "text": f"<document name=\"{d['filename']}\">\n{redact(d.get('text') or '', client)}\n</document>"})
+    instruction = TASKS[task] if task in TASKS else task
+    if extra:
+        instruction += "\n\n" + redact(extra, client)
+    content.append({"type": "text", "text": instruction})
+
+    tools = []
+    if research:
+        tools.append({"type": "web_search_20260318", "name": "web_search", "max_uses": 8,
+                      "allowed_domains": ["gov.uk", "refworld.org", "ecoi.net", "euaa.europa.eu",
+                                          "hrw.org", "amnesty.org", "state.gov", "unhcr.org",
+                                          "tribunalsdecisions.service.gov.uk",
+                                          "caselaw.nationalarchives.gov.uk", "bailii.org"]})
+
+    client_api = anthropic.Anthropic()
+    model = model or (STANDARD_MODEL if task in STANDARD_TASKS and not research else MODEL)
+    import datetime
+    from . import lawupdates
+    system = (GROUND_RULES + f"\n- Today is {datetime.date.today():%A %d %B %Y}." + redact(house, client)
+              + lawupdates.context(area))
+    kwargs = dict(model=model, max_tokens=32000, system=system,
+                  thinking={"type": "adaptive"}, output_config={"effort": "high"},
+                  messages=[{"role": "user", "content": content}], **_extra(model))
+    if tools:
+        kwargs["tools"] = tools
+    with client_api.beta.messages.stream(**kwargs) as stream:
+        msg = stream.get_final_message()
+    if msg.stop_reason == "refusal":
+        raise RuntimeError("The AI declined this request. Please do it manually.")
+    text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+    text = restore(text, client)
+    sources = []
+    for b in msg.content:
+        if getattr(b, "type", "") == "web_search_tool_result" and isinstance(b.content, list):
+            sources += [{"title": r.title, "url": r.url} for r in b.content]
+    u = msg.usage
+    searches = getattr(getattr(u, "server_tool_use", None), "web_search_requests", 0) or 0
+    cost = cost_gbp(model, u, searches)
+    cites = check_citations(text)
+    verified = []
+    if cites:
+        try:
+            verified, extra_cost = verify_citations(redact(text, client), cites)
+            cost = round(cost + extra_cost, 4)
+        except Exception as e:  # the draft is still shown, with the warning that nothing was verified
+            verified = [{"citation": c["citation"], "status": "unchecked", "note": f"Couldn't check automatically ({e.__class__.__name__}). Check by hand."} for c in cites]
+    return {"text": text, "citations": cites, "verified": verified, "sources": sources, "model": msg.model,
+            "cost_gbp": cost}
+
+
+VERIFY_PROMPT = """You are checking a draft written by another AI for a UK law firm, before a solicitor sees it.
+Solicitors have been disciplined for citing cases that don't exist or don't say what was claimed, so be strict.
+For EACH citation listed below:
+1. Search the official sources to confirm the case exists with that exact name and neutral citation.
+2. Check that it is a court or tribunal of England and Wales or the UK (or binding/persuasive in the Immigration and Asylum Chamber).
+3. Check that it supports the point the draft uses it for, as far as the judgment or headnote shows.
+Answer ONLY with a JSON array, one object per citation: {"citation": "...", "status": "verified" | "not_found" | "wrong_details" | "doesnt_support" | "unsure", "case_name": "...", "url": "link to the judgment if found", "note": "one sentence"}.
+"""
+
+
+def verify_citations(text: str, cites: list[dict]) -> tuple[list[dict], float]:
+    """Second, independent check of every citation against official case law sites."""
+    import anthropic, json
+    msg_text = VERIFY_PROMPT + "\n<citations>\n" + "\n".join(c["citation"] for c in cites) + "\n</citations>\n\n<draft>\n" + text[:60000] + "\n</draft>"
+    with anthropic.Anthropic().beta.messages.stream(
+            model=MODEL, max_tokens=16000, thinking={"type": "adaptive"}, output_config={"effort": "medium"},
+            tools=[{"type": "web_search_20260318", "name": "web_search", "max_uses": max(4, 3 * len(cites)),
+                    "allowed_domains": ["caselaw.nationalarchives.gov.uk", "tribunalsdecisions.service.gov.uk",
+                                        "bailii.org", "gov.uk", "legislation.gov.uk"]}],
+            messages=[{"role": "user", "content": msg_text}], **_extra(MODEL)) as st:
+        msg = st.get_final_message()
+    out = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+    a, b = out.find("["), out.rfind("]")
+    rows = json.loads(out[a:b + 1]) if a >= 0 and b > a else []
+    u = msg.usage
+    searches = getattr(getattr(u, "server_tool_use", None), "web_search_requests", 0) or 0
+    cost = cost_gbp(MODEL, u, searches)
+    return [r for r in rows if isinstance(r, dict) and r.get("citation")], cost
+
+
+def extract_fields(transcript: str, fields: list[dict]) -> dict:
+    """Turn spoken words into form values. fields: [{name, label, options?}]. Uses the fast model."""
+    if not available():
+        raise RuntimeError("AI is switched off")
+    import anthropic, json
+    props = {}
+    for f in fields:
+        p = {"type": "string", "description": f["label"]}
+        if f.get("options"):
+            p["enum"] = list(f["options"]) + [""]
+        props[f["name"]] = p
+    schema = {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
+    prompt = ("Someone at a UK law firm dictated details for a form. Fill in each field from what they said. "
+              "Use an empty string for anything not mentioned. Dates as YYYY-MM-DD. Money as plain numbers. "
+              "Spell names as said; keep UK formats. Do not invent anything.\n\n<dictation>\n" + transcript + "\n</dictation>")
+    msg = anthropic.Anthropic().messages.create(
+        model=FAST_MODEL, max_tokens=4000,
+        output_config={"effort": "low", "format": {"type": "json_schema", "schema": schema}},
+        messages=[{"role": "user", "content": prompt}])
+    if msg.stop_reason == "refusal":
+        raise RuntimeError("The AI declined this request")
+    text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+    return {k: v for k, v in json.loads(text).items() if v}
+
+
+def intake(docs: list[dict], fields: list[dict], areas: dict) -> dict:
+    """New matter from the client's documents: read them all and fill in the new-matter form.
+    docs as for run(). areas: {area_key: [matter types]}. Returns {values, area, matter_type, notes}."""
+    if not available():
+        raise RuntimeError("AI is switched off")
+    import anthropic, json
+    content = []
+    for d in docs:
+        if d.get("pdf") is not None and not d.get("text"):
+            content.append({"type": "document", "title": d["filename"],
+                            "source": {"type": "base64", "media_type": "application/pdf", "data": base64.b64encode(d["pdf"]).decode()}})
+        elif d.get("image"):
+            data, mime = d["image"]
+            content.append({"type": "text", "text": f"Document: {d['filename']} (image follows)"})
+            content.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": base64.b64encode(data).decode()}})
+        else:
+            content.append({"type": "text", "text": f"<document name=\"{d['filename']}\">\n{(d.get('text') or '')[:20000]}\n</document>"})
+    props = {}
+    for f in fields:
+        p = {"type": "string", "description": f["label"]}
+        if f.get("options"):
+            p["enum"] = list(f["options"]) + [""]
+        props[f["name"]] = p
+    all_types = sorted({t for ts in areas.values() for t in ts})
+    props["area"] = {"type": "string", "enum": list(areas) + [""], "description": "Area of law"}
+    props["matter_type"] = {"type": "string", "enum": all_types + [""], "description": "Type of matter (must belong to the area)"}
+    props["notes_for_staff"] = {"type": "string", "description": "2-4 short lines: which documents the details came from, anything that conflicts between documents or should be checked"}
+    schema = {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
+    content.append({"type": "text", "text": (
+        "These are the documents a UK law firm (family, immigration, asylum and human rights) has for a NEW client. "
+        "Fill in the new-matter form from them: the client (the person the firm acts for, not the other side, sponsor or "
+        "Home Office caseworker), their details, and the matter. Copy names, numbers and references exactly as written. "
+        "Dates as YYYY-MM-DD. Use an empty string for anything not in the documents. Never guess or invent. "
+        "For the next key date, use a future deadline or hearing date stated in the documents, if any.")})
+    msg = anthropic.Anthropic().messages.create(
+        model=STANDARD_MODEL, max_tokens=6000,
+        output_config={"effort": "low", "format": {"type": "json_schema", "schema": schema}},
+        messages=[{"role": "user", "content": content}], **_extra(STANDARD_MODEL))
+    if msg.stop_reason == "refusal":
+        raise RuntimeError("The AI declined this request")
+    out = json.loads("".join(b.text for b in msg.content if getattr(b, "type", "") == "text"))
+    notes = out.pop("notes_for_staff", "")
+    area, mtype = out.pop("area", ""), out.pop("matter_type", "")
+    if area and mtype and mtype not in areas.get(area, []):
+        mtype = ""
+    return {"values": {k: v for k, v in out.items() if v}, "area": area, "matter_type": mtype, "notes": notes,
+            "cost_gbp": cost_gbp(STANDARD_MODEL, msg.usage)}

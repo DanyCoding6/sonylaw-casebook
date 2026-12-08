@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vellum</title>
+<script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+<style>
+  :root { --navy: #0f1b2d; --gold: #c9a24a; --accent: #2557d6; --line: #e3e0d8; --muted: #6b7280; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 "Segoe UI", system-ui, sans-serif; color: #1f2937; background: #f6f5f2; }
+  header { background: var(--navy); color: #fff; padding: 12px 14px; display: flex; gap: 10px; align-items: center; }
+  header b { background: var(--gold); color: var(--navy); width: 26px; height: 26px; border-radius: 6px; display: grid; place-items: center; font-family: Georgia, serif; }
+  main { padding: 14px; }
+  .card { background: #fff; border-radius: 10px; padding: 12px; margin-bottom: 12px; box-shadow: 0 1px 2px rgba(15,27,45,.08); }
+  label { display: block; font-weight: 600; margin: 10px 0 4px; font-size: 13px; }
+  input, select, textarea { width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 7px; font: inherit; background: #fff; }
+  button { width: 100%; padding: 10px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; font: 600 14px "Segoe UI", sans-serif; cursor: pointer; margin-top: 12px; }
+  button.secondary { background: #fff; color: #1f2937; border: 1px solid var(--line); }
+  button:disabled { opacity: .6; }
+  .muted { color: var(--muted); font-size: 12.5px; }
+  .list { max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 7px; margin-top: 6px; }
+  .list div { padding: 8px; border-bottom: 1px solid var(--line); cursor: pointer; }
+  .list div:hover, .list div.on { background: #e6ecfb; }
+  .ok { background: #e7f6ec; color: #14532d; padding: 10px; border-radius: 8px; }
+  .err { background: #fdecec; color: #8a1c1c; padding: 10px; border-radius: 8px; margin-top: 10px; }
+  .row { display: flex; gap: 8px; } .row > * { flex: 1; }
+  .must { color: #8a1c1c; font-size: 12.5px; margin-top: 4px; }
+</style>
+</head>
+<body>
+<header><b>V</b><div><div style="font-weight:600">Vellum</div><div style="font-size:12px;opacity:.75">Save to Vellum</div></div></header>
+<main id="app"><p class="muted">Loading…</p></main>
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const OPENED = Date.now();
+let LINK = null, MATTER = null;
+
+async function api(path, opts = {}) {
+  const o = { credentials: "same-origin", headers: {}, ...opts };
+  if (o.body && !(o.body instanceof FormData)) { o.headers["Content-Type"] = "application/json"; o.body = JSON.stringify(o.body); }
+  const r = await fetch(path, o);
+  if (!r.ok) { let m = r.statusText; try { m = (await r.json()).detail || m; } catch {} const e = new Error(m); e.status = r.status; throw e; }
+  return r.json();
+}
+
+function docName() {
+  const url = Office.context.document.url || "";
+  const n = decodeURIComponent(url.split(/[\\/]/).pop() || "");
+  return n && /\.docx?$/i.test(n) ? n.replace(/\.doc$/i, ".docx") : (n ? n + ".docx" : "Document.docx");
+}
+
+async function readLink() {
+  try {
+    return await Word.run(async (ctx) => {
+      const p = ctx.document.properties.customProperties.getItemOrNullObject("CasebookDocId");
+      p.load("value"); await ctx.sync();
+      return p.isNullObject ? null : parseInt(p.value, 10) || null;
+    });
+  } catch { return null; }
+}
+async function writeLink(id) {
+  try { await Word.run(async (ctx) => { ctx.document.properties.customProperties.add("CasebookDocId", String(id)); await ctx.sync(); }); } catch {}
+}
+
+function fileBytes() {
+  return new Promise((resolve, reject) => {
+    Office.context.document.getFileAsync(Office.FileType.Compressed, { sliceSize: 4194304 }, (res) => {
+      if (res.status !== Office.AsyncResultStatus.Succeeded) return reject(new Error(res.error.message));
+      const file = res.value, parts = [];
+      const next = (i) => file.getSliceAsync(i, (s) => {
+        if (s.status !== Office.AsyncResultStatus.Succeeded) { file.closeAsync(); return reject(new Error(s.error.message)); }
+        parts.push(new Uint8Array(s.value.data));
+        if (i + 1 < file.sliceCount) next(i + 1); else { file.closeAsync(); resolve(new Blob(parts, { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" })); }
+      });
+      next(0);
+    });
+  });
+}
+
+function showLogin(msg) {
+  $("#app").innerHTML = `<div class="card"><p style="margin-top:0">Sign in to Vellum.</p>
+    <form id="lf"><label>Username</label><input name="username" autocomplete="username" required>
+    <label>Password</label><input name="password" type="password" autocomplete="current-password" required>
+    <label>6-digit code</label><input name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="From your authenticator app">
+    <button>Sign in</button>${msg ? `<div class="err">${esc(msg)}</div>` : ""}</form></div>`;
+  $("#lf").onsubmit = async (e) => {
+    e.preventDefault();
+    const v = Object.fromEntries(new FormData(e.target));
+    try {
+      const r = await api("/api/login", { method: "POST", body: v });
+      if (r.setup_2fa) return showLogin("Sign in to Vellum in your web browser first, to set up your 6-digit codes.");
+      if (r.need_code) return showLogin("Type the 6-digit code from your authenticator app as well.");
+      start();
+    } catch (err) { showLogin(err.message); }
+  };
+}
+
+async function start() {
+  try { window.ME = await api("/api/me"); } catch (e) { return showLogin(); }
+  LINK = await readLink();
+  let linked = null;
+  if (LINK) { try { linked = await api("/api/documents/" + LINK); } catch { linked = null; } }
+  if (linked) { MATTER = { id: linked.matter_id, area: linked.area }; return render(linked); }
+  render(null);
+}
+
+function minutesSoFar() { return Math.max(1, Math.round((Date.now() - OPENED) / 60000)); }
+
+function render(linked) {
+  const name = linked ? linked.filename : docName();
+  $("#app").innerHTML = `
+  ${linked ? `<div class="card"><div class="muted">This document is in Vellum</div><b>${esc(linked.filename)}</b>
+      <div class="muted">${esc(linked.matter_ref || "")} · ${esc(linked.client)} · ${esc(linked.matter_title)}</div>
+      <p class="muted" style="margin-bottom:0">Saving replaces it with this version. The earlier version is kept.</p></div>`
+    : `<div class="card"><label style="margin-top:0">Which matter?</label><input id="q" placeholder="Client name or matter reference" autocomplete="off">
+      <div class="list" id="ml"></div>
+      <label>Save it as</label><input id="fn" value="${esc(name)}">
+      <label>Folder</label><select id="folder"><option>Drafts</option><option>Correspondence</option><option>Court and tribunal</option><option>Home Office</option><option>Attendance notes</option><option>Evidence</option><option>Client documents</option></select></div>`}
+  <div class="card" id="timecard">
+    <label style="margin-top:0"><input type="checkbox" id="dotime" style="width:auto;margin-right:6px">Record my time</label>
+    <div id="timebox"><div class="row"><div><label>Minutes</label><input id="mins" type="number" min="1" value="${minutesSoFar()}"></div></div>
+    <label>What did you do?</label><input id="desc" value="Drafting ${esc(name.replace(/\.docx?$/i, ""))}"></div>
+    <div class="must" id="must" hidden>Time must be recorded on family matters.</div>
+  </div>
+  <button id="save" ${linked ? "" : "disabled"}>${linked ? "Save to Vellum" : "Choose a matter first"}</button>
+  ${linked ? `<button class="secondary" id="asnew">Save as a new document instead</button>` : ""}
+  <div id="msg"></div>
+  <p class="muted">Signed in as ${esc(ME.name)}.</p>`;
+  setArea(MATTER && MATTER.area);
+  $("#dotime").onchange = () => ($("#timebox").hidden = !$("#dotime").checked);
+  $("#save").onclick = () => save(linked);
+  if ($("#asnew")) $("#asnew").onclick = () => { LINK = null; MATTER = null; render(null); };
+  if ($("#q")) {
+    let t; $("#q").oninput = () => { clearTimeout(t); t = setTimeout(findMatters, 250); };
+    findMatters(); $("#q").focus();
+  }
+}
+
+function setArea(area) {
+  const fam = area === "family";
+  $("#dotime").checked = fam || $("#dotime").checked;
+  $("#dotime").disabled = fam;
+  $("#must").hidden = !fam;
+  $("#timebox").hidden = !$("#dotime").checked;
+}
+
+async function findMatters() {
+  const ms = await api("/api/matters?q=" + encodeURIComponent($("#q").value.trim()));
+  $("#ml").innerHTML = ms.slice(0, 40).map((m) => `<div data-id="${m.id}" data-area="${esc(m.area)}" class="${MATTER && MATTER.id === m.id ? "on" : ""}">
+    <b>${esc(m.client)}</b> · ${esc(m.title)}<div class="muted">${esc(m.ref)}</div></div>`).join("") || `<div class="muted">No matters found.</div>`;
+  $("#ml").querySelectorAll("[data-id]").forEach((el) => (el.onclick = () => {
+    MATTER = { id: +el.dataset.id, area: el.dataset.area };
+    $("#ml").querySelectorAll("div").forEach((d) => d.classList.toggle("on", d === el));
+    $("#save").disabled = false; $("#save").textContent = $("#dotime").checked || MATTER.area === "family" ? "Time and save" : "Save to Vellum";
+    setArea(MATTER.area);
+  }));
+}
+
+async function save(linked) {
+  const btn = $("#save"), msg = $("#msg");
+  msg.innerHTML = "";
+  const doTime = $("#dotime").checked;
+  const mins = parseInt($("#mins").value, 10);
+  if (doTime && !(mins > 0)) { msg.innerHTML = `<div class="err">How many minutes did it take?</div>`; return; }
+  if (doTime && !$("#desc").value.trim()) { msg.innerHTML = `<div class="err">Say briefly what you did.</div>`; return; }
+  btn.disabled = true; btn.textContent = "Saving…";
+  try {
+    const blob = await fileBytes();
+    let docId, matterId;
+    if (linked) {
+      const fd = new FormData(); fd.append("file", blob, linked.filename);
+      await api(`/api/documents/${linked.id}/version`, { method: "POST", body: fd });
+      docId = linked.id; matterId = linked.matter_id;
+    } else {
+      let fn = $("#fn").value.trim() || "Document.docx";
+      if (!/\.docx$/i.test(fn)) fn += ".docx";
+      const fd = new FormData(); fd.append("files", blob, fn); fd.append("folder", $("#folder").value);
+      const r = await api(`/api/matters/${MATTER.id}/documents`, { method: "POST", body: fd });
+      docId = r[0].id; matterId = MATTER.id;
+      await writeLink(docId);
+    }
+    if (doTime) await api(`/api/matters/${matterId}/time`, { method: "POST", body: { minutes: mins, description: $("#desc").value.trim() } });
+    try { await Word.run(async (ctx) => { ctx.document.save(); await ctx.sync(); }); } catch {}
+    msg.innerHTML = `<div class="ok" style="margin-top:12px"><b>Saved to Vellum.</b>${doTime ? ` ${mins} minutes recorded.` : ""}<br>You can close Word now.</div>`;
+    btn.textContent = "Saved";
+    if (!linked) setTimeout(start, 1500);
+  } catch (e) {
+    if (e.status === 401) return showLogin("Your Vellum sign-in has ended. Sign in again, then press Save.");
+    msg.innerHTML = `<div class="err">${esc(e.message)}</div>`;
+    btn.disabled = false; btn.textContent = "Try again";
+  }
+}
+
+Office.onReady(() => start());
+</script>
+</body>
+</html>

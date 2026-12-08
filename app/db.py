@@ -1,0 +1,167 @@
+"""SQLite storage. Everything about a matter lives here except file bytes,
+which are stored encrypted on disk (see crypto.py)."""
+import os
+import sqlite3
+from contextlib import contextmanager
+
+DATA_DIR = os.environ.get("CASEBOOK_DATA", os.path.join(os.path.dirname(__file__), "..", "data"))
+DB_PATH = os.path.join(DATA_DIR, "casebook.db")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
+  pw_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'staff', totp_secret TEXT
+);
+CREATE TABLE IF NOT EXISTS clients (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, dob TEXT, nationality TEXT,
+  email TEXT, phone TEXT, address TEXT, ho_ref TEXT, passport_no TEXT,
+  language TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS matters (
+  id INTEGER PRIMARY KEY, ref TEXT UNIQUE NOT NULL, client_id INTEGER NOT NULL REFERENCES clients(id),
+  title TEXT NOT NULL, area TEXT NOT NULL,           -- family | immigration
+  forum TEXT,                                        -- e.g. FtT IAC, UTIAC, Family Court
+  court_ref TEXT, fee_earner TEXT, status TEXT DEFAULT 'Open',
+  next_date TEXT, next_date_note TEXT, notes TEXT,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS documents (
+  id INTEGER PRIMARY KEY, matter_id INTEGER NOT NULL REFERENCES matters(id),
+  filename TEXT NOT NULL, mime TEXT, size INTEGER, stored_name TEXT NOT NULL,
+  category TEXT, sensitive INTEGER DEFAULT 0, pages INTEGER,
+  uploaded_by TEXT, uploaded_at TEXT DEFAULT CURRENT_TIMESTAMP, summary TEXT
+);
+CREATE TABLE IF NOT EXISTS ledger (
+  id INTEGER PRIMARY KEY, matter_id INTEGER NOT NULL REFERENCES matters(id),
+  kind TEXT NOT NULL,          -- invoice | payment | disbursement | credit
+  description TEXT, amount_pence INTEGER NOT NULL, entry_date TEXT NOT NULL,
+  account TEXT DEFAULT 'office', -- office | client
+  created_by TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS bundles (
+  id INTEGER PRIMARY KEY, matter_id INTEGER NOT NULL REFERENCES matters(id),
+  name TEXT NOT NULL, preset TEXT NOT NULL, hearing_date TEXT,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS bundle_sections (
+  id INTEGER PRIMARY KEY, bundle_id INTEGER NOT NULL REFERENCES bundles(id),
+  letter TEXT NOT NULL, title TEXT NOT NULL, position INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bundle_items (
+  id INTEGER PRIMARY KEY, section_id INTEGER NOT NULL REFERENCES bundle_sections(id),
+  document_id INTEGER NOT NULL REFERENCES documents(id),
+  label TEXT, doc_date TEXT, position INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notes (
+  id INTEGER PRIMARY KEY, matter_id INTEGER NOT NULL REFERENCES matters(id),
+  kind TEXT, title TEXT, body TEXT, created_by TEXT,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY, matter_id INTEGER REFERENCES matters(id), title TEXT NOT NULL,
+  due_date TEXT, assigned_to TEXT, done INTEGER DEFAULT 0, created_by TEXT,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS time_entries (
+  id INTEGER PRIMARY KEY, matter_id INTEGER NOT NULL REFERENCES matters(id), user_name TEXT,
+  entry_date TEXT NOT NULL, minutes INTEGER NOT NULL, description TEXT, rate_pence INTEGER NOT NULL,
+  invoice_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS invoices (
+  id INTEGER PRIMARY KEY, matter_id INTEGER NOT NULL REFERENCES matters(id), number TEXT UNIQUE NOT NULL,
+  issue_date TEXT NOT NULL, net_pence INTEGER NOT NULL, vat_pence INTEGER NOT NULL,
+  disb_pence INTEGER NOT NULL DEFAULT 0, document_id INTEGER, created_by TEXT
+);
+CREATE TABLE IF NOT EXISTS templates (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, stored_name TEXT NOT NULL, area TEXT,
+  uploaded_by TEXT, uploaded_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS cards (
+  id INTEGER PRIMARY KEY, kind TEXT DEFAULT 'person', name TEXT NOT NULL, organisation TEXT, email TEXT,
+  phone TEXT, address TEXT, reference TEXT, notes TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS matter_cards (
+  id INTEGER PRIMARY KEY, matter_id INTEGER NOT NULL, card_id INTEGER NOT NULL, role TEXT NOT NULL,
+  reference TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS conflict_checks (
+  id INTEGER PRIMARY KEY, names TEXT, result TEXT, hits INTEGER, matter_id INTEGER, checked_by TEXT,
+  checked_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS document_versions (
+  id INTEGER PRIMARY KEY, document_id INTEGER NOT NULL, stored_name TEXT NOT NULL, size INTEGER,
+  replaced_by TEXT, replaced_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS audit (
+  id INTEGER PRIMARY KEY, at TEXT DEFAULT CURRENT_TIMESTAMP, username TEXT,
+  action TEXT, matter_id INTEGER, detail TEXT
+);
+"""
+
+
+def connect():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+@contextmanager
+def tx():
+    conn = connect()
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init():
+    with tx() as c:
+        c.executescript(SCHEMA)
+        cols = [r[1] for r in c.execute("PRAGMA table_info(users)")]
+        if "totp_secret" not in cols:
+            c.execute("ALTER TABLE users ADD COLUMN totp_secret TEXT")
+        for table, col, typ in (("users", "hourly_rate_pence", "INTEGER"), ("users", "job_title", "TEXT"),
+                                ("matters", "matter_type", "TEXT"), ("matters", "funding", "TEXT"),
+                                ("documents", "checked_by", "TEXT"), ("documents", "checked_at", "TEXT"),
+                                ("notes", "checked_by", "TEXT"), ("notes", "checked_at", "TEXT"),
+                                ("matters", "person_responsible", "TEXT"), ("matters", "person_acting", "TEXT"),
+                                ("matters", "person_assisting", "TEXT"), ("matters", "referrer", "TEXT"),
+                                ("matters", "fee_estimate_pence", "INTEGER"), ("documents", "pinned", "INTEGER DEFAULT 0"),
+                                ("documents", "deleted_at", "TEXT"), ("documents", "deleted_by", "TEXT"),
+                                ("users", "calendar_token", "TEXT"), ("time_entries", "source", "TEXT"), ("tasks", "done_at", "TEXT")):
+            if col not in [r[1] for r in c.execute(f"PRAGMA table_info({table})")]:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+        dcols = [r[1] for r in c.execute("PRAGMA table_info(documents)")]
+        for col in ("ocr_name", "ocr_status"):
+            if col not in dcols:
+                c.execute(f"ALTER TABLE documents ADD COLUMN {col} TEXT")
+
+
+def setting(key, default=""):
+    r = one("SELECT value FROM settings WHERE key=?", key)
+    return r["value"] if r and r["value"] is not None else default
+
+
+def rows(sql, *args):
+    with tx() as c:
+        return [dict(r) for r in c.execute(sql, args).fetchall()]
+
+
+def one(sql, *args):
+    r = rows(sql, *args)
+    return r[0] if r else None
+
+
+def run(sql, *args):
+    with tx() as c:
+        cur = c.execute(sql, args)
+        return cur.lastrowid
+
+
+def audit(username, action, matter_id=None, detail=""):
+    run("INSERT INTO audit(username, action, matter_id, detail) VALUES (?,?,?,?)",
+        username, action, matter_id, detail)

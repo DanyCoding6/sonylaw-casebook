@@ -1,0 +1,11 @@
+{$CASEBOOK_DOMAIN} {
+	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+	request_body {
+		max_size 200MB
+	}
+	reverse_proxy casebook:8000
+}

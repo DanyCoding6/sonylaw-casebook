@@ -1,0 +1,41 @@
+name: Check the cloud version
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the cloud image
+        run: docker build --build-arg VERSION=ci -t casebook:ci .
+      - name: Start it behind Caddy and check it works
+        run: |
+          mkdir -p t/data t/secrets && sudo chown -R 1000:1000 t
+          docker run -d --name cb -v $PWD/t/data:/data -v $PWD/t/secrets:/secrets -p 8000:8000 casebook:ci
+          for i in $(seq 1 30); do curl -sf localhost:8000/api/setup-needed && break; sleep 2; done
+          echo; curl -sf localhost:8000/api/setup-needed | grep '"code":true'
+          curl -sf localhost:8000/ | grep -q Vellum
+          sudo test -f t/secrets/casebook.key
+          CODE=$(sudo cat t/secrets/setup-code)
+          # wrong set-up code is refused, right one works
+          curl -s -X POST localhost:8000/api/setup -H 'content-type: application/json' -d '{"name":"A","username":"a","password":"averylongpassword","setup_code":"WRONG"}' | grep -q "isn't right"
+          curl -sf -X POST localhost:8000/api/setup -H 'content-type: application/json' -d "{\"name\":\"A\",\"username\":\"a\",\"password\":\"averylongpassword\",\"setup_code\":\"$CODE\"}"
+          docker exec cb tesseract --version | head -1
+          docker exec cb soffice --version
+          docker logs cb | tail -20
+      - name: Law updates reach GOV.UK and Find Case Law
+        run: |
+          docker exec cb python -c "
+          from app import db, lawupdates as L
+          L.init(); added, errors = L.check(days=21)
+          print('added', added, 'errors', errors)
+          import collections; print(collections.Counter(r['source'] for r in L.recent(500)))
+          for r in L.recent(40): print(r['published'], '|', r['source'], '|', r['title'][:90], '|', r['link'])
+          assert added > 0, 'no law updates found'
+          assert not errors, errors
+          "

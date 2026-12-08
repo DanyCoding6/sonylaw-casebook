@@ -1,0 +1,10 @@
+data/
+casebook.key
+__pycache__/
+*.pyc
+home/
+backups/
+dist/
+build/
+dist-installers/
+*.spec

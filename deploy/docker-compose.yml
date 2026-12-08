@@ -1,0 +1,24 @@
+# Vellum in the cloud: Vellum + Caddy (automatic HTTPS). At 3am, cron fetches the latest code from GitHub and rebuilds if it changed (see setup.sh).
+services:
+  casebook:
+    build:
+      context: ./src
+      args:
+        VERSION: ${CASEBOOK_VERSION:-cloud}
+    image: casebook:local
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/data              # database, encrypted files, backups
+      - ./secrets:/secrets        # the encryption key (kept apart from the data)
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    env_file: .env
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on: [casebook]
+volumes:
+  caddy_data:

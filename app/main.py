@@ -1,0 +1,2815 @@
+import io
+import mimetypes
+import os
+import re
+import secrets
+from datetime import date, timedelta
+
+from fastapi import FastAPI, HTTPException, Request, Response, UploadFile, File, Form, Depends
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import db, crypto, bundles, ai, commands, ocr, backup, search, emails, migrate, practice, accounts, voice, lawupdates, mailsync, assistant, playbook, whatsapp, officeaddin, workspace, currency, deadlines
+from . import currency as currency_mod
+from . import mcpserver, xero, compliance, address
+import urllib.parse
+
+app = FastAPI(title="Vellum", docs_url=None, redoc_url=None)
+STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
+SESSIONS: dict[str, dict] = {}   # token -> user (in memory: restart logs everyone out)
+
+SENSITIVE_WORDS = re.compile(r"passport|brp|biometric|evisa|e-visa|id card|identity|driving licen|birth cert|"
+                             r"bank statement|payslip|p60|medical|gp record|psychiatric|nhs", re.I)
+
+
+@app.on_event("startup")
+def _startup():
+    db.init()
+    search.init()
+    accounts.init()
+    lawupdates.init()
+    currency.init()
+    deadlines.init()
+    compliance.init()
+    if os.environ.get("CASEBOOK_NO_WARMUP") != "1":
+        voice.warm_up()
+    mcpserver.init()
+    xero.init()
+    mailsync.init()
+    assistant.init()
+    playbook.init()
+    assistant.H.update(matter_record=lambda mid: _matter_record(mid), payload=lambda d: _doc_payload(d),
+                       store_document=_assistant_store, search=search.search,
+                       cards=workspace.card_rows)
+    for d in db.rows("SELECT id, filename, mime FROM documents WHERE category IS NULL OR category=''"):
+        db.run("UPDATE documents SET category=? WHERE id=?", guess_folder(d["filename"], d["mime"]), d["id"])
+    import threading
+    threading.Thread(target=search.index_missing, daemon=True).start()
+    if os.environ.get("CASEBOOK_NO_BACKUP") != "1":
+        backup.start_nightly()
+    if os.environ.get("CASEBOOK_NO_LAWUPDATES") != "1":
+        lawupdates.start_daily()
+    if os.environ.get("CASEBOOK_NO_MAILSYNC") != "1":
+        mailsync.start(_file_email)
+    if os.environ.get("CASEBOOK_NO_XERO") != "1":
+        xero.start()
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    resp = await call_next(request)
+    resp.headers["X-Frame-Options"] = "SAMEORIGIN"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+def user(request: Request) -> dict:
+    tok = request.cookies.get("cb_session")
+    u = SESSIONS.get(tok or "")
+    if not u:
+        raise HTTPException(401, "Please sign in")
+    return u
+
+
+def matter_or_404(mid: int):
+    m = db.one("SELECT * FROM matters WHERE id=?", mid)
+    if not m:
+        raise HTTPException(404, "Matter not found")
+    return m
+
+
+# ---------------- auth ----------------
+
+class Login(BaseModel):
+    username: str
+    password: str
+    code: str | None = None
+
+
+PENDING: dict[str, dict] = {}   # token -> user who passed the password but still needs 2FA setup
+FAILS: dict[str, list] = {}     # username -> recent failure times (slows down password guessing)
+
+
+def _start_session(u, response):
+    tok = secrets.token_urlsafe(32)
+    SESSIONS[tok] = {"id": u["id"], "username": u["username"], "name": u["name"], "role": u["role"]}
+    response.set_cookie("cb_session", tok, httponly=True, samesite="strict",
+                        secure=os.environ.get("CASEBOOK_HTTPS") == "1", max_age=12 * 3600)
+    db.audit(u["username"], "login")
+    return SESSIONS[tok]
+
+
+@app.post("/api/login")
+def login(body: Login, response: Response, request: Request):
+    import time
+    import pyotp
+    name = body.username.lower().strip()
+    ip = "ip:" + (request.client.host if request.client else "?")
+    recent = [t for t in FAILS.get(name, []) if time.time() - t < 900]
+    ip_recent = [t for t in FAILS.get(ip, []) if time.time() - t < 900]
+    FAILS[ip] = ip_recent
+    if len(recent) >= 5 or len(ip_recent) >= 20:     # per person, and per internet connection
+        raise HTTPException(429, "Too many wrong attempts. Wait 15 minutes and try again.")
+    u = db.one("SELECT * FROM users WHERE username=?", name)
+    if not u or not crypto.check_pw(body.password, u["pw_hash"]):
+        FAILS[name] = recent + [time.time()]
+        FAILS[ip].append(time.time())
+        db.audit(name, "login_failed", None, ip[3:])
+        raise HTTPException(401, "Wrong username or password")
+    if not u["totp_secret"]:
+        # first sign-in: must set up the authenticator app before going any further
+        tok = secrets.token_urlsafe(32)
+        PENDING[tok] = {"id": u["id"], "secret": pyotp.random_base32()}
+        return {"setup_2fa": tok}
+    if not body.code:
+        return {"need_code": True}
+    if not pyotp.TOTP(u["totp_secret"]).verify(body.code.replace(" ", ""), valid_window=1):
+        FAILS[name] = recent + [time.time()]
+        FAILS[ip].append(time.time())
+        db.audit(name, "login_failed_code", None, ip[3:])
+        raise HTTPException(401, "That code didn't work. Check the 6 numbers in your authenticator app.")
+    FAILS.pop(name, None)
+    return _start_session(u, response)
+
+
+@app.get("/api/2fa/qr/{tok}")
+def twofa_qr(tok: str):
+    import pyotp, qrcode, qrcode.image.svg
+    p = PENDING.get(tok)
+    if not p:
+        raise HTTPException(404)
+    u = db.one("SELECT username FROM users WHERE id=?", p["id"])
+    uri = pyotp.TOTP(p["secret"]).provisioning_uri(name=u["username"], issuer_name="Vellum Sony Law")
+    buf = io.BytesIO()
+    qrcode.make(uri, image_factory=qrcode.image.svg.SvgPathImage).save(buf)
+    return Response(buf.getvalue(), media_type="image/svg+xml")
+
+
+class TwoFA(BaseModel):
+    token: str
+    code: str
+
+
+@app.post("/api/2fa/confirm")
+def twofa_confirm(body: TwoFA, response: Response):
+    import pyotp
+    p = PENDING.get(body.token)
+    if not p:
+        raise HTTPException(400, "This set-up has expired. Sign in again.")
+    if not pyotp.TOTP(p["secret"]).verify(body.code.replace(" ", ""), valid_window=1):
+        raise HTTPException(400, "That code didn't match. Try the newest 6 numbers.")
+    db.run("UPDATE users SET totp_secret=? WHERE id=?", p["secret"], p["id"])
+    PENDING.pop(body.token, None)
+    u = db.one("SELECT * FROM users WHERE id=?", p["id"])
+    db.audit(u["username"], "2fa_set_up")
+    return _start_session(u, response)
+
+
+@app.post("/api/logout")
+def logout(request: Request, response: Response):
+    SESSIONS.pop(request.cookies.get("cb_session", ""), None)
+    response.delete_cookie("cb_session")
+    return {"ok": True}
+
+
+def admin(u=Depends(user)):
+    if u["role"] != "admin":
+        raise HTTPException(403, "Only the office admin can do this")
+    return u
+
+
+class NewUser(BaseModel):
+    name: str
+    username: str
+    password: str
+    role: str = "staff"
+    job_title: str = ""
+    hourly_rate: float | None = None
+    setup_code: str | None = None
+
+
+def user_rate(name: str | None) -> int:
+    """Hourly rate in pence (before VAT): the person's own rate, else the firm's standard rate."""
+    r = db.one("SELECT hourly_rate_pence FROM users WHERE name=?", name) if name else None
+    if r and r["hourly_rate_pence"]:
+        return r["hourly_rate_pence"]
+    return round(float(db.setting("hourly_rate", "0") or 0) * 100)
+
+
+def _check_pw(pw):
+    if len(pw) < 10:
+        raise HTTPException(400, "Passwords need at least 10 characters. A short sentence works well.")
+
+
+@app.get("/api/setup-needed")
+def setup_needed():
+    f = os.environ.get("CASEBOOK_SETUP_CODE_FILE")
+    return {"needed": not db.one("SELECT 1 FROM users"), "code": bool(f and os.path.exists(f))}
+
+
+@app.post("/api/setup")
+def first_setup(body: NewUser):
+    if db.one("SELECT 1 FROM users"):
+        raise HTTPException(400, "Already set up")
+    code_file = os.environ.get("CASEBOOK_SETUP_CODE_FILE")
+    if code_file and os.path.exists(code_file):     # cloud: only whoever set up the server can claim it
+        if not secrets.compare_digest((body.setup_code or "").strip().upper(), open(code_file).read().strip()):
+            raise HTTPException(400, "That set-up code isn't right. It was shown when the server was set up.")
+    _check_pw(body.password)
+    db.run("INSERT INTO users(username, name, pw_hash, role) VALUES (?,?,?,?)",
+           body.username.lower().strip(), body.name, crypto.hash_pw(body.password), "admin")
+    return {"ok": True}
+
+
+@app.get("/api/staff")
+def staff(u=Depends(admin)):
+    return db.rows("SELECT id, username, name, role, job_title, hourly_rate_pence, totp_secret IS NOT NULL AS has_2fa FROM users ORDER BY name")
+
+
+@app.post("/api/staff")
+def add_staff(body: NewUser, u=Depends(admin)):
+    _check_pw(body.password)
+    if db.one("SELECT 1 FROM users WHERE username=?", body.username.lower().strip()):
+        raise HTTPException(400, "That username is taken")
+    db.run("INSERT INTO users(username, name, pw_hash, role, job_title, hourly_rate_pence) VALUES (?,?,?,?,?,?)",
+           body.username.lower().strip(), body.name, crypto.hash_pw(body.password),
+           "admin" if body.role == "admin" else "staff", body.job_title,
+           round(body.hourly_rate * 100) if body.hourly_rate else None)
+    db.audit(u["username"], "staff_added", None, body.username)
+    return {"ok": True}
+
+
+@app.post("/api/staff/{sid}/reset")
+def reset_staff(sid: int, body: dict, u=Depends(admin)):
+    t = db.one("SELECT * FROM users WHERE id=?", sid)
+    if not t:
+        raise HTTPException(404)
+    if body.get("password"):
+        _check_pw(body["password"])
+        db.run("UPDATE users SET pw_hash=? WHERE id=?", crypto.hash_pw(body["password"]), sid)
+    if "hourly_rate" in body:
+        r = body["hourly_rate"]
+        db.run("UPDATE users SET hourly_rate_pence=? WHERE id=?", round(float(r) * 100) if r not in (None, "") else None, sid)
+    if "job_title" in body:
+        db.run("UPDATE users SET job_title=? WHERE id=?", body["job_title"], sid)
+    if body.get("reset_2fa"):
+        db.run("UPDATE users SET totp_secret=NULL WHERE id=?", sid)
+    if not (body.get("password") or body.get("reset_2fa")):
+        db.audit(u["username"], "staff_changed", None, t["username"])
+        return {"ok": True}
+    for tok in [k for k, v in SESSIONS.items() if v["id"] == sid]:
+        SESSIONS.pop(tok)        # sign them out everywhere
+    db.audit(u["username"], "staff_reset", None, t["username"])
+    return {"ok": True}
+
+
+@app.delete("/api/staff/{sid}")
+def remove_staff(sid: int, u=Depends(admin)):
+    if sid == u["id"]:
+        raise HTTPException(400, "You can't remove yourself")
+    t = db.one("SELECT * FROM users WHERE id=?", sid)
+    db.run("DELETE FROM users WHERE id=?", sid)
+    for tok in [k for k, v in SESSIONS.items() if v["id"] == sid]:
+        SESSIONS.pop(tok)
+    db.audit(u["username"], "staff_removed", None, t["username"] if t else str(sid))
+    return {"ok": True}
+
+
+@app.get("/api/admin/backup")
+def backup_status(u=Depends(admin)):
+    return {"last": backup.last_backup(), "folder": os.path.abspath(backup.backup_dir()),
+            "ocr": ocr.available(), "ai": ai.available(), "voice": voice.available(), **_update_info()}
+
+
+def _config() -> dict:
+    import json
+    path = os.environ.get("CASEBOOK_CONFIG")
+    return json.load(open(path)) if path and os.path.exists(path) else {}
+
+
+def _update_info() -> dict:
+    import sys
+    here = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.dirname(__file__))
+    try:
+        version = open(os.path.join(here, "version.txt")).read().strip()
+    except OSError:
+        version = "development copy"
+    last = ""
+    cfg_path = os.environ.get("CASEBOOK_CONFIG")
+    if cfg_path:
+        log = os.path.join(os.path.dirname(cfg_path), "updates", "update.log")
+        try:
+            last = open(log).read().strip().splitlines()[-1]
+        except (OSError, IndexError):
+            pass
+    cfg = _config()
+    if os.environ.get("CASEBOOK_CLOUD"):
+        try:
+            last = open("/data/update.log").read().strip().splitlines()[-1]
+        except (OSError, IndexError):
+            pass
+    return {"version": version, "cloud": bool(os.environ.get("CASEBOOK_CLOUD")), "update_last": last, "auto_update": cfg.get("auto_update", True),
+            "update_token": bool(cfg.get("update_token"))}
+
+
+class UpdateSettings(BaseModel):
+    auto_update: bool | None = None
+    token: str | None = None
+
+
+@app.post("/api/admin/updates")
+def set_updates(body: UpdateSettings, u=Depends(admin)):
+    import json
+    path = os.environ.get("CASEBOOK_CONFIG")
+    if not path:
+        raise HTTPException(400, "Not available in this copy")
+    cfg = _config()
+    if body.auto_update is not None:
+        cfg["auto_update"] = body.auto_update
+    if body.token is not None:
+        cfg["update_token"] = body.token.strip()
+    with open(path, "w") as f:
+        json.dump(cfg, f)
+    db.audit(u["username"], "update_settings_changed")
+    return _update_info()
+
+
+@app.post("/api/admin/backup")
+def backup_now(u=Depends(admin)):
+    return {"file": os.path.basename(backup.make_backup())}
+
+
+class AIKey(BaseModel):
+    key: str
+
+
+@app.post("/api/admin/ai-key")
+def set_ai_key(body: AIKey, u=Depends(admin)):
+    import json
+    k = body.key.strip()
+    if k and not k.startswith("sk-ant-"):
+        raise HTTPException(400, "That doesn't look like an Anthropic API key (it should start with sk-ant-)")
+    path = os.environ.get("CASEBOOK_CONFIG")
+    if path:
+        cfg = json.load(open(path)) if os.path.exists(path) else {}
+        cfg["anthropic_api_key"] = k
+        with open(path, "w") as f:
+            json.dump(cfg, f)
+    if k:
+        os.environ["ANTHROPIC_API_KEY"] = k
+    else:
+        os.environ.pop("ANTHROPIC_API_KEY", None)
+    db.audit(u["username"], "ai_key_changed")
+    return {"ai": ai.available()}
+
+
+@app.get("/ca.crt")
+def ca_cert():
+    p = os.environ.get("CASEBOOK_CA")
+    if not p or not os.path.exists(p):
+        raise HTTPException(404)
+    return FileResponse(p, media_type="application/x-x509-ca-cert", filename="casebook-ca.crt")
+
+
+@app.get("/api/search")
+def do_search(q: str, u=Depends(user)):
+    res = search.search(q)
+    db.audit(u["username"], "search", None, q[:200])
+    return res
+
+
+IMPORTS: dict[str, dict] = {}
+
+
+@app.post("/api/import/preview")
+async def import_preview(kind: str, file: UploadFile = File(...), u=Depends(admin)):
+    if kind not in migrate.TARGETS:
+        raise HTTPException(400, "Unknown import")
+    try:
+        header, body = migrate.read_table(file.filename, await file.read())
+    except Exception as e:
+        raise HTTPException(400, f"Couldn't read that file: {e}")
+    tok = secrets.token_urlsafe(12)
+    IMPORTS[tok] = {"kind": kind, "header": header, "body": body}
+    return {"token": tok, "header": header, "sample": body[:5], "rows": len(body),
+            "targets": [{"key": k, "label": l, "required": r} for k, l, r, _ in migrate.TARGETS[kind]],
+            "mapping": migrate.guess_mapping(kind, header)}
+
+
+class ImportRun(BaseModel):
+    token: str
+    mapping: dict
+
+
+@app.post("/api/import/run")
+def import_run(body: ImportRun, u=Depends(admin)):
+    t = IMPORTS.get(body.token)
+    if not t:
+        raise HTTPException(400, "Upload the file again")
+    try:
+        res = migrate.run(t["kind"], t["header"], t["body"], body.mapping, u["username"])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    IMPORTS.pop(body.token, None)
+    return res
+
+
+@app.post("/api/import/documents")
+async def import_documents(files: list[UploadFile] = File(...), paths: list[str] = Form(...), u=Depends(admin)):
+    done, unmatched, ids = 0, [], []
+    for f, path in zip(files, paths):
+        mid = migrate.match_folder(path)
+        if not mid:
+            unmatched.append(path)
+            continue
+        name = os.path.basename(path)
+        if name.lower() in ("thumbs.db", "desktop.ini") or name.startswith("."):
+            continue
+        data = await f.read()
+        exists = db.one("SELECT 1 FROM documents WHERE matter_id=? AND filename=? AND size=?", mid, name, len(data))
+        if exists:
+            continue
+        for d in store_upload(mid, name, data, f.content_type, u):
+            ids.append(d["id"])
+        done += 1
+    ocr.process_later(ids)
+    return {"saved": done, "unmatched": unmatched}
+
+
+# ---------- tasks & deadlines ----------
+
+class TaskIn(BaseModel):
+    title: str
+    due_date: str | None = None
+    assigned_to: str | None = None
+
+
+@app.get("/api/people")
+def people(u=Depends(user)):
+    return [r["name"] for r in db.rows("SELECT name FROM users ORDER BY name")]
+
+
+@app.get("/api/tasks")
+def my_tasks(u=Depends(user)):
+    return db.rows("""SELECT t.*, m.ref, m.title AS matter_title, c.name AS client FROM tasks t
+                      LEFT JOIN matters m ON m.id=t.matter_id LEFT JOIN clients c ON c.id=m.client_id
+                      WHERE t.done=0 AND (t.assigned_to=? OR t.assigned_to IS NULL OR t.assigned_to='')
+                      ORDER BY t.due_date IS NULL, t.due_date LIMIT 50""", u["name"])
+
+
+@app.post("/api/matters/{mid}/tasks")
+def add_task(mid: int, body: TaskIn, u=Depends(user)):
+    matter_or_404(mid)
+    tid = db.run("INSERT INTO tasks(matter_id, title, due_date, assigned_to, created_by) VALUES (?,?,?,?,?)",
+                 mid, body.title, body.due_date or None, body.assigned_to or u["name"], u["name"])
+    db.audit(u["username"], "task_added", mid, body.title)
+    return {"id": tid}
+
+
+@app.patch("/api/tasks/{tid}")
+def update_task(tid: int, body: dict, u=Depends(user)):
+    sets = {k: v for k, v in body.items() if k in {"done", "title", "due_date", "assigned_to", "urgent", "kind", "matter_id"}}
+    if "done" in sets:
+        sets["done_at"] = date.today().isoformat() if sets["done"] else None
+    if sets:
+        db.run(f"UPDATE tasks SET {', '.join(k + '=?' for k in sets)} WHERE id=?", *sets.values(), tid)
+    return {"ok": True}
+
+
+@app.delete("/api/tasks/{tid}")
+def delete_task(tid: int, u=Depends(user)):
+    db.run("DELETE FROM tasks WHERE id=?", tid)
+    return {"ok": True}
+
+
+class Hearing(BaseModel):
+    hearing_date: str
+
+
+@app.post("/api/matters/{mid}/deadlines")
+def add_deadlines(mid: int, body: Hearing, u=Depends(user)):
+    m = matter_or_404(mid)
+    h = date.fromisoformat(body.hearing_date)
+    made = []
+    for title, due in practice.standard_deadlines(m["area"], h) + [("Hearing", h)]:
+        db.run("INSERT INTO tasks(matter_id, title, due_date, assigned_to, created_by) VALUES (?,?,?,?,?)",
+               mid, title, due.isoformat(), m["fee_earner"] or u["name"], u["name"])
+        made.append({"title": title, "due_date": due.isoformat()})
+    if not m["next_date"] or m["next_date"] < date.today().isoformat():
+        db.run("UPDATE matters SET next_date=?, next_date_note=? WHERE id=?", made[0]["due_date"], made[0]["title"], mid)
+    db.audit(u["username"], "deadlines_added", mid, body.hearing_date)
+    return made
+
+
+# ---------- time & invoices ----------
+
+class TimeIn(BaseModel):
+    minutes: int
+    description: str
+    entry_date: str | None = None
+    rate: float | None = None
+
+
+@app.post("/api/matters/{mid}/time")
+def add_time(mid: int, body: TimeIn, u=Depends(user)):
+    matter_or_404(mid)
+    if body.minutes <= 0:
+        raise HTTPException(400, "How long did it take?")
+    rate = round(body.rate * 100) if body.rate is not None else user_rate(u["name"])
+    db.run("INSERT INTO time_entries(matter_id, user_name, entry_date, minutes, description, rate_pence) VALUES (?,?,?,?,?,?)",
+           mid, u["name"], body.entry_date or date.today().isoformat(), body.minutes, body.description, rate)
+    return {"ok": True}
+
+
+@app.delete("/api/time/{tid}")
+def del_time(tid: int, u=Depends(user)):
+    t = db.one("SELECT * FROM time_entries WHERE id=?", tid)
+    if t and t["invoice_id"]:
+        raise HTTPException(400, "This time has already been billed")
+    db.run("DELETE FROM time_entries WHERE id=?", tid)
+    return {"ok": True}
+
+
+class Disb(BaseModel):
+    description: str
+    amount: float
+
+
+class InvoiceIn(BaseModel):
+    include_time: bool = True
+    fixed_fee: float = 0
+    fixed_description: str = ""
+    disbursements: list[Disb] = []
+    vat: bool = True
+
+
+@app.post("/api/matters/{mid}/invoices")
+def make_invoice(mid: int, body: InvoiceIn, u=Depends(user)):
+    m = matter_or_404(mid)
+    c = db.one("SELECT * FROM clients WHERE id=?", m["client_id"])
+    lines = []
+    time_rows = db.rows("SELECT * FROM time_entries WHERE matter_id=? AND invoice_id IS NULL ORDER BY entry_date", mid) \
+        if body.include_time else []
+    for t in time_rows:
+        amt = round(t["minutes"] / 60 * (t["rate_pence"] or user_rate(t["user_name"])))
+        lines.append({"date": date.fromisoformat(t["entry_date"]).strftime("%d/%m/%Y"), "description": t["description"],
+                      "time": f"{t['minutes'] // 60}h {t['minutes'] % 60:02d}m", "amount": amt})
+    if body.fixed_fee:
+        lines.append({"description": body.fixed_description or "Agreed fixed fee", "amount": round(body.fixed_fee * 100)})
+    net = sum(l["amount"] for l in lines)
+    disb = round(sum(d.amount for d in body.disbursements) * 100)
+    for d in body.disbursements:
+        lines.append({"description": f"Disbursement: {d.description}", "amount": round(d.amount * 100)})
+    if not net and not disb:
+        raise HTTPException(400, "There's nothing to bill: no unbilled time, fee or disbursements. "
+                                 "If you've recorded time, check the hourly rate is set in Settings.")
+    vat = round(net * 0.2) if body.vat else 0
+    inv = {"number": practice.next_invoice_number(), "issue_date": date.today().isoformat(),
+           "net_pence": net, "vat_pence": vat, "disb_pence": disb}
+    fee_lines = [l for l in lines if not l["description"].startswith("Disbursement: ")]
+    pdf = practice.invoice_pdf(inv, m, c, fee_lines + [l for l in lines if l not in fee_lines])
+    doc = store_document(mid, f"Invoice {inv['number']}.pdf", pdf, "application/pdf", u["name"], u["username"])
+    iid = db.run("INSERT INTO invoices(matter_id, number, issue_date, net_pence, vat_pence, disb_pence, document_id, created_by) VALUES (?,?,?,?,?,?,?,?)",
+                 mid, inv["number"], inv["issue_date"], net, vat, disb, doc["id"], u["name"])
+    for t in time_rows:
+        db.run("UPDATE time_entries SET invoice_id=? WHERE id=?", iid, t["id"])
+    search.index_document(doc["id"])
+    db.audit(u["username"], "invoice_created", mid, inv["number"])
+    return {"number": inv["number"], "document_id": doc["id"], "total": (net + vat + disb) / 100}
+
+
+# ---------- firm settings & letter templates ----------
+
+SETTING_KEYS = ("firm_name", "firm_address", "firm_sra", "firm_vat", "firm_bank", "hourly_rate", "invoice_start", "phone_url", "bookings_ics_url", "oanda_api_key", "retention_years", "address_api_key")
+
+
+@app.get("/api/admin/settings")
+def get_settings(u=Depends(admin)):
+    return {k: db.setting(k) for k in SETTING_KEYS}
+
+
+@app.post("/api/admin/settings")
+def save_settings(body: dict, u=Depends(admin)):
+    for k, v in body.items():
+        if k in SETTING_KEYS:
+            if k == "phone_url" and v:
+                v = str(v).strip().rstrip("/")
+                if not v.startswith("http"):
+                    v = "https://" + v
+                if not v.startswith("https://"):
+                    raise HTTPException(400, "The phone address must start with https://")
+            db.run("INSERT INTO settings(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", k, str(v))
+    db.audit(u["username"], "settings_changed")
+    return {"ok": True}
+
+
+@app.get("/api/phone")
+def phone_link(request: Request, u=Depends(user)):
+    """The address for phones (the cloud web address, or the office's private Tailscale address), and a QR code."""
+    import qrcode, qrcode.image.svg
+    cloud = bool(os.environ.get("CASEBOOK_CLOUD"))
+    url = f"https://{request.headers.get('host')}" if cloud else (db.setting("phone_url") or "").strip()
+    if not url:
+        return {"url": "", "qr": "", "cloud": cloud}
+    buf = io.BytesIO()
+    qrcode.make(url, image_factory=qrcode.image.svg.SvgPathImage).save(buf)
+    svg = buf.getvalue().decode()
+    return {"url": url, "qr": svg[svg.find("<svg"):], "cloud": cloud}
+
+
+@app.get("/api/templates")
+def list_templates(u=Depends(user)):
+    return db.rows("SELECT id, name, area, uploaded_by, uploaded_at FROM templates ORDER BY name")
+
+
+@app.get("/api/templates/sample")
+def sample_template(u=Depends(user)):
+    return Response(practice.sample_template(),
+                    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={"Content-Disposition": 'attachment; filename="Vellum template example.docx"'})
+
+
+@app.get("/api/templates/fields")
+def template_field_list(u=Depends(user)):
+    return practice.FIELDS
+
+
+@app.post("/api/templates")
+async def upload_template(name: str = Form(...), area: str = Form(""), file: UploadFile = File(...), u=Depends(admin)):
+    data = await file.read()
+    if not file.filename.lower().endswith(".docx"):
+        raise HTTPException(400, "Templates must be Word .docx files (in Word: File › Save As › Word Document).")
+    try:
+        fields = practice.template_fields(data)
+    except Exception:
+        raise HTTPException(400, "Couldn't open that Word file.")
+    unknown = [f for f in fields if f not in practice.FIELDS]
+    tid = db.run("INSERT INTO templates(name, stored_name, area, uploaded_by) VALUES (?,?,?,?)",
+                 name, crypto.save(data), area or None, u["name"])
+    return {"id": tid, "fields": fields, "unknown": unknown}
+
+
+@app.delete("/api/templates/{tid}")
+def delete_template(tid: int, u=Depends(admin)):
+    t = db.one("SELECT * FROM templates WHERE id=?", tid)
+    if t:
+        crypto.delete(t["stored_name"])
+        db.run("DELETE FROM templates WHERE id=?", tid)
+    return {"ok": True}
+
+
+class LetterIn(BaseModel):
+    template_id: int
+    card_link_id: int | None = None
+
+
+@app.post("/api/matters/{mid}/letter")
+def make_letter(mid: int, body: LetterIn, u=Depends(user)):
+    m = matter_or_404(mid)
+    c = db.one("SELECT * FROM clients WHERE id=?", m["client_id"])
+    t = db.one("SELECT * FROM templates WHERE id=?", body.template_id)
+    if not t:
+        raise HTTPException(404, "Template not found")
+    rec = None
+    if body.card_link_id:
+        rec = next((r for r in workspace.card_rows(mid) if r["link_id"] == body.card_link_id), None)
+    data = practice.fill_template(crypto.load(t["stored_name"]), practice.merge_values(m, c, rec))
+    name = f"{t['name']}{' to ' + rec['name'] if rec else ''} - {date.today().isoformat()}.docx"
+    doc = store_document(mid, name, data, "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                         u["name"], u["username"])
+    search.index_document(doc["id"])
+    db.audit(u["username"], "letter_created", mid, name)
+    return doc
+
+
+@app.get("/api/me")
+def me(u=Depends(user)):
+    return {**u, "ai": ai.available()}
+
+
+# ---------------- dashboard ----------------
+
+@app.get("/api/matters")
+def list_matters(q: str = "", status: str = "", area: str = "", mine: int = 0, u=Depends(user)):
+    conds, args = [], []
+    if q:
+        conds.append("(m.ref LIKE ? OR m.title LIKE ? OR c.name LIKE ? OR m.court_ref LIKE ? OR c.ho_ref LIKE ?)")
+        args += [f"%{q}%"] * 5
+    if status:
+        conds.append("m.status=?")
+        args.append(status)
+    if area:
+        conds.append("m.area=?")
+        args.append(area)
+    if mine and u:
+        conds.append("(m.person_responsible=? OR m.person_acting=? OR m.person_assisting=? OR m.fee_earner=?)")
+        args += [u["name"]] * 4
+    where = ("WHERE " + " AND ".join(conds)) if conds else ""
+    out = db.rows(f"""SELECT m.id, m.ref, m.title, m.area, m.matter_type, m.status, m.next_date, m.next_date_note, m.fee_earner,
+                      m.person_responsible, m.person_acting, m.created_at, c.name AS client,
+                      (SELECT MAX(at) FROM audit a WHERE a.matter_id=m.id AND a.action != 'matter_opened') AS last_activity
+                      FROM matters m JOIN clients c ON c.id=m.client_id {where}
+                      ORDER BY m.next_date IS NULL, m.next_date""", *args)
+    for r in out:
+        r.update(accounts.matter_summary(r["id"]))
+    return out
+
+
+@app.get("/api/dashboard")
+def dashboard(u=Depends(user)):
+    ms = list_matters("", "", "", 0, u)
+    rec_due = accounts.reconciliation_due() if u["role"] == "admin" else []
+    today = date.today().isoformat()
+    return {
+        "upcoming": [m for m in ms if m["next_date"] and m["next_date"] >= today][:8],
+        "overdue": [m for m in ms if m["next_date"] and m["next_date"] < today and m["status"] == "Open"],
+        "unpaid": sorted([m for m in ms if m["owed"] > 0], key=lambda m: -m["owed"]),
+        "open_count": sum(1 for m in ms if m["status"] == "Open"),
+        "total_owed": sum(m["owed"] for m in ms if m["owed"] > 0),
+        "reconciliation_due": rec_due,
+    }
+
+
+# ---------------- law updates ----------------
+
+@app.get("/api/law-updates")
+def law_updates(u=Depends(user)):
+    return {"items": lawupdates.recent(60), "checked": db.setting("law_updates_checked"),
+            "errors": db.setting("law_updates_errors")}
+
+
+@app.post("/api/law-updates/check")
+def law_updates_check(u=Depends(user)):
+    added, errors = lawupdates.check(days=14)
+    return {"added": added, "errors": errors}
+
+
+@app.post("/api/law-updates/seen")
+def law_updates_seen(u=Depends(user)):
+    db.run("UPDATE law_updates SET seen=1 WHERE seen=0")
+    return {"ok": True}
+
+
+# ---------------- emails filed automatically ----------------
+
+def _file_email(mid: int, raw: bytes, direction: str, who: str):
+    out = store_upload(mid, "email.eml", raw, "message/rfc822", {"name": who, "username": "system"},
+                       label="Email in" if direction == "in" else "Email out")
+    ocr.process_later([d["id"] for d in out], scan=True)
+    return out
+
+
+def _assistant_store(mid, filename, data, mime, who, username, folder):
+    r = store_document(mid, filename, data, mime, who + " (Assistant)", username, folder)
+    ocr.process_later([r["id"]])
+    return r
+
+
+class MailboxIn(BaseModel):
+    address: str
+    password: str
+    host: str | None = None
+    port: int = 993
+    login: str | None = None
+    days_back: int = 30
+
+
+def _mb_public(r):
+    return {k: r[k] for k in ("id", "user_id", "address", "host", "port", "since", "enabled", "last_sync",
+                              "last_error", "filed_count")}
+
+
+@app.get("/api/mailboxes")
+def my_mailboxes(u=Depends(user)):
+    if u["role"] == "admin":
+        rs = db.rows("SELECT b.*, u.name AS owner FROM mailboxes b JOIN users u ON u.id=b.user_id ORDER BY b.id")
+    else:
+        rs = db.rows("SELECT b.*, u.name AS owner FROM mailboxes b JOIN users u ON u.id=b.user_id WHERE b.user_id=?", u["id"])
+    return [{**_mb_public(r), "owner": r["owner"]} for r in rs]
+
+
+@app.post("/api/mailboxes")
+def add_mailbox(body: MailboxIn, u=Depends(user)):
+    addr = body.address.strip().lower()
+    if "@" not in addr:
+        raise HTTPException(400, "Type the full email address")
+    host = (body.host or "").strip() or "mail." + addr.split("@", 1)[1]
+    login = (body.login or "").strip() or addr
+    try:
+        folders = mailsync.test(host, body.port, login, body.password)
+    except Exception as e:
+        raise HTTPException(400, f"Vellum couldn't sign in to {host}. Check the password and server. ({str(e)[:120]})")
+    since = (date.today() - __import__("datetime").timedelta(days=max(0, min(body.days_back, 365)))).isoformat()
+    db.run("INSERT INTO mailboxes(user_id, address, host, port, login, secret, since) VALUES (?,?,?,?,?,?,?)",
+           u["id"], addr, host, body.port, login, mailsync._enc(body.password), since)
+    db.audit(u["username"], "mailbox_connected", None, addr)
+    import threading
+    threading.Thread(target=mailsync.sync_all, daemon=True).start()
+    return {"ok": True, "folders": folders}
+
+
+@app.delete("/api/mailboxes/{bid}")
+def remove_mailbox(bid: int, u=Depends(user)):
+    r = db.one("SELECT * FROM mailboxes WHERE id=?", bid)
+    if not r or (r["user_id"] != u["id"] and u["role"] != "admin"):
+        raise HTTPException(404, "Not found")
+    db.run("DELETE FROM mailboxes WHERE id=?", bid)
+    db.audit(u["username"], "mailbox_removed", None, r["address"])
+    return {"ok": True}
+
+
+@app.post("/api/mailboxes/check")
+def check_mailboxes(u=Depends(user)):
+    import threading
+    threading.Thread(target=mailsync.sync_all, daemon=True).start()
+    return {"ok": True}
+
+
+def _matter_brief(mid):
+    return db.one("SELECT m.id, m.ref, m.title, c.name AS client FROM matters m JOIN clients c ON c.id=m.client_id WHERE m.id=?", mid)
+
+
+@app.get("/api/mail/unfiled")
+def unfiled_mail(u=Depends(user)):
+    q = "SELECT i.* FROM mail_items i JOIN mailboxes b ON b.id=i.mailbox_id WHERE i.status='unfiled'"
+    rs = db.rows(q + ("" if u["role"] == "admin" else " AND b.user_id=?") + " ORDER BY i.sent_on DESC",
+                 *([] if u["role"] == "admin" else [u["id"]]))
+    for r in rs:
+        r["suggestions"] = [b for b in (_matter_brief(i) for i in __import__("json").loads(r["suggestions"] or "[]")) if b]
+        r.pop("stored_name", None)
+    return rs
+
+
+@app.get("/api/mail/count")
+def unfiled_count(u=Depends(user)):
+    return {"unfiled": len(unfiled_mail(u))}
+
+
+def _my_item(iid, u):
+    it = db.one("SELECT i.*, b.user_id FROM mail_items i JOIN mailboxes b ON b.id=i.mailbox_id WHERE i.id=?", iid)
+    if not it or (it["user_id"] != u["id"] and u["role"] != "admin"):
+        raise HTTPException(404, "Not found")
+    return it
+
+
+@app.get("/api/mail/{iid}/text")
+def mail_text(iid: int, u=Depends(user)):
+    it = _my_item(iid, u)
+    if not it["stored_name"]:
+        raise HTTPException(404, "Not found")
+    return {"text": emails.eml_text(crypto.load(it["stored_name"]))[:20000]}
+
+
+@app.post("/api/mail/{iid}/file")
+def mail_file(iid: int, body: dict, u=Depends(user)):
+    mid = int(body.get("matter_id") or 0)
+    if not db.one("SELECT id FROM matters WHERE id=?", mid):
+        raise HTTPException(400, "Choose a matter")
+    _my_item(iid, u)
+    try:
+        mailsync.file_item(iid, mid, u["name"])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    db.audit(u["username"], "email_filed", mid, f"by hand (item {iid})")
+    return {"ok": True}
+
+
+@app.post("/api/mail/{iid}/ignore")
+def mail_ignore(iid: int, u=Depends(user)):
+    _my_item(iid, u)
+    mailsync.ignore_item(iid)
+    return {"ok": True}
+
+
+# ---------------- How we work (the firm's own instructions for the AI) ----------------
+
+@app.get("/api/howwework")
+def howwework(u=Depends(user)):
+    out = playbook.get_all()
+    out["matter_types"] = {a: [t for t, _ in v["types"]] for a, v in practice.MATTER_TYPES.items()}
+    out["can_edit"] = u["role"] == "admin"
+    out["jobs"] = playbook.jobs()
+    return out
+
+
+@app.put("/api/howwework/{key}")
+def howwework_save(key: str, body: dict, u=Depends(admin)):
+    try:
+        playbook.save(key, str(body.get("text") or ""))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    db.audit(u["username"], "howwework_changed", None, key)
+    return {"ok": True}
+
+@app.get("/api/claude-jobs")
+def claude_jobs(u=Depends(user)):
+    return playbook.jobs()
+
+
+@app.post("/api/claude-jobs")
+def claude_job_save(body: dict, u=Depends(admin)):
+    try:
+        j = playbook.save_job(body.get("title"), body.get("text"), bool(body.get("matter", True)), body.get("id"))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    db.audit(u["username"], "claude_job_saved", None, j["title"])
+    return j
+
+
+@app.delete("/api/claude-jobs/{jid}")
+def claude_job_delete(jid: int, u=Depends(admin)):
+    playbook.delete_job(jid)
+    db.audit(u["username"], "claude_job_removed", None, str(jid))
+    return {"ok": True}
+
+
+
+@app.post("/api/howwework/examples")
+async def add_example(title: str = Form(...), kind: str = Form("Other"), text: str = Form(""),
+                      file: UploadFile | None = File(None), u=Depends(admin)):
+    if file is not None and file.filename:
+        data = await file.read()
+        fake = {"filename": file.filename, "mime": file.content_type, "ocr_name": None,
+                "stored_name": crypto.save(data)}
+        try:
+            p = _doc_payload(fake)
+        finally:
+            crypto.delete(fake["stored_name"])
+        text = p.get("text") or ""
+        if not text.strip():
+            raise HTTPException(400, "Vellum couldn't read any text in that file. Use a Word document, or paste the text.")
+    if len(text.strip()) < 40:
+        raise HTTPException(400, "Paste the example, or choose a Word or PDF file")
+    eid = db.run("INSERT INTO firm_examples(title, kind, text, added_by) VALUES (?,?,?,?)",
+                 title.strip()[:200], kind[:60], text[:200000], u["name"])
+    db.audit(u["username"], "example_added", None, title[:100])
+    return {"id": eid}
+
+
+@app.get("/api/howwework/examples/{eid}")
+def get_example(eid: int, u=Depends(user)):
+    e = db.one("SELECT * FROM firm_examples WHERE id=?", eid)
+    if not e:
+        raise HTTPException(404, "Not found")
+    return e
+
+
+@app.delete("/api/howwework/examples/{eid}")
+def del_example(eid: int, u=Depends(admin)):
+    db.run("DELETE FROM firm_examples WHERE id=?", eid)
+    return {"ok": True}
+
+
+# ---------------- To check: AI work waiting for a person to approve ----------------
+
+def _tocheck_rows():
+    notes = db.rows("""SELECT n.id, n.matter_id, n.title, n.created_by, n.created_at, m.ref, c.name AS client
+                       FROM notes n JOIN matters m ON m.id=n.matter_id JOIN clients c ON c.id=m.client_id
+                       WHERE n.kind='ai_draft' AND n.checked_at IS NULL ORDER BY n.id DESC LIMIT 200""")
+    docs = db.rows("""SELECT d.id, d.matter_id, d.filename AS title, d.uploaded_by AS created_by, d.uploaded_at AS created_at,
+                      m.ref, c.name AS client FROM documents d JOIN matters m ON m.id=d.matter_id JOIN clients c ON c.id=m.client_id
+                      WHERE d.uploaded_by LIKE '%(Assistant)%' AND d.checked_at IS NULL ORDER BY d.id DESC LIMIT 200""")
+    return [{**n, "kind": "note"} for n in notes] + [{**d, "kind": "document"} for d in docs]
+
+
+@app.get("/api/tocheck")
+def tocheck(u=Depends(user)):
+    return sorted(_tocheck_rows(), key=lambda r: r["created_at"], reverse=True)
+
+
+@app.get("/api/tocheck/count")
+def tocheck_count(u=Depends(user)):
+    return {"count": len(_tocheck_rows())}
+
+
+@app.post("/api/tocheck/{kind}/{iid}")
+def tocheck_approve(kind: str, iid: int, u=Depends(user)):
+    table = {"note": "notes", "document": "documents"}.get(kind)
+    if not table:
+        raise HTTPException(404, "Not found")
+    r = db.one(f"SELECT matter_id FROM {table} WHERE id=?", iid)
+    if not r:
+        raise HTTPException(404, "Not found")
+    db.run(f"UPDATE {table} SET checked_by=?, checked_at=CURRENT_TIMESTAMP WHERE id=?", u["name"], iid)
+    db.audit(u["username"], "ai_work_checked", r["matter_id"], f"{kind} {iid}")
+    return {"ok": True}
+
+
+# ---------------- Word add-in ----------------
+
+def _base_url(request: Request) -> str:
+    return f"{request.url.scheme}://{request.url.netloc}"
+
+
+@app.get("/office/manifest.xml")
+def office_manifest(request: Request):
+    return Response(officeaddin.manifest(_base_url(request)), media_type="application/xml")
+
+
+@app.get("/office/install-word-addin.cmd")
+def office_installer(request: Request):
+    return Response(officeaddin.installer_cmd(_base_url(request)), media_type="application/octet-stream",
+                    headers={"Content-Disposition": 'attachment; filename="Install Vellum for Word.cmd"'})
+
+
+@app.get("/office/icon-{size}.png")
+def office_icon(size: int):
+    if size not in (16, 32, 64, 80):
+        raise HTTPException(404)
+    return Response(officeaddin.icon_png(size), media_type="image/png", headers={"Cache-Control": "max-age=86400"})
+
+
+@app.get("/office/taskpane.html")
+def office_pane():
+    return FileResponse(os.path.join(STATIC, "office", "taskpane.html"), media_type="text/html")
+
+
+@app.post("/api/documents/{did}/version")
+async def new_version(did: int, file: UploadFile = File(...), u=Depends(user)):
+    """Word's Save to Vellum on a document that came from Vellum: replace it, keep the old copy."""
+    d = _doc(did)
+    data = await file.read()
+    if not data or len(data) > 60 * 1024 * 1024:
+        raise HTTPException(400, "That file is empty or too big")
+    db.run("INSERT INTO document_versions(document_id, stored_name, size, replaced_by) VALUES (?,?,?,?)",
+           did, d["stored_name"], d["size"], u["name"])
+    pages = None
+    try:
+        pages = bundles.page_count(data) if d["filename"].lower().endswith(".pdf") else None
+    except Exception:
+        pass
+    if d.get("ocr_name"):
+        crypto.delete(d["ocr_name"])
+    db.run("UPDATE documents SET stored_name=?, size=?, pages=COALESCE(?, pages), checked_at=NULL, checked_by=NULL, "
+           "ocr_name=NULL, ocr_status=NULL, "
+           "uploaded_by=CASE WHEN uploaded_by LIKE '%(Assistant)%' THEN ? ELSE uploaded_by END WHERE id=?",
+           crypto.save(data), len(data), pages, u["name"], did)
+    db.audit(u["username"], "document_new_version", d["matter_id"], d["filename"])
+    ocr.process_later([did])
+    return {"ok": True, "id": did}
+
+
+@app.get("/api/documents/{did}/versions")
+def doc_versions(did: int, u=Depends(user)):
+    _doc(did)
+    return db.rows("SELECT id, size, replaced_at, replaced_by FROM document_versions WHERE document_id=? ORDER BY id DESC", did)
+
+
+@app.get("/api/versions/{vid}/file")
+def version_file(vid: int, u=Depends(user)):
+    v = db.one("SELECT * FROM document_versions WHERE id=?", vid)
+    if not v:
+        raise HTTPException(404)
+    d = _doc(v["document_id"])
+    db.audit(u["username"], "document_viewed", d["matter_id"], f"{d['filename']} (earlier version)")
+    stem, _, ext = d["filename"].rpartition(".")
+    return Response(crypto.load(v["stored_name"]), media_type=d["mime"] or "application/octet-stream",
+                    headers={"Content-Disposition": f'attachment; filename="{stem} (earlier version {v["replaced_at"][:10]}).{ext}"'})
+
+
+# ---------------- Vellum Assistant ----------------
+
+class AskIn(BaseModel):
+    text: str
+    matter_id: int | None = None
+    chat_id: int | None = None
+
+
+def _chat_or_404(cid, u):
+    c = db.one("SELECT * FROM assistant_chats WHERE id=?", cid)
+    if not c or c["user_id"] != u["id"]:
+        raise HTTPException(404, "Not found")
+    return c
+
+
+@app.get("/api/assistant/chats")
+def assistant_chats(matter_id: int | None = None, u=Depends(user)):
+    q = "SELECT id, matter_id, title, status, cost_gbp, updated_at FROM assistant_chats WHERE user_id=?"
+    args = [u["id"]]
+    if matter_id:
+        q += " AND matter_id=?"
+        args.append(matter_id)
+    return db.rows(q + " ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 50", *args)
+
+
+@app.get("/api/assistant/chats/{cid}")
+def assistant_chat(cid: int, u=Depends(user)):
+    _chat_or_404(cid, u)
+    return assistant.view(cid)
+
+
+@app.post("/api/assistant/ask")
+def assistant_ask(body: AskIn, u=Depends(user)):
+    if not ai.available():
+        raise HTTPException(400, "AI is switched off: add the Anthropic key in Settings.")
+    if not body.text.strip():
+        raise HTTPException(400, "Type a question")
+    if body.chat_id:
+        cid = _chat_or_404(body.chat_id, u)["id"]
+    else:
+        if body.matter_id:
+            matter_or_404(body.matter_id)
+        cid = db.run("INSERT INTO assistant_chats(user_id, matter_id) VALUES (?,?)", u["id"], body.matter_id)
+    try:
+        assistant.ask(cid, body.text.strip()[:20000], u)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    db.audit(u["username"], "assistant_asked", body.matter_id, body.text[:200])
+    return {"chat_id": cid}
+
+
+@app.delete("/api/assistant/chats/{cid}")
+def assistant_delete(cid: int, u=Depends(user)):
+    c = _chat_or_404(cid, u)
+    if c["status"] == "working":
+        raise HTTPException(400, "Wait until it has finished")
+    db.run("DELETE FROM assistant_msgs WHERE chat_id=?", cid)
+    db.run("DELETE FROM assistant_chats WHERE id=?", cid)
+    return {"ok": True}
+
+
+# ---------------- clients & matters ----------------
+
+class ClientIn(BaseModel):
+    name: str
+    dob: str | None = None
+    nationality: str | None = None
+    email: str | None = None
+    phone: str | None = None
+    address: str | None = None
+    ho_ref: str | None = None
+    passport_no: str | None = None
+    language: str | None = None
+
+
+class MatterIn(BaseModel):
+    client: ClientIn | None = None
+    client_id: int | None = None
+    title: str
+    area: str
+    matter_type: str | None = None
+    funding: str | None = None
+    forum: str | None = None
+    court_ref: str | None = None
+    fee_earner: str | None = None
+    next_date: str | None = None
+    next_date_note: str | None = None
+    person_responsible: str | None = None
+    person_acting: str | None = None
+    person_assisting: str | None = None
+    referrer: str | None = None
+    fee_estimate: float | None = None
+    other_side: str | None = None
+    conflict_names: list[str] = []
+
+
+@app.get("/api/matter-types")
+def matter_types(u=Depends(user)):
+    return {"areas": practice.MATTER_TYPES, "funding": practice.FUNDING, "methods": accounts.METHODS, "folders": FOLDERS,
+            "roles": workspace.ROLES, "staff": [r["name"] for r in db.rows("SELECT name FROM users ORDER BY name")],
+            "referrers": ["Existing client", "Recommendation", "Website", "Google", "Social media", "Community or mosque",
+                          "Another solicitor", "Legal aid referral", "Other"]}
+
+
+@app.get("/api/clients")
+def clients(u=Depends(user)):
+    return db.rows("SELECT id, name, nationality FROM clients ORDER BY name")
+
+
+def next_ref(area: str) -> str:
+    prefix = {"family": "FAM", "immigration": "IMM"}.get(area, "GEN")
+    n = db.one("SELECT COUNT(*) AS n FROM matters WHERE area=?", area)["n"] + 1
+    return f"{prefix}-{date.today().year % 100:02d}{n:04d}"
+
+
+@app.post("/api/matters")
+def create_matter(body: MatterIn, u=Depends(user)):
+    if body.area not in practice.MATTER_TYPES:
+        raise HTTPException(400, "Choose the area of law")
+    cid = body.client_id
+    if not cid:
+        if not body.client:
+            raise HTTPException(400, "Choose or add a client")
+        c = body.client.model_dump()
+        cid = db.run(f"INSERT INTO clients({','.join(c)}) VALUES ({','.join('?' * len(c))})", *c.values())
+    ref = next_ref(body.area)
+    responsible = body.person_responsible or body.fee_earner or u["name"]
+    mid = db.run("""INSERT INTO matters(ref, client_id, title, area, matter_type, funding, forum, court_ref, fee_earner, next_date,
+                    next_date_note, person_responsible, person_acting, person_assisting, referrer, fee_estimate_pence)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", ref, cid, body.title, body.area, body.matter_type, body.funding,
+                 body.forum, body.court_ref, responsible, body.next_date, body.next_date_note, responsible,
+                 body.person_acting or responsible, body.person_assisting, body.referrer,
+                 round(body.fee_estimate * 100) if body.fee_estimate else None)
+    db.audit(u["username"], "matter_created", mid, ref)
+    if body.other_side and body.other_side.strip():
+        card = db.run("INSERT INTO cards(name) VALUES (?)", body.other_side.strip()[:200])
+        db.run("INSERT INTO matter_cards(matter_id, card_id, role) VALUES (?,?,?)", mid, card, "Other side")
+    names = [n for n in body.conflict_names if n and n.strip()]
+    if names:
+        hits = [h for h in workspace.conflict_check(names) if h.get("matter_id") != mid]
+        workspace.record_check(names, hits, u["name"], mid)
+        db.run("INSERT INTO notes(matter_id, kind, title, body, created_by) VALUES (?,?,?,?,?)", mid, "note",
+               "Conflict check", f"Names checked: {', '.join(names)}.\n" + (
+                   "No matches found in Vellum." if not hits else "Matches found and reviewed before opening:\n" +
+                   "\n".join("- " + h["detail"] for h in hits)), u["name"])
+    return {"id": mid, "ref": ref}
+
+
+@app.get("/api/matters/{mid}")
+def get_matter(mid: int, u=Depends(user)):
+    m = matter_or_404(mid)
+    m["client"] = db.one("SELECT * FROM clients WHERE id=?", m["client_id"])
+    m["documents"] = db.rows("SELECT id, filename, mime, size, category, sensitive, pages, uploaded_by, uploaded_at, summary, ocr_status, "
+                             "pinned, (SELECT COUNT(*) FROM document_versions v WHERE v.document_id=documents.id) AS versions "
+                             "FROM documents WHERE matter_id=? AND deleted_at IS NULL ORDER BY uploaded_at DESC, id DESC", mid)
+    m["deleted_documents"] = db.rows("SELECT id, filename, category, deleted_at, deleted_by FROM documents "
+                                     "WHERE matter_id=? AND deleted_at IS NOT NULL ORDER BY deleted_at DESC", mid)
+    m["cards"] = workspace.card_rows(mid)
+    m["transactions"] = db.rows("""SELECT t.*, a.kind AS account, a.name AS bank_name FROM transactions t JOIN bank_accounts a ON a.id=t.bank_account_id
+                                   WHERE t.matter_id=? ORDER BY t.tx_date, t.id""", mid)
+    m["bundles"] = db.rows("SELECT * FROM bundles WHERE matter_id=? ORDER BY id DESC", mid)
+    m["file_notes"] = m.get("notes")
+    m["notes"] = db.rows("SELECT * FROM notes WHERE matter_id=? ORDER BY id DESC", mid)
+    m["tasks"] = db.rows("SELECT * FROM tasks WHERE matter_id=? ORDER BY done, due_date IS NULL, due_date", mid)
+    m["time"] = db.rows("SELECT * FROM time_entries WHERE matter_id=? ORDER BY entry_date DESC, id DESC", mid)
+    m["invoices"] = db.rows("SELECT * FROM invoices WHERE matter_id=? ORDER BY id DESC", mid)
+    m["funds_requests"] = db.rows("SELECT * FROM funds_requests WHERE matter_id=? ORDER BY id DESC", mid)
+    for i in m["invoices"]:
+        i["unpaid"] = accounts.invoice_unpaid(i["id"])
+    m.update(accounts.matter_summary(mid))
+    m["banks"] = db.rows("SELECT id, name, kind FROM bank_accounts ORDER BY kind, id")
+    m["id_check"] = compliance.id_status(m["client_id"])
+    m["undertakings"] = db.rows("SELECT * FROM undertakings WHERE matter_id=? ORDER BY discharged_on IS NOT NULL, given_on DESC", mid)
+    m["complaints"] = db.rows("SELECT * FROM complaints WHERE matter_id=? ORDER BY received DESC", mid)
+    m["reviews"] = compliance.reviews(mid)
+    m["wip"] = sum(round(t["minutes"] / 60 * (t["rate_pence"] or user_rate(t["user_name"]))) for t in m["time"] if not t["invoice_id"])
+    m["banks_ready"] = bool(db.one("SELECT 1 FROM bank_accounts WHERE kind='client'")) and \
+        bool(db.one("SELECT 1 FROM bank_accounts WHERE kind='office'"))
+    if u:
+        db.audit(u["username"], "matter_opened", mid)
+    return m
+
+
+@app.patch("/api/matters/{mid}")
+def update_matter(mid: int, body: dict, u=Depends(user)):
+    matter_or_404(mid)
+    allowed = {"title", "forum", "court_ref", "fee_earner", "status", "next_date", "next_date_note", "notes", "matter_type", "funding",
+               "person_responsible", "person_acting", "person_assisting", "referrer"}
+    sets = {k: v for k, v in body.items() if k in allowed}
+    if "fee_estimate" in body:
+        try:
+            sets["fee_estimate_pence"] = round(float(body["fee_estimate"]) * 100) if body["fee_estimate"] not in (None, "") else None
+        except ValueError:
+            raise HTTPException(400, "The fee estimate should be an amount, like 1500")
+    if sets.get("person_responsible"):
+        sets["fee_earner"] = sets["person_responsible"]
+    if sets:
+        db.run(f"UPDATE matters SET {', '.join(k + '=?' for k in sets)} WHERE id=?", *sets.values(), mid)
+    if "client" in body:
+        m = matter_or_404(mid)
+        callowed = {"name", "dob", "nationality", "email", "phone", "address", "ho_ref", "passport_no", "language"}
+        cs = {k: v for k, v in body["client"].items() if k in callowed}
+        if cs:
+            db.run(f"UPDATE clients SET {', '.join(k + '=?' for k in cs)} WHERE id=?", *cs.values(), m["client_id"])
+    db.audit(u["username"], "matter_updated", mid, ",".join(sets))
+    return {"ok": True}
+
+
+# ---------------- documents ----------------
+
+FOLDERS = ["Correspondence", "Emails", "WhatsApp", "Attendance notes", "Client documents", "Home Office", "Court and tribunal",
+           "Evidence", "Drafts", "Bills and accounts", "Voice notes"]
+
+
+def guess_folder(filename: str, mime: str | None = None) -> str:
+    n = filename.lower()
+    if n.endswith((".eml", ".msg")) or n.startswith("email "):
+        return "Emails"
+    if voice.is_audio(filename, mime):
+        return "Voice notes"
+    if " - transcript (" in n or "english translation.txt" in n or "attendance" in n:
+        return "Attendance notes"
+    if n.startswith(("invoice ", "request for funds")):
+        return "Bills and accounts"
+    if re.search(r"passport|brp|birth cert|marriage cert|bank statement|payslip|p60|utility|tenancy|id card", n):
+        return "Client documents"
+    if re.search(r"refusal|home office|ukvi|decision|biometric|bra\b|ho letter", n):
+        return "Home Office"
+    if re.search(r"tribunal|court|directions|order|hearing|c100|form e|fdr|skeleton", n):
+        return "Court and tribunal"
+    if re.search(r"draft", n):
+        return "Drafts"
+    return "Correspondence"
+
+
+def store_document(mid: int, filename: str, data: bytes, mime: str | None, who: str, username: str, folder: str | None = None) -> dict:
+    mime = mime or mimetypes.guess_type(filename)[0]
+    pages = None
+    try:
+        pages = bundles.page_count(data) if filename.lower().endswith(".pdf") else None
+    except Exception:
+        pass
+    sensitive = 1 if SENSITIVE_WORDS.search(filename) else 0
+    stored = crypto.save(data)
+    did = db.run("""INSERT INTO documents(matter_id, filename, mime, size, stored_name, sensitive, pages, uploaded_by, category)
+                    VALUES (?,?,?,?,?,?,?,?,?)""", mid, filename, mime, len(data), stored, sensitive, pages, who,
+                 folder or guess_folder(filename, mime))
+    db.audit(username, "document_uploaded", mid, filename)
+    return {"id": did, "filename": filename, "sensitive": sensitive}
+
+
+def _safe_name(s: str) -> str:
+    return re.sub(r'[\\/:*?"<>|\r\n]+', " ", s).strip()[:120]
+
+
+def store_upload(mid: int, filename: str, data: bytes, mime, u, label: str = "Email") -> list[dict]:
+    """Emails are saved with their date and subject in the name, and each attachment separately."""
+    low = filename.lower()
+    if low.endswith((".zip", ".txt")) and whatsapp.is_whatsapp(filename, data):
+        chat, media = whatsapp.unpack(filename, data)
+        msgs = whatsapp.parse(chat)
+        if msgs:
+            title = _safe_name(whatsapp.title_for(msgs, filename))
+            out = [store_document(mid, title + ".pdf", whatsapp.to_pdf(msgs, title), "application/pdf",
+                                  u["name"], u["username"], "WhatsApp"),
+                   store_document(mid, title + " (original export).txt", chat.encode("utf-8"), "text/plain",
+                                  u["name"], u["username"], "WhatsApp")]
+            sent = {m["attachment"]: m["when"][:10] for m in msgs if m["attachment"]}
+            for name, mdata in media:
+                if name.lower().endswith(".webp") and len(mdata) < 60_000:   # stickers
+                    continue
+                when = sent.get(name, "")
+                out.append(store_document(mid, _safe_name(f"WhatsApp {when} - {name}".replace("  ", " ")), mdata, None,
+                                          u["name"], u["username"], "WhatsApp"))
+            db.audit(u["username"], "whatsapp_imported", mid, f"{title}: {len(msgs)} messages, {len(media)} files")
+            return out
+    if low.endswith((".eml", ".msg")):
+        try:
+            e = emails.parse_msg(data) if low.endswith(".msg") else emails.parse_eml(data)
+        except Exception:
+            e = None
+        if e:
+            base = _safe_name(f"{label} {e['date']} - {e['subject'] or 'no subject'}".replace("  ", " "))
+            out = [store_document(mid, base + low[-4:], data, None, u["name"], u["username"])]
+            for name, adata, amime in e["attachments"]:
+                is_img = name.lower().endswith((".png", ".gif", ".jpg", ".jpeg"))
+                if adata and (not is_img or len(adata) > 30_000):   # skip little signature logos
+                    out.append(store_document(mid, _safe_name(f"{e['subject'][:40]} - {name}"), adata, amime,
+                                              u["name"], u["username"]))
+            return out
+    return [store_document(mid, filename, data, mime, u["name"], u["username"])]
+
+
+@app.post("/api/matters/{mid}/documents")
+async def upload(mid: int, files: list[UploadFile] = File(...), folder: str = Form(""), u=Depends(user)):
+    matter_or_404(mid)
+    out = []
+    for f in files:
+        data = await f.read()
+        if len(data) > 60 * 1024 * 1024:
+            raise HTTPException(413, f"{f.filename} is over 60 MB")
+        out += store_upload(mid, os.path.basename(f.filename or "file"), data, f.content_type, u)
+    if folder:
+        for d in out:
+            if not d["filename"].lower().endswith((".eml", ".msg")):
+                db.run("UPDATE documents SET category=? WHERE id=?", folder[:60], d["id"])
+    ocr.process_later([d["id"] for d in out], scan=True)
+    return out
+
+
+def _doc(did: int):
+    d = db.one("SELECT * FROM documents WHERE id=?", did)
+    if not d:
+        raise HTTPException(404, "Document not found")
+    return d
+
+
+@app.get("/api/documents/{did}")
+def doc_info(did: int, u=Depends(user)):
+    d = _doc(did)
+    m = matter_or_404(d["matter_id"])
+    c = db.one("SELECT name FROM clients WHERE id=?", m["client_id"])
+    out = {k: d[k] for k in ("id", "matter_id", "filename", "mime", "sensitive", "summary", "pages")}
+    out.update(client=c["name"], matter_title=m["title"], matter_ref=m["ref"], area=m["area"])
+    low = d["filename"].lower()
+    if low.endswith((".docx", ".eml", ".msg", ".txt")):
+        out["text"] = search.extract_text(d)[:20000]
+    return out
+
+
+@app.get("/api/documents/{did}/file")
+def download(did: int, download: int = 0, u=Depends(user)):
+    d = _doc(did)
+    data = crypto.load(d["stored_name"])
+    db.audit(u["username"], "sensitive_document_viewed" if d["sensitive"] else "document_viewed",
+             d["matter_id"], d["filename"])
+    disp = "attachment" if download else "inline"
+    if d["filename"].lower().endswith(".docx"):
+        data = officeaddin.stamp_docx(data, did)     # so the Word add-in knows where to save it back
+    return Response(data, media_type=d["mime"] or "application/octet-stream",
+                    headers={"Content-Disposition": f'{disp}; filename="{d["filename"]}"'})
+
+
+@app.patch("/api/documents/{did}")
+def update_doc(did: int, body: dict, u=Depends(user)):
+    d = _doc(did)
+    sets = {k: v for k, v in body.items() if k in {"filename", "category", "sensitive", "pinned", "matter_id"}}
+    if "filename" in sets:
+        name = _safe_name(str(sets["filename"]))
+        old_ext = d["filename"].rsplit(".", 1)[-1] if "." in d["filename"] else ""
+        if old_ext and not name.lower().endswith("." + old_ext.lower()):
+            name += "." + old_ext
+        if not name.strip(". "):
+            raise HTTPException(400, "Type a name")
+        sets["filename"] = name
+    if "matter_id" in sets:
+        to = db.one("SELECT id, ref FROM matters WHERE id=?", int(sets["matter_id"] or 0))
+        if not to:
+            raise HTTPException(400, "Choose the matter to move it to")
+        if db.one("SELECT 1 FROM bundle_items WHERE document_id=?", did):
+            raise HTTPException(400, "Take this document out of its bundle first")
+        sets["matter_id"] = to["id"]
+        db.audit(u["username"], "document_moved_out", d["matter_id"], f"{d['filename']} to {to['ref']}")
+        db.audit(u["username"], "document_moved_in", to["id"], d["filename"])
+    if "category" in sets:
+        sets["category"] = (str(sets["category"]).strip() or "Correspondence")[:60]
+    if sets:
+        db.run(f"UPDATE documents SET {', '.join(k + '=?' for k in sets)} WHERE id=?", *sets.values(), did)
+        if "matter_id" in sets or "filename" in sets:
+            search.index_document(did)
+    db.audit(u["username"], "document_updated", d["matter_id"], d["filename"])
+    return {"ok": True}
+
+
+@app.delete("/api/documents/{did}")
+def delete_doc(did: int, u=Depends(user)):
+    d = _doc(did)
+    if db.one("SELECT 1 FROM bundle_items WHERE document_id=?", did):
+        raise HTTPException(400, "Take this document out of its bundle first")
+    # deleted items stay recoverable until someone deletes them for good
+    search.remove_document(did)
+    db.run("UPDATE documents SET deleted_at=CURRENT_TIMESTAMP, deleted_by=?, pinned=0 WHERE id=?", u["name"], did)
+    db.audit(u["username"], "document_deleted", d["matter_id"], d["filename"])
+    return {"ok": True}
+
+
+@app.post("/api/documents/{did}/restore")
+def restore_doc(did: int, u=Depends(user)):
+    d = _doc(did)
+    db.run("UPDATE documents SET deleted_at=NULL, deleted_by=NULL WHERE id=?", did)
+    db.audit(u["username"], "document_restored", d["matter_id"], d["filename"])
+    import threading
+    threading.Thread(target=search.index_document, args=(did,), daemon=True).start()
+    return {"ok": True}
+
+
+@app.delete("/api/documents/{did}/forever")
+def purge_doc(did: int, u=Depends(admin)):
+    d = _doc(did)
+    if not d["deleted_at"]:
+        raise HTTPException(400, "Delete it first")
+    crypto.delete(d["stored_name"])
+    if d.get("ocr_name"):
+        crypto.delete(d["ocr_name"])
+    for v in db.rows("SELECT stored_name FROM document_versions WHERE document_id=?", did):
+        crypto.delete(v["stored_name"])
+    db.run("DELETE FROM document_versions WHERE document_id=?", did)
+    db.run("DELETE FROM documents WHERE id=?", did)
+    db.audit(u["username"], "document_deleted_forever", d["matter_id"], d["filename"])
+    return {"ok": True}
+
+
+@app.post("/api/documents/{did}/duplicate")
+def duplicate_doc(did: int, u=Depends(user)):
+    d = _doc(did)
+    stem, dot, ext = d["filename"].rpartition(".")
+    name = f"{stem} (copy).{ext}" if dot else d["filename"] + " (copy)"
+    r = store_document(d["matter_id"], name, crypto.load(d["stored_name"]), d["mime"], u["name"], u["username"], d["category"])
+    ocr.process_later([r["id"]])
+    return r
+
+
+@app.post("/api/documents/{did}/pdf")
+def doc_to_pdf(did: int, u=Depends(user)):
+    d = _doc(did)
+    if d["filename"].lower().endswith(".pdf"):
+        raise HTTPException(400, "It's already a PDF")
+    try:
+        pdf = bundles.to_pdf(crypto.load(d["stored_name"]), d["filename"], d["mime"])
+    except Exception as e:
+        raise HTTPException(400, f"Couldn't make a PDF of this file ({str(e)[:100]})")
+    if not pdf:
+        raise HTTPException(400, "Couldn't make a PDF of this kind of file")
+    r = store_document(d["matter_id"], d["filename"].rsplit(".", 1)[0] + ".pdf", pdf, "application/pdf",
+                       u["name"], u["username"], d["category"])
+    ocr.process_later([r["id"]])
+    return r
+
+
+@app.get("/api/matters/{mid}/document-list.pdf")
+def document_list_pdf(mid: int, u=Depends(user)):
+    """A printable list of every document on the matter."""
+    m = get_matter(mid, None)
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, TableStyle, Spacer
+    from reportlab.lib import colors
+    from xml.sax.saxutils import escape
+    st = getSampleStyleSheet()
+    rows = [["Date", "Folder", "Document"]] + [[d["uploaded_at"][:10], d["category"] or "", Paragraph(escape(d["filename"]), st["Normal"])]
+                                               for d in sorted(m["documents"], key=lambda d: (d["category"] or "", d["uploaded_at"]))]
+    buf = io.BytesIO()
+    t = Table(rows, colWidths=[70, 110, 330], repeatRows=1)
+    t.setStyle(TableStyle([("FONTSIZE", (0, 0), (-1, -1), 9), ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#eef1f5")),
+                           ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#d5dce6")), ("VALIGN", (0, 0), (-1, -1), "TOP")]))
+    SimpleDocTemplate(buf, title=f"{m['ref']} documents").build(
+        [Paragraph(escape(f"{m['ref']} · {m['client']['name']} · {m['title']}"), st["Heading2"]),
+         Paragraph(f"Document list printed {practice.ukdate(date.today())}: {len(m['documents'])} documents", st["Normal"]), Spacer(1, 8), t])
+    db.audit(u["username"], "document_list_printed", mid)
+    return Response(buf.getvalue(), media_type="application/pdf",
+                    headers={"Content-Disposition": f'inline; filename="{m["ref"]} document list.pdf"'})
+
+
+# ---------------- new email (opens in Outlook, ready to send) ----------------
+
+class EmailDraftIn(BaseModel):
+    to: list[str] = []
+    cc: list[str] = []
+    subject: str = ""
+    body: str = ""
+    document_ids: list[int] = []
+    brief: str = ""
+
+
+@app.post("/api/matters/{mid}/email-ai")
+def email_ai(mid: int, body: EmailDraftIn, u=Depends(user)):
+    """Claude writes the email in the firm's style from a one-line brief (and any documents ticked)."""
+    m = matter_or_404(mid)
+    client = db.one("SELECT * FROM clients WHERE id=?", m["client_id"])
+    docs = [_doc(i) for i in body.document_ids[:8]]
+    if any(d["matter_id"] != mid for d in docs):
+        raise HTTPException(400, "Document belongs to another matter")
+    to = ", ".join(body.to) or "the client"
+    instruction = ("Write an email from the firm. It is going to: " + to + ". What it should say: " + (body.brief or "(see the documents)") +
+                   "\nUse the matter record and documents for facts. Reply with the subject on the first line starting 'Subject: ', "
+                   "then a blank line, then the email body only (no placeholders for the sender's details beyond the sign-off name "
+                   f"{u['name']}). Plain text, no Markdown.")
+    try:
+        res = ai.run(instruction, [_doc_payload(d) for d in docs], client, _matter_record(mid), model=ai.STANDARD_MODEL, area=m["area"],
+                     house=playbook.text_for(m["area"], m.get("matter_type"), with_examples=False) + playbook.example_excerpts("Email"))
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
+    text = res["text"].strip()
+    subject, _, rest = text.partition("\n")
+    if subject.lower().startswith("subject:"):
+        subject, text = subject[8:].strip(), rest.strip()
+    else:
+        subject = body.subject or m["title"]
+    db.audit(u["username"], "ai_request", mid, "email draft")
+    return {"subject": subject, "body": text, "cost_gbp": res["cost_gbp"], "citations": res.get("verified") or []}
+
+
+@app.post("/api/matters/{mid}/email.eml")
+def email_eml(mid: int, body: EmailDraftIn, u=Depends(user)):
+    from email.message import EmailMessage
+    m = matter_or_404(mid)
+    msg = EmailMessage()
+    msg["X-Unsent"] = "1"            # Outlook opens it as a new email ready to send
+    if body.to:
+        msg["To"] = ", ".join(body.to)
+    if body.cc:
+        msg["Cc"] = ", ".join(body.cc)
+    subj = body.subject.strip() or m["title"]
+    if m["ref"] not in subj:
+        subj += f" [Our ref: {m['ref']}]"   # so the reply files itself to this matter
+    msg["Subject"] = subj
+    msg.set_content(body.body or "")
+    for did in body.document_ids[:20]:
+        d = _doc(did)
+        if d["matter_id"] != mid:
+            raise HTTPException(400, "Document belongs to another matter")
+        mt = (d["mime"] or "application/octet-stream").split("/", 1)
+        msg.add_attachment(crypto.load(d["stored_name"]), maintype=mt[0], subtype=mt[1] if len(mt) > 1 else "octet-stream",
+                           filename=d["filename"])
+    db.audit(u["username"], "email_drafted", mid, subj[:150])
+    return Response(msg.as_bytes(), media_type="message/rfc822",
+                    headers={"Content-Disposition": f'attachment; filename="{_safe_name(subj)[:60] or "email"}.eml"'})
+
+
+# ---------------- cards: everyone else on a matter ----------------
+
+class CardIn(BaseModel):
+    name: str
+    kind: str = "person"
+    organisation: str | None = None
+    email: str | None = None
+    phone: str | None = None
+    address: str | None = None
+    reference: str | None = None
+    notes: str | None = None
+
+
+class CardLinkIn(BaseModel):
+    role: str
+    card_id: int | None = None
+    card: CardIn | None = None
+    reference: str | None = None
+
+
+@app.get("/api/cards")
+def cards_search(q: str = "", u=Depends(user)):
+    return workspace.find_cards(q)
+
+
+@app.post("/api/matters/{mid}/cards")
+def add_matter_card(mid: int, body: CardLinkIn, u=Depends(user)):
+    matter_or_404(mid)
+    if body.role not in workspace.ROLES:
+        raise HTTPException(400, "Choose who they are")
+    cid = body.card_id
+    if not cid:
+        if not body.card or not body.card.name.strip():
+            raise HTTPException(400, "Type their name")
+        c = body.card.model_dump()
+        cid = db.run(f"INSERT INTO cards({','.join(c)}) VALUES ({','.join('?' * len(c))})", *c.values())
+    elif not db.one("SELECT id FROM cards WHERE id=?", cid):
+        raise HTTPException(404, "Not found")
+    lid = db.run("INSERT INTO matter_cards(matter_id, card_id, role, reference) VALUES (?,?,?,?)", mid, cid, body.role, body.reference)
+    db.audit(u["username"], "card_added", mid, body.role)
+    return {"id": lid, "card_id": cid}
+
+
+@app.patch("/api/cards/{cid}")
+def update_card(cid: int, body: dict, u=Depends(user)):
+    sets = {k: v for k, v in body.items() if k in {"name", "kind", "organisation", "email", "phone", "address", "reference", "notes"}}
+    if sets:
+        db.run(f"UPDATE cards SET {', '.join(k + '=?' for k in sets)} WHERE id=?", *sets.values(), cid)
+    if "matter_reference" in body and body.get("link_id"):
+        db.run("UPDATE matter_cards SET reference=? WHERE id=?", body["matter_reference"], body["link_id"])
+    return {"ok": True}
+
+
+@app.delete("/api/matter-cards/{lid}")
+def remove_matter_card(lid: int, u=Depends(user)):
+    r = db.one("SELECT * FROM matter_cards WHERE id=?", lid)
+    if r:
+        db.run("DELETE FROM matter_cards WHERE id=?", lid)
+        db.audit(u["username"], "card_removed", r["matter_id"], r["role"])
+    return {"ok": True}
+
+
+# ---------------- conflict check ----------------
+
+class ConflictIn(BaseModel):
+    names: list[str]
+    matter_id: int | None = None
+    record: bool = False
+
+
+@app.post("/api/conflicts")
+def conflicts(body: ConflictIn, u=Depends(user)):
+    names = [n.strip() for n in body.names if n and n.strip()][:10]
+    hits = [h for h in workspace.conflict_check(names) if not body.matter_id or h.get("matter_id") != body.matter_id]
+    if body.record:
+        workspace.record_check(names, hits, u["name"], body.matter_id)
+    db.audit(u["username"], "conflict_check", body.matter_id, "; ".join(names)[:200])
+    return {"hits": hits}
+
+
+# ---------------- calendar ----------------
+
+@app.get("/api/calendar")
+def calendar(start: str, end: str, u=Depends(user)):
+    return workspace.events(start, end)
+
+
+@app.get("/api/calendar/link")
+def calendar_link(request: Request, u=Depends(user)):
+    return {"url": f"{_base_url(request)}/calendar/{workspace.calendar_token(u['id'])}.ics"}
+
+
+@app.get("/calendar/{token}.ics")
+def calendar_feed(token: str):
+    u = db.one("SELECT * FROM users WHERE calendar_token=?", token) if len(token) > 20 else None
+    if not u:
+        raise HTTPException(404)
+    return Response(workspace.ics(u), media_type="text/calendar")
+
+
+# ---------------- timesheet ----------------
+
+@app.get("/api/timesheet")
+def timesheet(day: str = "", u=Depends(user)):
+    day = day or date.today().isoformat()
+    entries = db.rows("""SELECT t.*, m.ref, c.name AS client FROM time_entries t JOIN matters m ON m.id=t.matter_id
+                         JOIN clients c ON c.id=m.client_id WHERE t.user_name=? AND t.entry_date=? ORDER BY t.id""", u["name"], day)
+    return {"day": day, "entries": entries, "suggestions": workspace.suggest_time(u, day), "rate": user_rate(u["name"])}
+
+
+# ---------------- reports ----------------
+
+@app.get("/api/reports")
+def reports(u=Depends(admin)):
+    r = workspace.reports(user_rate)
+    today = date.today()
+    aged = {"0-30": 0, "31-60": 0, "61-90": 0, "Over 90": 0}
+    debtors = []
+    for i in db.rows("""SELECT i.*, m.ref, c.name AS client FROM invoices i JOIN matters m ON m.id=i.matter_id
+                        JOIN clients c ON c.id=m.client_id"""):
+        unpaid = accounts.invoice_unpaid(i["id"])
+        if unpaid <= 0:
+            continue
+        days = (today - date.fromisoformat(i["issue_date"])).days
+        band = "0-30" if days <= 30 else "31-60" if days <= 60 else "61-90" if days <= 90 else "Over 90"
+        aged[band] += unpaid
+        debtors.append({"matter_id": i["matter_id"], "ref": i["ref"], "client": i["client"], "number": i["number"],
+                        "issue_date": i["issue_date"], "days": days, "unpaid": unpaid})
+    r["aged"] = aged
+    r["debtors"] = sorted(debtors, key=lambda d: -d["days"])
+    r["client_money"] = [x for x in (dict(matter_id=m["id"], ref=m["ref"], client=m["client"], held=accounts.client_balance(m["id"]))
+                                     for m in db.rows("SELECT m.id, m.ref, c.name AS client FROM matters m JOIN clients c ON c.id=m.client_id"))
+                         if x["held"]]
+    return r
+
+
+# ---------------- accounts ----------------
+
+class MoneyIn(BaseModel):
+    kind: str
+    amount: float
+    tx_date: str
+    description: str = ""
+    payee: str = ""
+    reference: str = ""
+    invoice_id: int | None = None
+    method: str = ""
+    bank_id: int | None = None
+    to_matter_id: int | None = None
+
+
+@app.post("/api/matters/{mid}/money")
+def record_money(mid: int, body: MoneyIn, u=Depends(user)):
+    matter_or_404(mid)
+    try:
+        ids = accounts.record(body.kind, mid, round(body.amount * 100), body.tx_date, body.description, u["name"],
+                              body.payee, body.reference, body.invoice_id, body.method, body.bank_id, body.to_matter_id)
+    except accounts.RuleError as e:
+        raise HTTPException(400, str(e))
+    return {"ids": ids}
+
+
+class FundsReq(BaseModel):
+    amount: float
+    reason: str = ""
+    due_date: str | None = None
+
+
+@app.post("/api/matters/{mid}/funds-request")
+def request_funds(mid: int, body: FundsReq, u=Depends(user)):
+    m = matter_or_404(mid)
+    if body.amount <= 0:
+        raise HTTPException(400, "Enter the amount to ask for")
+    c = db.one("SELECT * FROM clients WHERE id=?", m["client_id"])
+    n = db.one("SELECT COUNT(*) AS n FROM funds_requests WHERE matter_id=?", mid)["n"] + 1
+    number = f"{m['ref']}-R{n}"
+    pdf = practice.funds_request_pdf(m, c, round(body.amount * 100), body.reason, body.due_date or None, number)
+    d = store_document(mid, f"Request for funds {number}.pdf", pdf, "application/pdf", u["name"], u["username"])
+    db.run("INSERT INTO funds_requests(matter_id, amount_pence, reason, due_date, document_id, requested_by) VALUES (?,?,?,?,?,?)",
+           mid, round(body.amount * 100), body.reason, body.due_date or None, d["id"], u["name"])
+    return {"document_id": d["id"], "number": number}
+
+
+@app.get("/api/address")
+def address_suggest(q: str = "", u=Depends(user)):
+    """Suggestions for an address box (see address.py: only the typed words are sent)."""
+    try:
+        return address.suggest(q[:120])
+    except Exception:
+        return {"full": False, "items": [], "offline": True}
+
+
+@app.get("/api/address/pick")
+def address_pick(id: str, typed: str = "", u=Depends(user)):
+    try:
+        return address.pick(id[:40], typed[:200])
+    except Exception:
+        raise HTTPException(502, "Couldn't look up that address just now. Type it in instead.")
+
+
+@app.post("/api/voice/text")
+async def voice_text(audio: UploadFile = File(...), u=Depends(user)):
+    """Speak instead of typing (e.g. in Find anything). Typed out on this server; nothing leaves it."""
+    import tempfile
+    from starlette.concurrency import run_in_threadpool
+    if not voice.available():
+        raise HTTPException(400, "Speaking isn't installed on this server")
+    data = await audio.read()
+    if len(data) < 2000:
+        raise HTTPException(400, "Didn't catch anything. Try again.")
+    with tempfile.NamedTemporaryFile(suffix=".webm", delete=False) as f:
+        f.write(data)
+        path = f.name
+    try:
+        text = await run_in_threadpool(voice.dictate, path)
+    finally:
+        os.unlink(path)
+    return {"text": text.strip()}
+
+
+@app.post("/api/voice/fill")
+async def voice_fill(audio: UploadFile = File(...), fields: str = Form(...), u=Depends(user)):
+    """Speak-to-fill: the recording is typed out on this server, then (if AI is on) sorted into the form's boxes."""
+    import json
+    import tempfile
+    from starlette.concurrency import run_in_threadpool
+    if not voice.available():
+        raise HTTPException(400, "Speaking into forms isn't installed on this server")
+    data = await audio.read()
+    if len(data) < 2000:
+        raise HTTPException(400, "Didn't catch anything. Hold the button a little longer and speak clearly.")
+    with tempfile.NamedTemporaryFile(suffix=".webm", delete=False) as f:
+        f.write(data)
+        path = f.name
+    try:
+        text = await run_in_threadpool(voice.dictate, path)
+    finally:
+        os.unlink(path)
+    values = {}
+    if text.strip() and ai.available():
+        try:
+            values = await run_in_threadpool(ai.extract_fields, text, json.loads(fields))
+        except Exception:
+            values = {}
+    db.audit(u["username"], "voice_fill", None, f"{len(values)} fields")
+    return {"text": text, "values": values, "ai": ai.available()}
+
+
+class Reverse(BaseModel):
+    reason: str
+
+
+@app.post("/api/transactions/{tid}/reverse")
+def reverse_tx(tid: int, body: Reverse, u=Depends(user)):
+    if not body.reason.strip():
+        raise HTTPException(400, "Say why it's being corrected")
+    try:
+        accounts.reverse(tid, body.reason, u["name"])
+    except accounts.RuleError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+class BankIn(BaseModel):
+    name: str
+    kind: str
+    sort_code: str = ""
+    account_no: str = ""
+    opening: float = 0
+    opening_date: str | None = None
+
+
+@app.post("/api/accounts/banks")
+def add_bank(body: BankIn, u=Depends(admin)):
+    if body.kind not in ("client", "office"):
+        raise HTTPException(400, "Choose client or office account")
+    bid = db.run("INSERT INTO bank_accounts(name, kind, sort_code, account_no, opening_pence, opening_date) VALUES (?,?,?,?,?,?)",
+                 body.name, body.kind, body.sort_code, body.account_no[-4:] if body.account_no else "",
+                 round(body.opening * 100) if body.kind == "office" else 0, body.opening_date or date.today().isoformat())
+    db.audit(u["username"], "bank_account_added", None, body.name)
+    return {"id": bid}
+
+
+@app.get("/api/accounts")
+def accounts_overview(u=Depends(user)):
+    banks = db.rows("SELECT * FROM bank_accounts ORDER BY kind, id")
+    for b in banks:
+        b["balance"] = accounts.cashbook_balance(b["id"])
+        b["last_rec"] = db.one("SELECT * FROM reconciliations WHERE bank_account_id=? ORDER BY id DESC LIMIT 1", b["id"])
+        b["transactions"] = db.rows("""SELECT t.*, m.ref, c.name AS client FROM transactions t LEFT JOIN matters m ON m.id=t.matter_id
+                                       LEFT JOIN clients c ON c.id=m.client_id WHERE t.bank_account_id=? ORDER BY t.tx_date DESC, t.id DESC LIMIT 100""", b["id"])
+    bills = db.rows("""SELECT i.*, m.ref, c.name AS client FROM invoices i JOIN matters m ON m.id=i.matter_id
+                       JOIN clients c ON c.id=m.client_id ORDER BY i.issue_date DESC, i.id DESC""")
+    for i in bills:
+        i["unpaid"] = accounts.invoice_unpaid(i["id"])
+    return {"banks": banks, "ledgers": accounts.client_ledgers(), "bills": bills,
+            "reconciliations": db.rows("""SELECT r.*, a.name AS bank FROM reconciliations r JOIN bank_accounts a ON a.id=r.bank_account_id
+                                          ORDER BY r.id DESC LIMIT 20"""),
+            "due": accounts.reconciliation_due()}
+
+
+class RecIn(BaseModel):
+    bank_id: int
+    statement_date: str
+    statement_balance: float
+    explanation: str = ""
+
+
+@app.post("/api/accounts/reconcile")
+def do_reconcile(body: RecIn, u=Depends(user)):
+    return accounts.reconcile(body.bank_id, body.statement_date, round(body.statement_balance * 100), body.explanation, u["name"])
+
+
+@app.post("/api/accounts/reconciliations/{rid}/signoff")
+def sign_off(rid: int, u=Depends(admin)):
+    r = db.one("SELECT * FROM reconciliations WHERE id=?", rid)
+    if not r:
+        raise HTTPException(404)
+    if r["difference_pence"] and not (r["explanation"] or "").strip():
+        raise HTTPException(400, "This reconciliation doesn't balance. Add an explanation of the difference before signing off.")
+    db.run("UPDATE reconciliations SET signed_off_by=?, signed_off_at=CURRENT_TIMESTAMP WHERE id=?", u["name"], rid)
+    db.audit(u["username"], "reconciliation_signed_off", None, str(rid))
+    return {"ok": True}
+
+
+@app.get("/api/accounts/export")
+def export_cashbook(u=Depends(admin)):
+    import csv
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["Bank account", "Date", "Matter", "Client", "Type", "Description", "Payee", "Reference", "Bill", "Amount", "Entered by", "Entry id"])
+    for t in db.rows("""SELECT t.*, a.name AS bank, m.ref, c.name AS client, i.number AS bill FROM transactions t
+                        JOIN bank_accounts a ON a.id=t.bank_account_id LEFT JOIN matters m ON m.id=t.matter_id
+                        LEFT JOIN clients c ON c.id=m.client_id LEFT JOIN invoices i ON i.id=t.invoice_id ORDER BY a.id, t.tx_date, t.id"""):
+        w.writerow([t["bank"], t["tx_date"], t["ref"] or "", t["client"] or "", t["kind"], t["description"] or "", t["payee"] or "",
+                    t["reference"] or "", t["bill"] or "", f"{t['amount_pence'] / 100:.2f}", t["created_by"], t["id"]])
+    db.audit(u["username"], "accounts_exported")
+    return Response(buf.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="casebook-cashbook-{date.today().isoformat()}.csv"'})
+
+
+# ---------------- bundles ----------------
+
+class BundleIn(BaseModel):
+    name: str
+    preset: str
+    hearing_date: str | None = None
+
+
+@app.get("/api/bundle-presets")
+def presets(u=Depends(user)):
+    return {k: {"label": v["label"], "sections": v["sections"]} for k, v in bundles.PRESETS.items()}
+
+
+@app.post("/api/matters/{mid}/bundles")
+def create_bundle(mid: int, body: BundleIn, u=Depends(user)):
+    matter_or_404(mid)
+    if body.preset not in bundles.PRESETS:
+        raise HTTPException(400, "Unknown bundle type")
+    bid = db.run("INSERT INTO bundles(matter_id, name, preset, hearing_date) VALUES (?,?,?,?)",
+                 mid, body.name, body.preset, body.hearing_date)
+    for i, (letter, title) in enumerate(bundles.PRESETS[body.preset]["sections"]):
+        db.run("INSERT INTO bundle_sections(bundle_id, letter, title, position) VALUES (?,?,?,?)", bid, letter, title, i)
+    db.audit(u["username"], "bundle_created", mid, body.name)
+    return {"id": bid}
+
+
+def _bundle_state(bid: int):
+    b = db.one("SELECT * FROM bundles WHERE id=?", bid)
+    if not b:
+        raise HTTPException(404, "Bundle not found")
+    secs = db.rows("SELECT * FROM bundle_sections WHERE bundle_id=? ORDER BY position", bid)
+    for s in secs:
+        s["items"] = db.rows("""SELECT bi.*, d.filename, d.pages, d.sensitive FROM bundle_items bi
+                                JOIN documents d ON d.id=bi.document_id WHERE section_id=? ORDER BY position""", s["id"])
+    b["sections"] = secs
+    b["preset_label"] = bundles.PRESETS[b["preset"]]["label"]
+    return b
+
+
+@app.get("/api/bundles/{bid}")
+def get_bundle(bid: int, u=Depends(user)):
+    return _bundle_state(bid)
+
+
+def _renumber(section_id: int, ordered_ids: list[int]):
+    for i, iid in enumerate(ordered_ids):
+        db.run("UPDATE bundle_items SET position=?, section_id=? WHERE id=?", i, section_id, iid)
+
+
+def _ids(section_id):
+    return [r["id"] for r in db.rows("SELECT id FROM bundle_items WHERE section_id=? ORDER BY position", section_id)]
+
+
+def _clean_label(filename):
+    base = filename.rsplit(".", 1)[0]
+    return re.sub(r"_+", " ", base).strip()
+
+
+def _add_item(section_id: int, doc: dict, where="end"):
+    iid = db.run("INSERT INTO bundle_items(section_id, document_id, label, position) VALUES (?,?,?,?)",
+                 section_id, doc["id"], _clean_label(doc["filename"]), 10_000)
+    ids = [i for i in _ids(section_id) if i != iid]
+    _renumber(section_id, [iid] + ids if where == "top" else ids + [iid])
+    return iid
+
+
+class ItemIn(BaseModel):
+    document_id: int
+    section_id: int
+    where: str = "end"
+
+
+@app.post("/api/bundles/{bid}/items")
+def add_item(bid: int, body: ItemIn, u=Depends(user)):
+    _bundle_state(bid)
+    return {"id": _add_item(body.section_id, _doc(body.document_id), body.where)}
+
+
+@app.patch("/api/bundle-items/{iid}")
+def update_item(iid: int, body: dict, u=Depends(user)):
+    sets = {k: v for k, v in body.items() if k in {"label", "doc_date"}}
+    if sets:
+        db.run(f"UPDATE bundle_items SET {', '.join(k + '=?' for k in sets)} WHERE id=?", *sets.values(), iid)
+    return {"ok": True}
+
+
+@app.delete("/api/bundle-items/{iid}")
+def delete_item(iid: int, u=Depends(user)):
+    it = db.one("SELECT * FROM bundle_items WHERE id=?", iid)
+    db.run("DELETE FROM bundle_items WHERE id=?", iid)
+    if it:
+        _renumber(it["section_id"], _ids(it["section_id"]))
+    return {"ok": True}
+
+
+class Reorder(BaseModel):
+    section_id: int
+    item_ids: list[int]
+
+
+@app.post("/api/bundles/{bid}/reorder")
+def reorder(bid: int, body: Reorder, u=Depends(user)):
+    _renumber(body.section_id, body.item_ids)
+    return {"ok": True}
+
+
+@app.patch("/api/bundle-sections/{sid}")
+def rename_section(sid: int, body: dict, u=Depends(user)):
+    if body.get("title"):
+        db.run("UPDATE bundle_sections SET title=? WHERE id=?", body["title"], sid)
+    return {"ok": True}
+
+
+class Command(BaseModel):
+    text: str
+
+
+@app.post("/api/bundles/{bid}/command")
+def command(bid: int, body: Command, u=Depends(user)):
+    b = _bundle_state(bid)
+    docs = db.rows("SELECT * FROM documents WHERE matter_id=?", b["matter_id"])
+    items = [dict(i, section_id=s["id"]) for s in b["sections"] for i in s["items"]]
+    try:
+        a = commands.parse(body.text, b["sections"], docs, items)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    op = a["op"]
+    if op == "add":
+        _add_item(a["section"]["id"], a["doc"], a["where"])
+        msg = f"Added '{a['doc']['filename']}' to section {a['section']['letter']} ({a['section']['title']})."
+    elif op == "move":
+        it = a["item"]
+        sec = a["section"]["id"] if a["section"] else it["section_id"]
+        old = [i for i in _ids(it["section_id"]) if i != it["id"]]
+        _renumber(it["section_id"], old)
+        ids = [i for i in _ids(sec) if i != it["id"]]
+        _renumber(sec, [it["id"]] + ids if a["where"] == "top" else ids + [it["id"]])
+        msg = f"Moved '{it['label']}' to the {a['where']}" + (f" of section {a['section']['letter']}." if a["section"] else ".")
+    elif op == "move_rel":
+        it, ref = a["item"], a["ref"]
+        _renumber(it["section_id"], [i for i in _ids(it["section_id"]) if i != it["id"]])
+        ids = [i for i in _ids(ref["section_id"]) if i != it["id"]]
+        k = ids.index(ref["id"]) + (1 if a["where"] == "after" else 0)
+        _renumber(ref["section_id"], ids[:k] + [it["id"]] + ids[k:])
+        msg = f"Moved '{it['label']}' {a['where']} '{ref['label']}'."
+    elif op == "remove":
+        delete_item(a["item"]["id"], u)
+        msg = f"Took '{a['item']['label']}' out of the bundle (the document is still saved on the matter)."
+    elif op == "rename_section":
+        db.run("UPDATE bundle_sections SET title=? WHERE id=?", a["title"], a["section"]["id"])
+        msg = f"Section {a['section']['letter']} is now '{a['title']}'."
+    db.audit(u["username"], "bundle_command", b["matter_id"], body.text)
+    return {"message": msg, "bundle": _bundle_state(bid)}
+
+
+def _uk(iso):
+    if not iso:
+        return ""
+    try:
+        return practice.ukdate(date.fromisoformat(iso), short=True)
+    except ValueError:
+        return iso
+
+
+@app.get("/api/bundles/{bid}/pdf")
+def bundle_pdf(bid: int, u=Depends(user)):
+    b = _bundle_state(bid)
+    m = matter_or_404(b["matter_id"])
+    c = db.one("SELECT * FROM clients WHERE id=?", m["client_id"])
+    sections, not_searchable = [], []
+    for s in b["sections"]:
+        items = []
+        for it in s["items"]:
+            d = _doc(it["document_id"])
+            try:
+                pdf = crypto.load(d["ocr_name"]) if d.get("ocr_name") else \
+                    bundles.to_pdf(crypto.load(d["stored_name"]), d["filename"], d["mime"])
+            except Exception as e:
+                raise HTTPException(400, f"Couldn't convert {d['filename']}: {e}")
+            if not d.get("ocr_name") and d.get("ocr_status") != "not needed" and ocr.needs_ocr(pdf):
+                not_searchable.append(d["filename"])
+            items.append({"label": it["label"], "date": _uk(it["doc_date"]), "pdf": pdf})
+        sections.append({"letter": s["letter"], "title": s["title"], "items": items})
+    title = f"{c['name']}  -  {m['court_ref'] or m['ref']}"
+    subtitle = f"{b['name']}" + (f"  |  Hearing {_uk(b['hearing_date'])}" if b["hearing_date"] else "")
+    pdf, report = bundles.build(title, subtitle, b["preset"], sections)
+    if not_searchable:
+        report["warnings"].append("Not yet searchable (scan reading still running or unavailable): " + ", ".join(not_searchable))
+    db.audit(u["username"], "bundle_generated", m["id"], f"{b['name']} {report['total_pages']}pp")
+    safe = re.sub(r"[^\w\-]+", "_", f"{m['court_ref'] or m['ref']}_{b['name']}")
+    return Response(pdf, media_type="application/pdf", headers={
+        "Content-Disposition": f'inline; filename="{safe}.pdf"',
+        "X-Bundle-Report": str(report["total_pages"]) + " pages; " + " | ".join(report["warnings"])})
+
+
+# ---------------- AI ----------------
+
+class AIReq(BaseModel):
+    task: str
+    document_ids: list[int] = []
+    extra: str = ""
+    research: bool = False
+
+
+def _doc_payload(d: dict) -> dict:
+    if voice.is_audio(d["filename"], d["mime"]):
+        return {"filename": d["filename"], "text": "(voice recording: see its transcript document)"}
+    if d.get("ocr_name"):   # scanned document that has been read: send text, which can be anonymised
+        data, name = crypto.load(d["ocr_name"]), "x.pdf"
+    else:
+        data = crypto.load(d["stored_name"])
+        name = d["filename"].lower()
+    return _payload_bytes(d["filename"], name, d["mime"], data)
+
+
+def _payload_bytes(filename: str, name: str, mime: str | None, data: bytes) -> dict:
+    d = {"filename": filename, "mime": mime}
+    if name.endswith(".pdf"):
+        from pypdf import PdfReader
+        text = "\n".join((p.extract_text() or "") for p in PdfReader(io.BytesIO(data)).pages)
+        if len(text.strip()) < 50:      # scanned: send the PDF itself so Claude can read it
+            return {"filename": d["filename"], "pdf": data}
+        return {"filename": d["filename"], "text": text}
+    if name.endswith(".docx"):
+        import docx
+        doc = docx.Document(io.BytesIO(data))
+        parts = [p.text for p in doc.paragraphs]
+        for t in doc.tables:
+            parts.append("")
+            for row in t.rows:
+                parts.append(" | ".join(c.text.strip() for c in row.cells))
+        return {"filename": d["filename"], "text": "\n".join(parts)}
+    if (d["mime"] or "").startswith("image/"):
+        return {"filename": d["filename"], "image": (data, d["mime"])}
+    if name.endswith((".eml", ".msg")):
+        e = emails.parse_msg(data) if name.endswith(".msg") else emails.parse_eml(data)
+        return {"filename": d["filename"], "text": f"From: {e['from']}\nTo: {e['to']}\nDate: {e['date']}\nSubject: {e['subject']}\n\n{e['text']}"}
+    return {"filename": d["filename"], "text": data.decode("utf-8", "replace")}
+
+
+def _matter_record(mid: int) -> str:
+    """Everything Vellum knows about a matter apart from the documents, for the whole-matter summary."""
+    m = get_matter(mid, u=None)
+    c = m["client"]
+    out = [f"<matter_record>\nRef {m['ref']}. {m['title']} ({m.get('matter_type') or m['area']}). Status {m['status']}. "
+           f"Opened {m['created_at'][:10]}. Fee earner {m.get('fee_earner') or ''}. Court/tribunal {m.get('forum') or ''} {m.get('court_ref') or ''}. "
+           f"Next date {m.get('next_date') or 'none'} {m.get('next_date_note') or ''}.",
+           f"Client nationality {c.get('nationality') or ''}, language {c.get('language') or ''}."]
+    raw = db.one("SELECT notes FROM matters WHERE id=?", mid)["notes"]
+    if raw:
+        out.append("Matter notes: " + raw)
+    for n in m["notes"]:
+        if n["kind"] != "ai_draft":
+            out.append(f"Note {n['created_at'][:10]} by {n['created_by']}: {n['title']}: {n['body'][:2000]}")
+    for t in m["tasks"]:
+        out.append(f"Task {'done' if t['done'] else 'open'}: {t['title']} due {t.get('due_date') or '-'} ({t.get('assigned_to') or ''})")
+    out.append(f"Money: billed £{m['billed'] / 100:,.2f}, paid £{m['paid'] / 100:,.2f}, owed £{m['owed'] / 100:,.2f}, "
+               f"client money held £{m['client_money'] / 100:,.2f}.")
+    for i in m["invoices"]:
+        out.append(f"Bill {i['number']} {i['issue_date']}: £{(i['net_pence'] + i['vat_pence'] + i['disb_pence']) / 100:,.2f}, unpaid £{i['unpaid'] / 100:,.2f}")
+    for t in m["transactions"]:
+        out.append(f"{t['tx_date']} {t['account']} account: {t['description'] or t['kind']} £{t['amount_pence'] / 100:,.2f}")
+    mins = sum(t["minutes"] for t in m["time"])
+    out.append(f"Time recorded: {mins // 60}h {mins % 60}m.")
+    return "\n".join(out) + "\n</matter_record>"
+
+
+TASK_TITLES = {"cover_letter": "Draft cover letter", "bank_statements": "Bank statement breakdown",
+               "complaint_response": "Complaint: allegations and draft response",
+               "matter_summary": "Summary of the whole matter", "summarise": "Summary", "email": "Draft email", "translate": "Translation",
+               "refusal_review": "Refusal letter review", "skeleton": "Draft skeleton argument",
+               "ask": "Question", "research": "Country research", "chronology": "Chronology", "evidence_table": "Evidence table"}
+EVIDENCE_COLUMNS = ("Type of document | Date or period | Name on it | Employer, bank or issuer | Gross pay | Net pay | "
+                    "Paid into the bank (date and amount) | Closing balance")
+
+
+@app.post("/api/matters/{mid}/ai")
+def run_ai(mid: int, body: AIReq, u=Depends(user)):
+    m = matter_or_404(mid)
+    client = db.one("SELECT * FROM clients WHERE id=?", m["client_id"])
+    docs = [_doc(i) for i in body.document_ids]
+    if any(d["matter_id"] != mid for d in docs):
+        raise HTTPException(400, "Document belongs to another matter")
+    task = body.task
+    extra = body.extra
+    if task == "evidence_table":
+        extra = (extra.strip() or EVIDENCE_COLUMNS)
+    if task in ("matter_summary", "cover_letter", "complaint_response", "chronology"):
+        extra = _matter_record(mid) + ("\n\n" + extra if extra else "")
+    if task == "matter_summary" or (task in ("chronology", "evidence_table") and not docs):
+        docs = [d for d in db.rows("SELECT * FROM documents WHERE matter_id=? ORDER BY uploaded_at", mid)
+                if not voice.is_audio(d["filename"], d["mime"])][-60:]
+    if task == "research":
+        task = ("Research the country information questions below using the search tool, preferring "
+                "Home Office CPIN/country policy notes, UK country guidance (CG) cases, UNHCR, EUAA and "
+                "reputable NGO reports. For each question give a short answer, quotes with the source name, "
+                "date and URL, and note if the information is more than two years old.")
+    db.audit(u["username"], "ai_request", mid, f"{body.task} docs={[d['filename'] for d in docs]}")
+    try:
+        house = playbook.text_for(m["area"], m.get("matter_type"), with_examples=False)
+        house += playbook.example_excerpts({"cover_letter": "Letter to", "email": "Email", "complaint_response": "Letter to client"}
+                                           .get(body.task, ""))
+        res = ai.run(task, [_doc_payload(d) for d in docs], client, extra,
+                     research=body.research or body.task == "research", house=house, area=m["area"])
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
+    title = TASK_TITLES.get(body.task, "AI") + (": " + ", ".join(d["filename"] for d in docs) if docs else "")
+    nid = db.run("INSERT INTO notes(matter_id, kind, title, body, created_by) VALUES (?,?,?,?,?)",
+                 mid, "ai_draft", title[:200], res["text"], u["name"] + " (AI draft)")
+    if body.task == "summarise" and len(docs) == 1:
+        db.run("UPDATE documents SET summary=? WHERE id=?", res["text"][:4000], docs[0]["id"])
+    word = None
+    if body.task in ("chronology", "evidence_table"):
+        # a Word copy in Drafts, with a real table, ready to edit and put in a bundle
+        fn = f"{TASK_TITLES[body.task]} {date.today():%d %b %Y}.docx"
+        word = store_document(mid, fn, assistant.md_to_docx(res["text"]),
+                              "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                              u["name"] + " (AI draft)", u["username"], "Drafts")
+    return {**res, "note_id": nid, "word_id": word["id"] if word else None}
+
+
+class NoteIn(BaseModel):
+    title: str
+    body: str
+    kind: str = "note"
+
+
+@app.post("/api/matters/{mid}/notes")
+def add_note(mid: int, body: NoteIn, u=Depends(user)):
+    matter_or_404(mid)
+    nid = db.run("INSERT INTO notes(matter_id, kind, title, body, created_by) VALUES (?,?,?,?,?)",
+                 mid, body.kind, body.title, body.body, u["name"])
+    db.audit(u["username"], "note_added", mid, body.title[:100])
+    return {"id": nid}
+
+
+@app.delete("/api/notes/{nid}")
+def del_note(nid: int, u=Depends(user)):
+    db.run("DELETE FROM notes WHERE id=?", nid)
+    return {"ok": True}
+
+
+@app.get("/api/matters/{mid}/audit")
+def matter_audit(mid: int, u=Depends(user)):
+    return db.rows("SELECT * FROM audit WHERE matter_id=? ORDER BY id DESC LIMIT 200", mid)
+
+
+# ---------- compare two documents (like a Word redline; no AI) ----------
+
+def _plain_text(d) -> str:
+    p = _doc_payload(d)
+    t = p.get("text") or ""
+    if not t.strip():   # scans: use the text the OCR found for search
+        r = db.one("SELECT body FROM doc_text WHERE document_id=?", d["id"])
+        t = (r or {}).get("body") or ""
+    return t
+
+
+@app.get("/api/documents/{a}/compare/{b}")
+def compare_documents(a: int, b: int, u=Depends(user)):
+    """What changed from document a (older) to document b (newer), word by word, paragraph by paragraph."""
+    import difflib
+    da, dbb = _doc(a), _doc(b)
+    ta, tb = _plain_text(da), _plain_text(dbb)
+    if not ta.strip() or not tb.strip():
+        raise HTTPException(400, "One of these documents has no readable text yet (a scan still being read, or a picture).")
+    pa = [x.strip() for x in re.split(r"\n\s*\n|\n", ta) if x.strip()]
+    pb = [x.strip() for x in re.split(r"\n\s*\n|\n", tb) if x.strip()]
+    out, added, removed = [], 0, 0
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, pa, pb, autojunk=False).get_opcodes():
+        if op == "equal":
+            out += [{"same": p} for p in pa[i1:i2]]
+        elif op == "delete":
+            out += [{"del": p} for p in pa[i1:i2]]; removed += i2 - i1
+        elif op == "insert":
+            out += [{"ins": p} for p in pb[j1:j2]]; added += j2 - j1
+        else:   # changed paragraphs: pair each old one with a similar new one (word-level changes); the rest are taken out or added
+            olds, news, j = pa[i1:i2], pb[j1:j2], 0
+            def sim(x, y):
+                sm = difflib.SequenceMatcher(None, x, y, autojunk=False)
+                return sm.ratio() if sm.quick_ratio() >= 0.5 else 0
+            for o in olds:
+                hit = next((k for k in range(j, min(j + 6, len(news))) if sim(o, news[k]) >= 0.5), None)
+                if hit is None:
+                    out.append({"del": o}); removed += 1
+                    continue
+                for n in news[j:hit]:
+                    out.append({"ins": n}); added += 1
+                wa, wb = o.split(), news[hit].split()
+                parts = []
+                for op2, x1, x2, y1, y2 in difflib.SequenceMatcher(None, wa, wb, autojunk=False).get_opcodes():
+                    if op2 == "equal":
+                        parts.append(["=", " ".join(wa[x1:x2])])
+                    else:
+                        if x2 > x1:
+                            parts.append(["-", " ".join(wa[x1:x2])])
+                        if y2 > y1:
+                            parts.append(["+", " ".join(wb[y1:y2])])
+                out.append({"words": parts})
+                j = hit + 1
+            for n in news[j:]:
+                out.append({"ins": n}); added += 1
+    db.audit(u["username"], "compared", dbb["matter_id"], f"{da['filename']} -> {dbb['filename']}")
+    return {"old": da["filename"], "new": dbb["filename"], "paragraphs": out[:4000],
+            "changed": sum(1 for x in out if "same" not in x), "same": sum(1 for x in out if "same" in x)}
+
+
+# ---------------- to-do lists ----------------
+
+@app.get("/api/todo")
+def todo(who: str = "", u=Depends(user)):
+    """Someone's to-do list: their own tasks, and unassigned tasks on matters they run."""
+    name = who if (who and u["role"] == "admin") else u["name"]
+    rows = db.rows("""SELECT t.*, m.ref, m.title AS matter_title, m.area, c.name AS client, d.filename AS source_name
+                      FROM tasks t LEFT JOIN matters m ON m.id=t.matter_id LEFT JOIN clients c ON c.id=m.client_id
+                      LEFT JOIN documents d ON d.id=t.source_doc_id
+                      WHERE t.done=0 AND COALESCE(t.dismissed,0)=0 AND (t.assigned_to=? OR ((t.assigned_to IS NULL OR t.assigned_to='')
+                        AND (m.id IS NULL OR m.person_responsible=? OR m.person_acting=? OR m.person_assisting=? OR m.fee_earner=?)))
+                      ORDER BY t.due_date IS NULL, t.due_date, t.urgent DESC, t.id""", name, name, name, name, name)
+    done = db.rows("""SELECT t.*, m.ref, m.title AS matter_title, c.name AS client FROM tasks t LEFT JOIN matters m ON m.id=t.matter_id
+                      LEFT JOIN clients c ON c.id=m.client_id WHERE t.done=1 AND t.assigned_to=? AND t.done_at>=?
+                      ORDER BY t.done_at DESC, t.id DESC LIMIT 60""", name, (date.today() - timedelta(days=14)).isoformat())
+    return {"who": name, "tasks": rows, "done": done, "people": [r["name"] for r in db.rows("SELECT name FROM users ORDER BY name")]}
+
+
+@app.get("/api/todo/count")
+def todo_count(u=Depends(user)):
+    soon = (date.today() + timedelta(days=2)).isoformat()
+    r = db.one("""SELECT COUNT(*) AS n FROM tasks t LEFT JOIN matters m ON m.id=t.matter_id
+                  WHERE t.done=0 AND COALESCE(t.dismissed,0)=0 AND (t.assigned_to=? OR ((t.assigned_to IS NULL OR t.assigned_to='')
+                    AND (m.person_responsible=? OR m.person_acting=? OR m.fee_earner=?)))
+                    AND ((t.due_date IS NOT NULL AND t.due_date<=?) OR t.urgent=1)""", u["name"], u["name"], u["name"], u["name"], soon)
+    return {"count": r["n"]}
+
+
+class QuickTask(BaseModel):
+    title: str
+    matter_id: int | None = None
+    due_date: str | None = None
+    assigned_to: str | None = None
+    kind: str | None = None
+    urgent: bool = False
+
+
+@app.post("/api/tasks")
+def quick_task(body: QuickTask, u=Depends(user)):
+    if not body.title.strip():
+        raise HTTPException(400, "What needs doing?")
+    if body.matter_id:
+        matter_or_404(body.matter_id)
+    tid = db.run("INSERT INTO tasks(matter_id, title, due_date, assigned_to, created_by, kind, urgent) VALUES (?,?,?,?,?,?,?)",
+                 body.matter_id, body.title.strip()[:200], body.due_date or None, body.assigned_to or u["name"], u["name"],
+                 body.kind if body.kind in ("deadline", "hearing", "appointment") else None, 1 if body.urgent else 0)
+    db.audit(u["username"], "task_added", body.matter_id, body.title[:100])
+    return {"id": tid}
+
+
+@app.post("/api/tasks/{tid}/dismiss")
+def dismiss_task(tid: int, u=Depends(user)):
+    """A date Vellum found that isn't really a task."""
+    t = db.one("SELECT * FROM tasks WHERE id=?", tid)
+    if not t:
+        raise HTTPException(404)
+    db.run("UPDATE tasks SET dismissed=1, done=1 WHERE id=?", tid)
+    db.audit(u["username"], "task_dismissed", t["matter_id"], t["title"][:100])
+    return {"ok": True}
+
+
+@app.post("/api/documents/{did}/find-dates")
+def find_dates(did: int, u=Depends(user)):
+    d = _doc(did)
+    if not ai.available():
+        raise HTTPException(400, "AI is switched off: add the Claude key in Settings.")
+    db.run("UPDATE documents SET dates_checked=0 WHERE id=?", did)
+    added = deadlines.scan(did)
+    return {"added": len(added)}
+
+
+# ---------------- time from the file ----------------
+
+TIME_PROMPT = """You are helping a UK solicitor record time retrospectively on a {area} matter, in 6-minute units.
+For each item below (documents, emails, WhatsApp chats, notes on the file), estimate the time a competent
+solicitor would reasonably have spent on it: reading and considering what came in, or drafting/preparing what
+went out (emails out and letters out include drafting time; forms include completing them). Be realistic and
+fair: a short routine email in is about 3-6 minutes, a short email out 6, a detailed letter out 30-60, a long
+witness statement several hours; reading scales with length. Don't count the same work twice (e.g. a PDF that is
+just an attachment of an email already counted only needs reading time). Give minutes (not units) and a short
+description of the work in the style of a time ledger, e.g. "Perused letter from Home Office" or "Drafted
+email to client re bank statements"."""
+
+TIME_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["items"], "properties": {"items": {
+    "type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["ref", "minutes", "description"],
+                               "properties": {"ref": {"type": "string"}, "minutes": {"type": "integer"},
+                                              "description": {"type": "string"}}}}}}
+
+
+class TimeEstimateIn(BaseModel):
+    document_ids: list[int] = []
+    since: str | None = None
+
+
+@app.post("/api/matters/{mid}/time-estimate")
+def time_estimate(mid: int, body: TimeEstimateIn, u=Depends(user)):
+    import json as _json, math
+    import anthropic
+    m = matter_or_404(mid)
+    if not ai.available():
+        raise HTTPException(400, "AI is switched off: add the Claude key in Settings.")
+    client = db.one("SELECT * FROM clients WHERE id=?", m["client_id"])
+    docs = db.rows("SELECT * FROM documents WHERE matter_id=? AND deleted_at IS NULL ORDER BY uploaded_at", mid)
+    if body.document_ids:
+        docs = [d for d in docs if d["id"] in body.document_ids]
+    if body.since:
+        docs = [d for d in docs if d["uploaded_at"][:10] >= body.since]
+    docs = [d for d in docs if "(Assistant)" not in (d["uploaded_by"] or "") and not (d["uploaded_by"] or "").startswith(("Vellum", "Casebook"))]
+    notes = [n for n in db.rows("SELECT * FROM notes WHERE matter_id=? AND kind != 'ai_draft' ORDER BY created_at", mid)
+             if not body.document_ids and (not body.since or n["created_at"][:10] >= body.since)]
+    done = {r["source"] for r in db.rows("SELECT source FROM time_entries WHERE matter_id=? AND source IS NOT NULL", mid)}
+    items, lines = [], []
+    for d in docs[:150]:
+        text = search.extract_text(d) if not voice.is_audio(d["filename"], d["mime"]) else ""
+        key = f"doc:{d['id']}"
+        items.append({"key": key, "date": d["uploaded_at"][:10], "name": d["filename"], "done": key in done})
+        lines.append(f'<item ref="{key}" date="{d["uploaded_at"][:10]}" name="{d["filename"]}" pages="{d.get("pages") or ""}" '
+                     f'words="{len(text.split())}">\n{ai.redact(text[:1200], client)}\n</item>')
+    for n in notes[:60]:
+        key = f"note:{n['id']}"
+        items.append({"key": key, "date": n["created_at"][:10], "name": n["title"], "done": key in done})
+        lines.append(f'<item ref="{key}" date="{n["created_at"][:10]}" name="File note: {n["title"]}" words="{len((n["body"] or "").split())}">\n'
+                     f'{ai.redact((n["body"] or "")[:800], client)}\n</item>')
+    if not items:
+        return {"items": [], "rate": user_rate(u["name"]) / 100, "cost_gbp": 0}
+    msg = anthropic.Anthropic().messages.create(
+        model=ai.STANDARD_MODEL, max_tokens=16000,
+        output_config={"effort": "medium", "format": {"type": "json_schema", "schema": TIME_SCHEMA}},
+        messages=[{"role": "user", "content": TIME_PROMPT.format(area=m["area"]) + "\n\n" + "\n".join(lines)}])
+    if msg.stop_reason == "refusal":
+        raise HTTPException(400, "The AI declined this. Please estimate by hand.")
+    est = {e["ref"]: e for e in _json.loads("".join(b.text for b in msg.content if getattr(b, "type", "") == "text")).get("items", [])}
+    out = []
+    for it in items:
+        e = est.get(it["key"])
+        if not e:
+            continue
+        mins = max(1, int(e["minutes"]))
+        out.append({**it, "minutes": mins, "units": max(1, math.ceil(mins / 6)), "description": ai.restore(e["description"], client)[:200]})
+    db.audit(u["username"], "ai_request", mid, f"time estimate for {len(out)} items")
+    return {"items": out, "rate": user_rate(u["name"]) / 100, "cost_gbp": ai.cost_gbp(ai.STANDARD_MODEL, msg.usage)}
+
+
+class TimeRows(BaseModel):
+    rows: list[dict]
+    rate: float
+
+
+@app.post("/api/matters/{mid}/time-estimate/save")
+def time_estimate_save(mid: int, body: TimeRows, u=Depends(user)):
+    matter_or_404(mid)
+    n = 0
+    for r in body.rows:
+        units = int(r.get("units") or 0)
+        if units <= 0:
+            continue
+        db.run("""INSERT INTO time_entries(matter_id, user_name, entry_date, minutes, description, rate_pence, source)
+                  VALUES (?,?,?,?,?,?,?)""", mid, u["name"], r.get("date") or date.today().isoformat(), units * 6,
+               (r.get("description") or "Work on file")[:300], round(body.rate * 100), r.get("key"))
+        n += 1
+    db.audit(u["username"], "time_from_file", mid, f"{n} entries")
+    return {"saved": n}
+
+
+# ---------------- currency (OANDA) ----------------
+
+@app.get("/api/fx")
+def fx(currency: str, amount: float = 1, on: str = "", u=Depends(user)):
+    return currency_mod.convert(amount, currency, on or None, u["name"])
+
+
+class FxIn(BaseModel):
+    currency: str
+    on: str
+    rate: float
+
+
+@app.post("/api/fx")
+def fx_save(body: FxIn, u=Depends(user)):
+    try:
+        currency_mod.save_rate(body.currency, body.on, body.rate, u["name"])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+@app.get("/api/calendar/bookings-status")
+def bookings_status(u=Depends(user)):
+    return {"connected": bool(db.setting("bookings_ics_url")), "error": workspace._BOOK["error"]}
+
+
+# ---------------- Xero ----------------
+
+@app.get("/api/xero")
+def xero_status(request: Request, u=Depends(admin)):
+    return {**xero.status(), "redirect_uri": mcpserver.base(request) + "/xero/callback"}
+
+
+class XeroApp(BaseModel):
+    client_id: str
+    client_secret: str = ""
+
+
+@app.post("/api/xero/app")
+def xero_app(body: XeroApp, u=Depends(admin)):
+    if not body.client_id.strip():
+        raise HTTPException(400, "Paste the client id from Xero")
+    xero.save_app(body.client_id, body.client_secret)
+    db.audit(u["username"], "xero_app_saved")
+    return {"ok": True}
+
+
+@app.get("/api/xero/connect")
+def xero_connect(request: Request, u=Depends(admin)):
+    if not xero.configured():
+        raise HTTPException(400, "Paste the Xero client id and secret first")
+    return {"url": xero.connect_url(mcpserver.base(request) + "/xero/callback")}
+
+
+@app.get("/xero/callback")
+def xero_callback(code: str = "", state: str = "", error: str = ""):
+    from fastapi.responses import RedirectResponse
+    if error or not code:
+        return RedirectResponse("/#/accounts?xero=cancelled", 302)
+    try:
+        xero.finish(code, state)
+    except Exception as e:
+        return RedirectResponse("/#/accounts?xero=" + urllib.parse.quote(str(e)[:200]), 302)
+    db.audit("admin", "xero_connected")
+    return RedirectResponse("/#/accounts?xero=connected", 302)
+
+
+@app.post("/api/xero/disconnect")
+def xero_disconnect(u=Depends(admin)):
+    xero.disconnect()
+    db.audit(u["username"], "xero_disconnected")
+    return {"ok": True}
+
+
+@app.get("/api/xero/accounts")
+def xero_accounts(u=Depends(admin)):
+    try:
+        return xero.accounts_list()
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/xero/mapping")
+def xero_mapping(body: dict, u=Depends(admin)):
+    for k, v in body.items():
+        if k in xero.MAP_KEYS:
+            db.run("INSERT INTO settings(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", k, str(v or ""))
+        if k == "xero_since" and v:
+            db.run("INSERT INTO settings(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", k, str(v))
+    return {"ok": True}
+
+
+@app.post("/api/xero/sync")
+def xero_sync_now(u=Depends(admin)):
+    try:
+        return xero.sync()
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/xero/retry/{kind}/{local_id}")
+def xero_retry(kind: str, local_id: int, u=Depends(admin)):
+    xero.retry(kind, local_id)
+    return xero.sync()
+
+
+
+# ---------- new matter from the client's documents ----------
+@app.post("/api/intake")
+async def intake(files: list[UploadFile] = File(...), fields: str = Form(...), u=Depends(user)):
+    """Read a folder or a few files the client brought and fill in the new-matter form. Nothing is saved here:
+    the files are filed to the matter once it is created."""
+    import json
+    from starlette.concurrency import run_in_threadpool
+    if not ai.available():
+        raise HTTPException(400, "Switch AI on (Settings › AI key) to fill a matter from documents")
+    docs, skipped, images, scans = [], [], 0, 0
+    for f in files[:40]:
+        name = (f.filename or "file").replace("\\", "/").split("/")[-1]
+        low = name.lower()
+        if low.startswith(".") or low in ("thumbs.db", "desktop.ini") or voice.is_audio(low, f.content_type):
+            continue
+        data = await f.read()
+        if len(data) > 20_000_000:
+            skipped.append(name); continue
+        mime = mimetypes.guess_type(name)[0] or f.content_type or ""
+        if not low.endswith((".pdf", ".docx", ".txt", ".md", ".csv", ".eml", ".msg", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic")):
+            skipped.append(name); continue
+        try:
+            if mime.startswith("image/") or low.endswith(".heic"):
+                from PIL import Image   # phone photos: shrink, and turn into JPEG, so they can be read
+                im = Image.open(io.BytesIO(data))
+                im.thumbnail((1800, 1800))
+                b = io.BytesIO(); im.convert("RGB").save(b, "JPEG", quality=85)
+                data, mime = b.getvalue(), "image/jpeg"
+            p = _payload_bytes(name, low, mime, data)
+        except Exception:
+            skipped.append(name); continue
+        if p.get("image"):
+            if images >= 10:
+                skipped.append(name); continue
+            images += 1
+        if p.get("pdf") is not None:
+            if scans >= 6:
+                skipped.append(name); continue
+            scans += 1
+            try:   # scanned PDF: the first 8 pages are plenty for names and references
+                from pypdf import PdfReader, PdfWriter
+                r = PdfReader(io.BytesIO(data))
+                if len(r.pages) > 8:
+                    w = PdfWriter()
+                    for pg in r.pages[:8]:
+                        w.add_page(pg)
+                    b = io.BytesIO(); w.write(b); p["pdf"] = b.getvalue()
+            except Exception:
+                pass
+        if p.get("text") is not None and not p["text"].strip() and not p.get("image") and p.get("pdf") is None:
+            skipped.append(name); continue
+        docs.append(p)
+    if not docs:
+        raise HTTPException(400, "Vellum couldn't read any of those files. PDFs, Word, photos and emails work best.")
+    areas = {k: [t[0] for t in a["types"]] for k, a in practice.MATTER_TYPES.items()}
+    try:
+        out = await run_in_threadpool(ai.intake, docs, json.loads(fields), areas)
+    except Exception as e:
+        raise HTTPException(502, f"Couldn't read the documents: {e}")
+    db.audit(u["username"], "ai_intake", None, f"{len(docs)} documents read to open a matter")
+    return {**out, "read": len(docs), "skipped": skipped}
+
+
+# ---------- Risk and compliance ----------
+def _need(body, *keys):
+    for k in keys:
+        if not str(body.get(k) or "").strip():
+            raise HTTPException(400, "Please fill in: " + k.replace("_", " "))
+
+
+@app.get("/api/compliance")
+def compliance_overview(u=Depends(user)):
+    return {**compliance.overview(), "complaints_all": compliance.complaints(), "undertakings_all": compliance.undertakings()}
+
+
+@app.get("/api/matters/{mid}/close-check")
+def close_check(mid: int, u=Depends(user)):
+    matter_or_404(mid)
+    return compliance.close_check(mid)
+
+
+@app.post("/api/matters/{mid}/close")
+def close_matter(mid: int, body: dict, u=Depends(user)):
+    matter_or_404(mid)
+    try:
+        return compliance.close(mid, u["name"], body.get("destroy_after") or "", body.get("note") or "")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/matters/{mid}/reopen")
+def reopen_matter(mid: int, u=Depends(user)):
+    matter_or_404(mid)
+    compliance.reopen(mid, u["name"])
+    return {"ok": True}
+
+
+@app.post("/api/matters/{mid}/destroy")
+def destroy_matter(mid: int, body: dict, u=Depends(admin)):
+    m = matter_or_404(mid)
+    if m["status"] != "Closed" or not m.get("destroy_after") or m["destroy_after"] > date.today().isoformat():
+        raise HTTPException(400, "Only closed files past their keep-until date can be destroyed")
+    if (body.get("confirm") or "").strip().upper() != m["ref"].upper():
+        raise HTTPException(400, f"Type the matter number ({m['ref']}) to confirm")
+    compliance.mark_destroyed(mid, u["name"])
+    return {"ok": True}
+
+
+@app.post("/api/complaints")
+def add_complaint(body: dict, u=Depends(user)):
+    _need(body, "complainant", "received", "summary")
+    cid = db.run("INSERT INTO complaints(matter_id, complainant, received, summary, about, handler, created_by) VALUES (?,?,?,?,?,?,?)",
+                 body.get("matter_id") or None, body["complainant"], body["received"], body["summary"], body.get("about"),
+                 body.get("handler") or u["name"], u["name"])
+    db.audit(u["username"], "complaint_logged", body.get("matter_id") or None, body["complainant"])
+    return {"id": cid}
+
+
+@app.post("/api/complaints/{cid}/close")
+def close_complaint(cid: int, body: dict, u=Depends(user)):
+    _need(body, "outcome")
+    db.run("UPDATE complaints SET status='Closed', outcome=?, closed_at=? WHERE id=?", body["outcome"], date.today().isoformat(), cid)
+    db.audit(u["username"], "complaint_closed", None, str(cid))
+    return {"ok": True}
+
+
+@app.post("/api/undertakings")
+def add_undertaking(body: dict, u=Depends(user)):
+    _need(body, "given_to", "wording", "given_on")
+    uid = db.run("INSERT INTO undertakings(matter_id, given_by, given_to, wording, given_on, due, created_by) VALUES (?,?,?,?,?,?,?)",
+                 body.get("matter_id") or None, body.get("given_by") or u["name"], body["given_to"], body["wording"], body["given_on"],
+                 body.get("due") or None, u["name"])
+    if body.get("due") and body.get("matter_id"):
+        db.run("INSERT INTO tasks(matter_id, title, due_date, assigned_to, created_by, urgent) VALUES (?,?,?,?,?,1)",
+               body["matter_id"], "Undertaking due: " + body["wording"][:80], body["due"], body.get("given_by") or u["name"], u["name"])
+    db.audit(u["username"], "undertaking_given", body.get("matter_id") or None, body["given_to"])
+    return {"id": uid}
+
+
+@app.post("/api/undertakings/{uid}/discharge")
+def discharge_undertaking(uid: int, u=Depends(user)):
+    db.run("UPDATE undertakings SET discharged_on=?, discharged_by=? WHERE id=?", date.today().isoformat(), u["name"], uid)
+    db.audit(u["username"], "undertaking_discharged", None, str(uid))
+    return {"ok": True}
+
+
+@app.post("/api/clients/{cid}/id-check")
+def add_id_check(cid: int, body: dict, u=Depends(user)):
+    _need(body, "documents", "risk")
+    if body["risk"] not in ("Low", "Medium", "High"):
+        raise HTTPException(400, "Choose low, medium or high risk")
+    db.run("""INSERT INTO id_checks(client_id, matter_id, documents, address_doc, met_in_person, risk, risk_notes, funds_source, checked_by, checked_on)
+              VALUES (?,?,?,?,?,?,?,?,?,?)""", cid, body.get("matter_id") or None, body["documents"], body.get("address_doc"),
+           1 if body.get("met_in_person", True) else 0, body["risk"], body.get("risk_notes"), body.get("funds_source"),
+           u["name"], body.get("checked_on") or date.today().isoformat())
+    db.audit(u["username"], "id_checked", body.get("matter_id") or None, f"client {cid}: {body['risk']} risk")
+    return compliance.id_status(cid)
+
+
+@app.post("/api/matters/{mid}/review")
+def add_review(mid: int, body: dict, u=Depends(admin)):
+    matter_or_404(mid)
+    _need(body, "outcome")
+    db.run("INSERT INTO file_reviews(matter_id, reviewer, reviewed_on, outcome, notes, actions) VALUES (?,?,?,?,?,?)",
+           mid, u["name"], date.today().isoformat(), body["outcome"], body.get("notes"), body.get("actions"))
+    if body.get("actions"):
+        m = db.one("SELECT * FROM matters WHERE id=?", mid)
+        db.run("INSERT INTO tasks(matter_id, title, assigned_to, created_by, due_date) VALUES (?,?,?,?,?)", mid,
+               "From file review: " + body["actions"][:120], m.get("person_acting") or m.get("person_responsible") or m.get("fee_earner"),
+               u["name"], (date.today() + timedelta(days=14)).isoformat())
+    db.audit(u["username"], "file_reviewed", mid, body["outcome"])
+    return {"ok": True}
+
+
+app.include_router(mcpserver.router)
+
+# ---------------- front end ----------------
+
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+@app.get("/sw.js")
+def sw():
+    return FileResponse(os.path.join(STATIC, "sw.js"), media_type="text/javascript")
+
+
+@app.get("/manifest.webmanifest")
+def manifest():
+    return FileResponse(os.path.join(STATIC, "manifest.webmanifest"), media_type="application/manifest+json")
+
+
+@app.get("/")
+def index():
+    return FileResponse(os.path.join(STATIC, "index.html"))

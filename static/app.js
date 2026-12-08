@@ -1,0 +1,2601 @@
+// Vellum front end: plain JavaScript, no external libraries or CDNs
+// (nothing loads from outside the office server).
+const $ = (s, el = document) => el.querySelector(s);
+const app = $("#app");
+let ME = null;
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const money = (p) => "£" + (p / 100).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const ukDate = (d) => (d ? new Date(d + (d.length === 10 ? "T00:00" : "")).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : "");
+const today = () => new Date().toISOString().slice(0, 10);
+
+function toast(msg, err = false) {
+  const t = $("#toast");
+  t.textContent = msg; t.className = err ? "err" : ""; t.hidden = false;
+  clearTimeout(t._h); t._h = setTimeout(() => (t.hidden = true), err ? 6000 : 3000);
+}
+
+async function api(path, opts = {}) {
+  const o = { headers: {}, ...opts };
+  if (o.body && !(o.body instanceof FormData)) { o.headers["Content-Type"] = "application/json"; o.body = JSON.stringify(o.body); }
+  const r = await fetch(path, o);
+  if (r.status === 401 && path !== "/api/login") { showLogin(); throw new Error("Please sign in"); }
+  if (!r.ok) { let m = r.statusText; try { m = (await r.json()).detail || m; } catch {} throw new Error(typeof m === "string" ? m : JSON.stringify(m)); }
+  const ct = r.headers.get("content-type") || "";
+  return ct.includes("json") ? r.json() : r;
+}
+
+// ---------- login ----------
+async function showLogin() {
+  document.body.classList.remove("authed");
+  if (location.hash.startsWith("#search=") || location.hash.startsWith("#/doc")) sessionStorage.setItem("afterLogin", location.hash);
+  const st = await (await fetch("/api/setup-needed")).json();
+  if (st.needed) return showSetup(st.code);
+  app.innerHTML = `<div class="card login"><div class="mark">C</div><h1>Sign in to Vellum</h1><p class="sub">Sony Law</p>
+    <form id="lf"><label>Username</label><input name="u" autocomplete="username" autofocus>
+    <label>Password</label><input name="p" type="password" autocomplete="current-password">
+    <div id="codebox" hidden><label>6-digit code from your phone</label><input name="code" inputmode="numeric" autocomplete="one-time-code"></div>
+    <p><button>Sign in</button></p></form></div>`;
+  $("#lf").onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    try {
+      const r = await api("/api/login", { method: "POST", body: { username: f.u.value, password: f.p.value, code: f.code?.value || null } });
+      if (r.need_code) { $("#codebox").hidden = false; f.code.focus(); return; }
+      if (r.setup_2fa) return show2fa(r.setup_2fa);
+      boot();
+    } catch (err) { toast(err.message, true); }
+  };
+}
+
+function showSetup(needCode) {
+  app.innerHTML = `<div class="card login" style="max-width:440px"><div class="mark">C</div><h1>Welcome to Vellum</h1>
+    <p>First, create the office admin account. This person can add staff and see backups.</p>
+    <form id="sf"><label>Your name</label><input name="name" required><label>Username</label><input name="username" required>
+    <label>Password (at least 10 characters)</label><input name="password" type="password" required minlength="10">
+    ${needCode ? `<label>Set-up code (shown when the server was set up)</label><input name="setup_code" required autocomplete="off">` : ""}
+    <p><button>Create admin account</button></p></form></div>`;
+  $("#sf").onsubmit = async (e) => {
+    e.preventDefault();
+    try { await api("/api/setup", { method: "POST", body: Object.fromEntries(new FormData(e.target)) }); toast("Done. Now sign in."); showLogin(); }
+    catch (err) { toast(err.message, true); }
+  };
+}
+
+function show2fa(tok) {
+  app.innerHTML = `<div class="card login" style="max-width:460px"><div class="mark">C</div><h1>One more step</h1>
+    <p>To keep client files safe, Vellum asks for a 6-digit code from your phone each time you sign in.</p>
+    <ol style="line-height:1.7"><li>On your phone, install <b>Microsoft Authenticator</b> (or Google Authenticator).</li>
+    <li>In the app, tap <b>+</b>, then <b>scan a QR code</b>, and point it at this:</li></ol>
+    <img src="/api/2fa/qr/${tok}" alt="QR code" style="width:200px;display:block;margin:8px auto;background:#fff">
+    <form id="tf"><label>3. Type the 6 numbers the app shows</label><input name="code" inputmode="numeric" autocomplete="one-time-code" autofocus>
+    <p><button>Finish</button></p></form></div>`;
+  $("#tf").onsubmit = async (e) => {
+    e.preventDefault();
+    try { await api("/api/2fa/confirm", { method: "POST", body: { token: tok, code: e.target.code.value } }); toast("All set. Next time, just type the code."); boot(); }
+    catch (err) { toast(err.message, true); }
+  };
+}
+
+async function boot() {
+  try { ME = await api("/api/me"); } catch { return; }
+  document.body.classList.add("authed");
+  $("#who").textContent = ME.name;
+  $("#avatar").textContent = ME.name.split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase();
+  $("#stafflink").hidden = ME.role !== "admin";
+  $("#reportslink").hidden = ME.role !== "admin";
+  refreshMailCount(); setInterval(refreshMailCount, 120000);
+  const after = sessionStorage.getItem("afterLogin");
+  if (after) { sessionStorage.removeItem("afterLogin"); if (location.hash !== after) { location.hash = after; return; } }
+  route();
+}
+$("#logout").onclick = async () => { await api("/api/logout", { method: "POST" }); showLogin(); };
+$("#search").onfocus = $("#search").onclick = () => { $("#search").blur(); openPalette(""); };
+window.onhashchange = () => { document.body.classList.remove("menu-open"); route(); };
+$("#menu").onclick = () => document.body.classList.toggle("menu-open");
+// Microphone next to Find anything: press, say "Amina's refusal letter", press again.
+(() => {
+  const b = $("#searchmic"); let rec = null, chunks = [];
+  b.onclick = async () => {
+    if (rec) { rec.stop(); return; }
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch { return toast("Allow the microphone when the browser asks.", true); }
+    chunks = []; rec = new MediaRecorder(stream);
+    rec.ondataavailable = (e) => chunks.push(e.data);
+    rec.onstop = async () => {
+      stream.getTracks().forEach((t) => t.stop()); rec = null; b.classList.remove("rec"); b.disabled = true;
+      const fd = new FormData(); fd.append("audio", new Blob(chunks, { type: chunks[0]?.type || "audio/webm" }), "q.webm");
+      try { const r = await api("/api/voice/text", { method: "POST", body: fd }); if (r.text) { const q = r.text.replace(/[.?!]+$/, "").replace(/^(find|open|show me|search for|get)\s+/i, "");
+        const res = await api("/api/search?q=" + encodeURIComponent(q)); const [top, next] = res;
+        if (top && top.score >= 80 && (!next || top.score - next.score >= 20)) openResult(top); else openPalette(q); } else toast("Didn't catch that.", true); }
+      catch (e) { toast(e.message, true); }
+      b.disabled = false;
+    };
+    rec.start(); b.classList.add("rec"); toast("Listening… press the microphone again when you've finished");
+  };
+})();
+$("#scrim").onclick = () => document.body.classList.remove("menu-open");
+function markNav() {
+  const first = (location.hash.slice(2).split(/[/?]/)[0]) || "";
+  const sect = first === "matter" || first === "bundle" || first === "doc" || first === "new" ? "matters" : first === "import" ? "staff" : first;
+  document.querySelectorAll("#side nav a").forEach((a) => a.classList.toggle("on", a.dataset.nav === sect));
+}
+
+function route() {
+  if (!ME) return;
+  closeModal(); hideMenu();
+  markNav();
+  if (location.hash.startsWith("#search=")) return voiceSearch(decodeURIComponent(location.hash.slice(8).replace(/\+/g, " ")));
+  const h = location.hash.slice(1) || "/";
+  const [path, qs] = h.split("?");
+  const q = new URLSearchParams(qs || "");
+  const parts = path.split("/").filter(Boolean);
+  window.scrollTo(0, 0);
+  if (!parts.length) return viewToday();
+  if (parts[0] === "matters") return viewMatters(q.get("q") || "");
+  if (parts[0] === "new") return viewNew();
+  if (parts[0] === "matter") return viewMatter(+parts[1], parts[2] || "overview");
+  if (parts[0] === "bundle") return viewBundle(+parts[1]);
+  if (parts[0] === "staff") return viewStaff(parts[1]);
+  if (parts[0] === "doc") return viewDoc(+parts[1]);
+  if (parts[0] === "import") return viewImport();
+  if (parts[0] === "accounts") return viewAccounts();
+  if (parts[0] === "phone") return viewPhone();
+  if (parts[0] === "cover") return viewCover(+parts[1]);
+  if (parts[0] === "law") return viewLaw();
+  if (parts[0] === "calendar") return viewCalendar();
+  if (parts[0] === "todo") return viewTodo();
+  if (parts[0] === "compliance") return viewCompliance();
+  if (parts[0] === "time") return viewTime(q.get("day") || "");
+  if (parts[0] === "reports") return viewReports();
+  if (parts[0] === "mail") return viewMail();
+  if (parts[0] === "check") return viewCheck();
+  if (parts[0] === "howwework") return viewHowWeWork();
+  if (parts[0] === "assistant" || parts[0] === "claude") { if (q.get("matter")) { askAssistant(+q.get("matter"), "Help me with this matter."); history.back(); return; } return viewClaude(); }
+  app.innerHTML = "<p>Page not found.</p>";
+}
+
+const areaPill = (a) => `<span class="pill ${a === "family" ? "fam" : a === "immigration" ? "imm" : ""}">${a === "family" ? "Family" : a === "immigration" ? "Immigration" : "Other"}</span>`;
+
+function matterTable(ms, cols = "full") {
+  if (!ms.length) return `<p class="muted" style="padding:16px 20px;margin:0">Nothing here.</p>`;
+  return `<table><tr><th>Ref</th><th>Client</th><th>Matter</th><th>Next date</th><th class="num">Owed</th></tr>
+  ${ms.map((m) => `<tr class="click" onclick="location.hash='#/matter/${m.id}'">
+    <td>${esc(m.ref)}</td><td>${esc(m.client)}</td><td>${areaPill(m.area)} ${esc(m.title)}</td>
+    <td>${ukDate(m.next_date)}<div class="muted">${esc(m.next_date_note || "")}</div></td>
+    <td class="num ${m.owed > 0 ? "owed" : "paid"}">${m.owed > 0 ? money(m.owed) : "Paid up"}</td></tr>`).join("")}</table>`;
+}
+
+// ---------- My to-do: tasks, deadlines Vellum found in emails and documents ----------
+function todoRow(t, showMatter = true) {
+  const t0 = today();
+  const late = t.due_date && t.due_date < t0;
+  return `<div class="todo ${t.urgent ? "urgent" : ""} ${late ? "late" : ""}" data-id="${t.id}">
+    <input type="checkbox" title="Done" onchange="doneTask(${t.id}, this.checked)">
+    <div class="grow"><div class="tt">${t.urgent ? `<span class="pill bad">Urgent</span> ` : ""}${esc(t.title)}</div>
+      <div class="muted small">${showMatter && t.ref ? `<a href="#/matter/${t.matter_id}">${esc(t.client)} · ${esc(t.ref)}</a>` : ""}
+      ${t.auto ? ` · Vellum found this in <a href="#/doc/${t.source_doc_id}">${esc(t.source_name || "a document")}</a>${t.source_quote ? `: “${esc(t.source_quote.slice(0, 160))}”` : ""}` : ""}</div></div>
+    <div class="due ${late ? "owed" : ""}">${t.due_date ? ukDate(t.due_date) : ""}</div>
+    ${t.auto ? `<button class="link small" onclick="dismissTask(${t.id})" title="Not a real task">Not needed</button>` : ""}</div>`;
+}
+window.dismissTask = async (id) => { await api(`/api/tasks/${id}/dismiss`, { method: "POST" }); toast("Removed"); route(); };
+function todoGroups(tasks) {
+  const t0 = today(); const wk = new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10);
+  const g = [["Overdue", (t) => t.due_date && t.due_date < t0], ["Today", (t) => t.due_date === t0], ["Next 7 days", (t) => t.due_date > t0 && t.due_date <= wk],
+    ["Later", (t) => t.due_date > wk], ["No date", (t) => !t.due_date]];
+  return g.map(([l, f]) => { const ts = tasks.filter(f); return ts.length ? `<h3 class="tgroup">${l} <span class="muted">${ts.length}</span></h3><div class="card flush">${ts.map((t) => todoRow(t)).join("")}</div>` : ""; }).join("")
+    || `<div class="card"><p class="muted" style="margin:0">Nothing to do. Deadlines Vellum spots in new emails and documents will appear here.</p></div>`;
+}
+// ---------- My to-do: laid out like Apple Reminders ----------
+const REM_LISTS = {
+  today: { t: "Today", c: "#007aff", ic: '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M9 3v4M15 3v4"/>' },
+  scheduled: { t: "Scheduled", c: "#ff3b30", ic: '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M9 3v4M15 3v4M8 14h2M14 14h2"/>' },
+  all: { t: "All", c: "#5b5b60", ic: '<path d="M4 6h16M4 12h16M4 18h16"/>' },
+  urgent: { t: "Urgent", c: "#ff9500", ic: '<path d="M5 21V4M5 4h12l-2 4 2 4H5"/>' },
+  found: { t: "Found in post", c: "#af52de", ic: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>' },
+  done: { t: "Completed", c: "#8e8e93", ic: '<path d="m5 12 5 5 9-10"/>' },
+};
+let REM = { list: localStorage.getItem("cbRem") || "today", who: "" };
+function remDue(d) {
+  if (!d) return "";
+  const t0 = today(), tm = new Date(Date.now() + 864e5).toISOString().slice(0, 10);
+  if (d === t0) return "Today"; if (d === tm) return "Tomorrow";
+  const x = new Date(d + "T00:00"); const sameYear = x.getFullYear() === new Date().getFullYear();
+  return x.toLocaleDateString("en-GB", { weekday: d < t0 ? undefined : "short", day: "numeric", month: "short", year: sameYear ? undefined : "numeric" });
+}
+async function viewTodo(who) {
+  if (who !== undefined) REM.who = who;
+  const r = await api("/api/todo" + (REM.who ? "?who=" + encodeURIComponent(REM.who) : ""));
+  const t0 = today(); const open = r.tasks;
+  const matters = {}; open.forEach((t) => { if (t.matter_id) (matters[t.matter_id] = matters[t.matter_id] || { id: t.matter_id, name: t.client, ref: t.ref, n: 0 }).n++; });
+  const pick = {
+    today: open.filter((t) => t.due_date && t.due_date <= t0), scheduled: open.filter((t) => t.due_date), all: open,
+    urgent: open.filter((t) => t.urgent), found: open.filter((t) => t.auto), done: r.done || [],
+  };
+  const isMatter = REM.list.startsWith("m");
+  if (isMatter && !matters[REM.list.slice(1)]) REM.list = "today";
+  const L = isMatter ? { t: matters[REM.list.slice(1)].name, c: "#34c759", sub: matters[REM.list.slice(1)].ref } : REM_LISTS[REM.list];
+  const items = isMatter ? open.filter((t) => String(t.matter_id) === REM.list.slice(1)) : pick[REM.list];
+  const row = (t) => {
+    const late = !t.done && t.due_date && t.due_date < t0;
+    const sub = [t.due_date ? `<span class="${late ? "late" : ""}">${remDue(t.due_date)}</span>` : "",
+      !isMatter && t.ref ? `<a href="#/matter/${t.matter_id}">${esc(t.client)}</a>` : "",
+      t.kind === "hearing" ? "Hearing" : t.kind === "deadline" ? "Deadline" : "",
+      t.auto ? `From <a href="#/doc/${t.source_doc_id}">${esc(t.source_name || "a document")}</a>` : ""].filter(Boolean).join('<span class="dot">·</span>');
+    return `<div class="rrow ${t.done ? "is-done" : ""}" data-id="${t.id}">
+      <button class="rcheck" style="--c:${L.c}" title="${t.done ? "Not done" : "Done"}" aria-label="Done"></button>
+      <div class="rbody"><div class="rtitle">${esc(t.title)}</div>${sub ? `<div class="rsub">${sub}</div>` : ""}
+        ${t.auto && t.source_quote ? `<div class="rnote">“${esc(t.source_quote.slice(0, 200))}”</div>` : ""}</div>
+      ${t.urgent ? `<span class="rflag" title="Urgent"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M5 21V4h12l-2 4 2 4H6v9z"/></svg></span>` : ""}
+      <button class="rinfo" title="Details" aria-label="Details"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01" stroke-linecap="round"/></svg></button></div>`;
+  };
+  let listHtml;
+  if (REM.list === "scheduled") {
+    const groups = {}; items.forEach((t) => { const k = t.due_date < t0 ? "Overdue" : remDue(t.due_date); (groups[k] = groups[k] || []).push(t); });
+    listHtml = Object.entries(groups).map(([k, ts]) => `<h3 class="rgroup ${k === "Overdue" ? "late" : ""}">${esc(k)}</h3>${ts.map(row).join("")}`).join("");
+  } else if (REM.list === "all") {
+    const groups = {}; items.forEach((t) => { const k = t.client ? `${t.client} · ${t.ref}` : "Not on a matter"; (groups[k] = groups[k] || []).push(t); });
+    listHtml = Object.entries(groups).map(([k, ts]) => `<h3 class="rgroup">${esc(k)}</h3>${ts.map(row).join("")}`).join("");
+  } else listHtml = items.map(row).join("");
+  const empty = REM.list === "done" ? "Nothing completed in the last two weeks." : REM.list === "found" ? "Dates Vellum finds in new emails, letters and scans appear here." : "All done.";
+  const tile = (k) => { const x = REM_LISTS[k]; return `<button class="rtile ${REM.list === k ? "on" : ""}" data-list="${k}" style="--c:${x.c}"><span class="ric"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${x.ic}</svg></span><b>${k === "done" ? "" : pick[k].length}</b><span class="rl">${x.t}</span></button>`; };
+  app.innerHTML = `<div class="rem full">
+    <aside class="rem-side">
+      <div class="rtiles">${["today", "scheduled", "all", "urgent", "found", "done"].map(tile).join("")}</div>
+      ${Object.keys(matters).length ? `<h4>Matters</h4>${Object.values(matters).sort((x, y) => x.name.localeCompare(y.name)).map((m) => `<button class="rlist ${REM.list === "m" + m.id ? "on" : ""}" data-list="m${m.id}"><span class="rdot"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"><path d="M8 7h10M8 12h10M8 17h10"/><circle cx="4.5" cy="7" r=".6" fill="#fff"/><circle cx="4.5" cy="12" r=".6" fill="#fff"/><circle cx="4.5" cy="17" r=".6" fill="#fff"/></svg></span><span class="grow">${esc(m.name)}</span><b>${m.n}</b></button>`).join("")}` : ""}
+      ${ME.role === "admin" ? `<div class="rwho"><label>Showing the list for</label><select id="tdwho">${r.people.map((p) => `<option ${p === r.who ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></div>` : ""}
+    </aside>
+    <section class="rem-main">
+      <div class="rhead"><div><h1 style="color:${L.c}">${esc(L.t)}</h1>${L.sub ? `<div class="muted">${esc(L.sub)}${r.who !== ME.name ? " · " + esc(r.who) : ""}</div>` : r.who !== ME.name ? `<div class="muted">${esc(r.who)}'s list</div>` : ""}</div><span class="rcount" style="color:${L.c}">${REM.list === "done" ? "" : items.length}</span></div>
+      <div class="rlistbody">${listHtml || `<div class="rempty">${empty}</div>`}
+        ${REM.list !== "done" ? `<form class="rrow rnew" id="rnew" data-nomic><span class="rcheck ghost"></span><div class="rbody"><input name="title" placeholder="New reminder" autocomplete="off">
+          <div class="rnew-opts" hidden><input type="date" name="due_date" value="${REM.list === "today" ? t0 : ""}" title="When"><span class="rm-wrap"><input id="rnm" placeholder="Matter (optional)" autocomplete="off" value="${isMatter ? esc(L.t + " · " + L.sub) : ""}"><span class="pick" id="rnml"></span></span><label class="tick"><input type="checkbox" name="urgent" ${REM.list === "urgent" ? "checked" : ""}> Urgent</label><button class="small">Add</button></div></div></form>` : ""}
+      </div>
+    </section></div>`;
+  app.querySelectorAll("[data-list]").forEach((b) => (b.onclick = () => { REM.list = b.dataset.list; localStorage.setItem("cbRem", REM.list); viewTodo(); }));
+  if ($("#tdwho")) $("#tdwho").onchange = (e) => viewTodo(e.target.value);
+  const byId = {}; [...open, ...(r.done || [])].forEach((t) => (byId[t.id] = t));
+  app.querySelectorAll(".rrow[data-id]").forEach((el) => {
+    const t = byId[el.dataset.id];
+    el.querySelector(".rcheck").onclick = async () => {
+      const done = !t.done; el.classList.toggle("ticked", done);
+      await api("/api/tasks/" + t.id, { method: "PATCH", body: { done: done ? 1 : 0 } });
+      setTimeout(() => { refreshMailCount(); viewTodo(); }, 650);
+    };
+    el.querySelector(".rinfo").onclick = () => remDetails(t, r.people);
+    const tt = el.querySelector(".rtitle");
+    tt.ondblclick = tt.onclick = () => {
+      if (tt.isContentEditable || t.done) return;
+      tt.contentEditable = "true"; tt.focus(); document.getSelection().selectAllChildren(tt); document.getSelection().collapseToEnd();
+      tt.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); tt.blur(); } if (e.key === "Escape") { tt.textContent = t.title; tt.blur(); } };
+      tt.onblur = async () => { tt.contentEditable = "false"; const v = tt.textContent.trim(); if (v && v !== t.title) { await api("/api/tasks/" + t.id, { method: "PATCH", body: { title: v } }); t.title = v; } else tt.textContent = t.title; };
+    };
+  });
+  const f = $("#rnew");
+  if (f) {
+    const opts = f.querySelector(".rnew-opts");
+    f.title.onfocus = () => (opts.hidden = false);
+    const pickedMatter = matterPicker(f.querySelector("#rnm"), f.querySelector("#rnml"));
+    f.onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(f)); if (!v.title.trim()) return;
+      await api("/api/tasks", { method: "POST", body: { title: v.title, due_date: v.due_date || null, urgent: !!v.urgent, assigned_to: r.who, matter_id: pickedMatter() || (isMatter ? +REM.list.slice(1) : null) } });
+      refreshMailCount(); await viewTodo(); const n = $("#rnew"); if (n) n.title.focus(); };
+    f.title.onkeydown = (e) => { if (e.key === "Escape") { f.title.value = ""; f.title.blur(); opts.hidden = true; } };
+  }
+}
+function remDetails(t, people) {
+  const b = openModal("Details", `<form class="form" id="rdf">
+    <input name="title" class="big" value="${esc(t.title)}" required>
+    <div class="row"><div><label>Date</label><input type="date" name="due_date" value="${esc(t.due_date || "")}"></div>
+      <div><label>For</label><select name="assigned_to">${people.map((p) => `<option ${p === t.assigned_to ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></div>
+      <div><label>What is it?</label><select name="kind"><option value="">Task</option>${["hearing", "deadline", "appointment"].map((k) => `<option value="${k}" ${t.kind === k ? "selected" : ""}>${k[0].toUpperCase() + k.slice(1)}</option>`).join("")}</select></div></div>
+    <label class="tick" style="margin-top:12px!important"><input type="checkbox" name="urgent" ${t.urgent ? "checked" : ""}> Urgent</label>
+    ${t.ref ? `<p class="muted" style="margin:12px 0 0">Matter: <a href="#/matter/${t.matter_id}" onclick="closeModal()">${esc(t.client)} · ${esc(t.ref)}</a></p>` : ""}
+    ${t.auto ? `<div class="notebox small" style="margin-top:12px">Vellum found this in <a href="#/doc/${t.source_doc_id}" onclick="closeModal()">${esc(t.source_name || "a document")}</a>${t.source_quote ? `: “${esc(t.source_quote)}”` : ""}. Check the date against the document.</div>` : ""}
+    <div class="modal-foot"><button type="button" class="link" id="rddel" style="color:var(--bad)">${t.auto ? "Not a real task" : "Delete"}</button><button type="button" class="secondary" onclick="closeModal()">Cancel</button><button>Save</button></div></form>`);
+  const f = b.querySelector("#rdf");
+  f.onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(f));
+    await api("/api/tasks/" + t.id, { method: "PATCH", body: { title: v.title, due_date: v.due_date || null, assigned_to: v.assigned_to, kind: v.kind || null, urgent: v.urgent ? 1 : 0 } });
+    closeModal(); viewTodo(); };
+  b.querySelector("#rddel").onclick = async () => {
+    if (t.auto) await api(`/api/tasks/${t.id}/dismiss`, { method: "POST" });
+    else { if (!confirm("Delete this reminder?")) return; await api("/api/tasks/" + t.id, { method: "DELETE" }); }
+    closeModal(); refreshMailCount(); viewTodo(); };
+}
+
+// ---------- time from the file (6-minute units, always rounded up) ----------
+async function timeFromFile(m) {
+  const b = openModal("Work out time from the file", `<p class="muted" style="margin-top:0">Vellum looks at every email, letter, document and note on this matter and suggests how long each took, in 6-minute units (anything part of a unit counts as a whole unit). Check the units, set the rate, then save.</p>
+    <div class="row" style="align-items:flex-end"><div><label>Only items from (optional)</label><input type="date" id="tfsince"></div><div style="flex:0"><button id="tfgo">Work it out</button></div></div><div id="tfout"></div>`, { wide: true });
+  b.querySelector("#tfgo").onclick = async (e) => {
+    e.target.disabled = true; e.target.textContent = "Reading the file…"; const out = b.querySelector("#tfout");
+    out.innerHTML = `<p class="muted">This takes up to a minute for a big file.</p>`;
+    try {
+      const r = await api(`/api/matters/${m.id}/time-estimate`, { method: "POST", body: { since: b.querySelector("#tfsince").value || null } });
+      if (!r.items.length) { out.innerHTML = `<p class="muted">Nothing on the file to estimate.</p>`; return; }
+      out.innerHTML = `<div class="row" style="align-items:flex-end;margin-top:12px"><div><label>Hourly rate (£, before VAT)</label><input id="tfrate" type="number" step="0.01" value="${r.rate || ""}"></div>
+        <div class="grow"></div><div class="muted small" style="flex:2">Ticked items already recorded are left unticked.</div></div>
+        <div class="pick tall" style="max-height:46vh"><table class="sugg"><tr><th></th><th>Date</th><th>Work</th><th>Units</th></tr>
+        ${r.items.map((it, i) => `<tr data-i="${i}"><td><input type="checkbox" ${it.done ? "" : "checked"}></td><td class="muted small" style="white-space:nowrap">${ukDate(it.date)}</td>
+          <td><input class="desc" value="${esc(it.description)}"><div class="muted small">${esc(it.name)}${it.done ? " · already recorded" : ""}</div></td>
+          <td><input type="number" min="1" value="${it.units}" style="width:70px"></td></tr>`).join("")}</table></div>
+        <div class="stats" style="margin-top:12px" id="tftot"></div>
+        <div class="modal-foot"><span class="muted small">AI cost about £${r.cost_gbp.toFixed(2)}</span><button id="tfsave">Record this time</button></div>`;
+      const rows = () => [...out.querySelectorAll("tr[data-i]")].filter((tr) => tr.querySelector("input[type=checkbox]").checked).map((tr) => {
+        const it = r.items[+tr.dataset.i]; return { key: it.key, date: it.date, description: tr.querySelector(".desc").value, units: +tr.querySelector("input[type=number]").value }; });
+      const total = () => { const u = rows().reduce((s, x) => s + x.units, 0); const rate = +out.querySelector("#tfrate").value || 0; const net = u * 6 / 60 * rate;
+        out.querySelector("#tftot").innerHTML = `<div><span>Units</span><b>${u}</b></div><div><span>Time</span><b>${Math.floor(u * 6 / 60)}h ${(u * 6) % 60}m</b></div>
+          <div><span>Value</span><b>£${net.toFixed(2)}</b></div><div><span>With VAT (20%)</span><b>£${(net * 1.2).toFixed(2)}</b></div>`; };
+      out.oninput = total; out.onchange = total; total();
+      out.querySelector("#tfsave").onclick = async () => {
+        const rs = rows(); if (!rs.length) return toast("Tick at least one item", true);
+        const s = await api(`/api/matters/${m.id}/time-estimate/save`, { method: "POST", body: { rows: rs, rate: +out.querySelector("#tfrate").value || 0 } });
+        closeModal(); toast(`Recorded ${s.saved} time entries`); route(); };
+    } catch (err) { out.innerHTML = `<div class="warnbox">${esc(err.message)}</div>`; }
+    e.target.disabled = false; e.target.textContent = "Work it out again";
+  };
+}
+
+// ---------- currency: pounds at the OANDA rate ----------
+function currencyTool(m) {
+  const b = openModal("Convert to pounds (OANDA rate)", `<p class="muted" style="margin-top:0">The Home Office uses OANDA's rate on the date of the application. Vellum keeps every rate it uses, with its date and source.</p>
+    <form class="form" id="fxf"><div class="row"><div><label>Amount</label><input name="amount" type="number" step="0.01" required></div>
+    <div><label>Currency</label><input name="currency" placeholder="e.g. BDT, PKR, USD" required maxlength="3" style="text-transform:uppercase"></div>
+    <div><label>Rate on</label><input name="on" type="date" value="${today()}"></div></div>
+    <div class="modal-foot"><button>Convert</button></div></form><div id="fxout"></div>`);
+  b.querySelector("#fxf").onsubmit = async (e) => {
+    e.preventDefault(); const v = Object.fromEntries(new FormData(e.target)); const out = b.querySelector("#fxout");
+    out.innerHTML = `<p class="muted">Getting the OANDA rate…</p>`;
+    const r = await api(`/api/fx?currency=${encodeURIComponent(v.currency)}&amount=${v.amount}&on=${v.on}`);
+    if (r.needed) {
+      out.innerHTML = `<div class="warnbox">Vellum couldn't get the OANDA rate for ${esc(r.currency)} on ${ukDate(r.date)} by itself. <a href="${esc(r.link)}" target="_blank" rel="noopener">Open OANDA's converter</a>, then type the rate it shows for 1 ${esc(r.currency)} in pounds:</div>
+        <div class="row" style="align-items:flex-end"><div><label>£ for 1 ${esc(r.currency)}</label><input id="fxr" type="number" step="0.000001"></div><div style="flex:0"><button id="fxsave">Save rate</button></div></div>`;
+      out.querySelector("#fxsave").onclick = async () => { await api("/api/fx", { method: "POST", body: { currency: r.currency, on: r.date, rate: +out.querySelector("#fxr").value } }); b.querySelector("#fxf").requestSubmit(); };
+    } else out.innerHTML = `<div class="okbox"><b>£${r.gbp.toLocaleString("en-GB", { minimumFractionDigits: 2 })}</b><br><span class="small">${esc(r.text)}</span></div>
+      <button class="secondary" onclick="navigator.clipboard.writeText(${JSON.stringify(r.text).replace(/"/g, "&quot;")});toast('Copied')">Copy</button>`;
+  };
+}
+
+const OPTIONS_PROMPT = (did) => `Read the whole file${did ? `, starting with document id=${did}` : ""}, and advise on what happens next.
+1. Where the case stands: the exact procedural stage (e.g. application for permission to appeal on an error of law to the Upper Tribunal; error of law hearing; remitted to the First-tier Tribunal for a fresh hearing, which means starting again at stage one; Home Office reconsideration; family court stage). Use the procedure and rules in force today (check GOV.UK, the Tribunal Procedure Rules and practice directions if unsure).
+2. Every realistic outcome from here (e.g. permission granted or refused; error of law found and the decision set aside, then remade by the UT or sent back to the FtT for a fresh hearing; appeal dismissed; adjourned) and, for each: what it means, what happens next and roughly when, any deadline or time limit, and the cost or risk.
+3. The points that matter: put the Home Office refusal reasons side by side with the judge's adverse findings (and any other refusal or decision on file). Narrow down exactly which points were held against the client, which were accepted, and what specific evidence would answer each point still in issue at a fresh hearing.
+4. What the client must start preparing NOW, ordered by how long it takes to get: anything from abroad or from official bodies (which can take months) first. Say who has to get each item.
+Save it with write_document as "Options and next steps" (an advice note for the file). Then in your reply write the email to the client, subject line first: simple, plain English, the options and what to start gathering now. Don't send anything; a solicitor checks it. End with anything to [CHECK].`;
+
+const MISSING_PROMPT = `Check this file for what is missing, like an experienced caseworker would before submitting.
+1. Work out the exact application or appeal route from the file (e.g. spouse/partner visa under Appendix FM with the financial requirement under Category A or B and Appendix FM-SE; settlement; citizenship; human rights or asylum appeal; family court application). If it isn't clear, say what you assumed and ask.
+2. List every document and piece of information that route needs, using the rules and Home Office guidance in force today (check GOV.UK if unsure). Include the required period and form: e.g. 6 months of payslips and matching bank statements for Category A, 12 months for Category B; dates documents must fall within; translations with translator certification; originals vs copies.
+3. Go through what is actually on file (documents, emails, WhatsApp chats, notes) and check each requirement. Be exact: name each missing month (e.g. "March 2026 payslip missing"), gaps in bank statements, documents that are out of date or outside the required period, figures that don't match between payslips and bank statements, missing pages, missing translations, and if the evidence on file is for the wrong period or route (e.g. "they have given 6 months but are employed under 6 months with the same employer, so Category B needs 12 months").
+4. Flag first anything that takes a long time to get (from abroad, from official bodies).
+Save it with write_document as "What's missing" (a checklist: requirement, on file?, what's missing). Then in your reply give the short list of what's missing, and draft a plain-English email to the client asking for exactly those items. Don't send anything. End with anything to [CHECK].`;
+
+// ---------- jobs for Claude ----------
+const COMPLY_PROMPT = (did) => `Read document id=${did}. It is an order, direction or letter. ` +
+  `Tell me exactly what it requires, from whom and by when. Then do the work: if it requires a form, find the form (on file or on GOV.UK), ` +
+  `complete it using everything on this matter (documents, emails, WhatsApp chats, notes), and save the completed draft. ` +
+  `Add tasks for the deadlines. Finish with what is still needed from the client or from me.`;
+function renderMd(t) {
+  // a light, safe Markdown view: everything is escaped first
+  const lines = esc(t || "").split("\n");
+  let out = "", list = "";
+  const close = () => { if (list) { out += `</${list}>`; list = ""; } };
+  const open = (k) => { if (list !== k) { close(); out += `<${k}>`; list = k; } };
+  let tbl = null;
+  const flush = () => { if (tbl) { out += `<table class="mdt">${tbl.map((r, i) => `<tr>${r.map((c) => i ? `<td>${c}</td>` : `<th>${c}</th>`).join("")}</tr>`).join("")}</table>`; tbl = null; } };
+  for (const l of lines) {
+    if (/^\s*\|.*\|\s*$/.test(l)) {
+      close();
+      if (/^\s*\|[\s:|-]+\|\s*$/.test(l)) continue;           // the |---|---| line
+      (tbl = tbl || []).push(l.trim().slice(1, -1).split("|").map((c) => c.trim().replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")));
+      continue;
+    }
+    flush();
+    const h = l.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/(^|[^*])\*([^*\s][^*]*?)\*(?!\*)/g, "$1<i>$2</i>").replace(/`([^`]+)`/g, "<code>$1</code>");
+    if (/^\s*[-*•]\s+/.test(l)) { open("ul"); out += `<li>${h.replace(/^\s*[-*•]\s+/, "")}</li>`; continue; }
+    if (/^\s*\d+[.)]\s+/.test(l)) { open("ol"); out += `<li>${h.replace(/^\s*\d+[.)]\s+/, "")}</li>`; continue; }
+    if (!l.trim() && list) continue;
+    close();
+    const m = h.match(/^(#{1,4})\s+(.*)/);
+    out += m ? `<h3>${m[2]}</h3>` : /^\s*-{3,}\s*$/.test(l) ? "<hr>" : h.trim() ? `<p>${h}</p>` : "";
+  }
+  close(); flush();
+  return out;
+}
+const SPARK = `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5c.4 0 .7.3.8.7l1.1 5 4.4-2.6c.4-.2.8-.1 1 .3.2.3.2.7-.1 1l-3.5 3.7 5 1c.4.1.7.4.7.8s-.3.7-.7.8l-5 1 3.5 3.7c.3.3.3.7.1 1-.2.4-.7.5-1 .3l-4.4-2.6-1.1 5c-.1.4-.4.7-.8.7s-.7-.3-.8-.7l-1.1-5-4.4 2.6c-.4.2-.8.1-1-.3-.2-.3-.2-.7.1-1l3.5-3.7-5-1c-.4-.1-.7-.4-.7-.8s.3-.7.7-.8l5-1L4.4 6.9c-.3-.3-.3-.7-.1-1 .2-.4.7-.5 1-.3l4.4 2.6 1.1-5c.1-.4.4-.7.8-.7z"/></svg>`;
+// ---------- Claude does the work, straight inside Vellum (through the Vellum connector) ----------
+// The old built-in Assistant is gone: every "ask" opens Claude (the firm's Claude Team account) with the job written
+// out. Claude then finds the matter, reads the file, saves drafts here and adds deadlines, all as the signed-in person.
+const MREF = {};   // matter id -> reference, so Claude is told which matter
+const CLAUDE_JOBS = [
+  ["summary", "Summarise a matter", "Where it stands, what's outstanding, the next deadline.", true,
+    "Read the whole file (documents, emails, WhatsApp chats, notes) and tell me where this matter stands: what has happened, what is outstanding and from whom, the next deadline and anything urgent. Keep it short."],
+  ["missing", "What's missing from the file?", "Checks every requirement of the route and names each missing document.", true, null],
+  ["options", "Options and next steps", "Every possible outcome, and what to gather now.", true, null],
+  ["letter", "Deal with a letter or direction", "Says what it requires and by when, does the work, adds the deadlines.", true,
+    "Read the latest letter, order or direction on this matter. It is an order, direction or letter: tell me exactly what it requires, from whom and by when. Then do the work: if it requires a form, find the form (on file or on GOV.UK), complete it using everything on this matter, and save the completed draft. Add each deadline with add_todo (kind 'deadline'). Finish with what is still needed from the client or from me."],
+  ["chronology", "Make a chronology", "Every dated event in a table, with its source and any conflicts.", true,
+    "Read every document, email, WhatsApp chat and note on the matter and make a chronology: one table with the columns Date | What happened | Source, oldest first. Include applications, decisions, letters, hearings and directions, and the life events that matter (entry to the UK, marriage, births, separation, incidents). Where documents disagree, add a row starting [CONFLICT]. After the table list Gaps: events mentioned but not evidenced. Save it on the matter with write_document as \"Chronology\"."],
+  ["evidence", "Make an evidence table", "Payslips and bank statements side by side, and what doesn't match.", true,
+    "Make an evidence table from the payslips, bank statements and employer letters on the matter: one row per document or pay period, with the columns Document | Date or period | Employer or bank | Gross pay | Net pay | Paid into the bank (date and amount) | Closing balance. Copy figures exactly and write - where a document doesn't show it. Then list what doesn't match (e.g. a payslip with no matching deposit) and any missing months. Save it on the matter with write_document as \"Evidence table\"."],
+  ["update", "Update the client", "A short plain-English email, saved as a draft.", true,
+    "Draft a short, plain-English email to the client saying where their matter is, what we are waiting for, what they need to do (with dates) and what happens next. Save it on the matter with write_document as \"Client update\". Don't send it."],
+  ["day", "My day", "Your to-do list, today's hearings and the next two weeks' deadlines.", false,
+    "Show my to-do list (my_todo) and the Vellum calendar from today for 14 days. Put overdue items and deadlines first, then today, then the rest of the week. Keep it short."],
+];
+const jobText = (k) => { const j = CLAUDE_JOBS.find((x) => x[0] === k); return k === "missing" ? MISSING_PROMPT : k === "options" ? OPTIONS_PROMPT(0, "") : j[4]; };
+function claudeUrl(text) { return "https://claude.ai/new?q=" + encodeURIComponent(text); }
+function openClaude(text) { window.open(claudeUrl(text), "_blank", "noopener"); toast("Opened in Claude. It works on Vellum directly; drafts it saves wait in To check."); }
+function askAssistant(mid, text) {
+  const head = mid ? `Use the Vellum connector. The matter is ${MREF[mid] ? MREF[mid] + " " : ""}(matter_id=${mid}): open it with matter_overview and read how_we_work for it first.\n\n`
+    : "Use the Vellum connector.\n\n";
+  openClaude(head + text);
+}
+function pickMatterThen(fn) {
+  const b = openModal("Which matter?", `<input id="clm" placeholder="Type a client or reference" autocomplete="off"><div class="pick" id="clml"></div>`);
+  const get = matterPicker(b.querySelector("#clm"), b.querySelector("#clml")); b.querySelector("#clm").focus();
+  b.querySelector("#clml").addEventListener("click", () => setTimeout(() => { const id = get(); if (id) { closeModal(); fn(id); } }, 0));
+}
+async function viewClaude() {
+  const [con, firmJobs] = await Promise.all([api("/api/claude-connector").catch(() => ({ url: "" })), api("/api/claude-jobs").catch(() => [])]);
+  const live = /^https:\/\//.test(con.url || "") && !/localhost|127\.0\.0\.1/.test(con.url);
+  const h = new Date().getHours();
+  app.innerHTML = `<div class="cw">
+    <h1 class="cw-hello"><span class="cw-spark">${SPARK}</span>${h < 12 ? "Morning" : h < 18 ? "Afternoon" : "Evening"}, ${esc(ME.name.split(" ")[0])}</h1>
+    <p class="cw-sub">Ask Claude about any matter. It finds the file in Vellum, reads it, saves drafts here for you to check and puts deadlines in the calendar.</p>
+    <form id="cwf" class="cw-box" data-nomic><textarea name="q" rows="3" placeholder="e.g. Summarise the Hussain appeal and tell me what's due next"></textarea>
+      <div class="cw-bar"><span class="muted small">Opens in Claude</span><div style="flex:1"></div><span id="cwmic"></span><button class="cw-go" title="Ask Claude"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button></div></form>
+    <h3 class="cw-h">Ready-made jobs</h3>
+    <div class="cw-jobs">${CLAUDE_JOBS.map(([k, t, d]) => `<button class="cw-job" data-job="${k}"><b>${t}</b><span>${d}</span></button>`).join("")}</div>
+    ${firmJobs.length ? `<h3 class="cw-h">Our own jobs</h3><div class="cw-jobs">${firmJobs.map((j) => `<button class="cw-job" data-fjob="${j.id}"><b>${esc(j.title)}</b><span>${esc(j.text.slice(0, 90))}${j.text.length > 90 ? "…" : ""}</span></button>`).join("")}</div>` : ""}
+    <p class="cw-add">${ME.role === "admin" ? `Add the firm's own jobs in <a href="#/howwework">How we work</a>.` : ""}</p>
+    ${live ? "" : `<div class="notebox cw-note"><b>Not connected yet.</b> Claude can only reach Vellum once Vellum is on its web address (the cloud set-up). Then the Claude Team owner adds the connector once: see <a href="#/staff/connections">Settings › AI and connections</a>.</div>`}
+    <p class="cw-foot">Claude never sends anything to clients or the other side. Everything it does in Vellum is done as you and written in the activity log.</p></div>`;
+  const f = $("#cwf"), ta = f.q;
+  $("#cwmic").append(dictateButton(ta));
+  f.onsubmit = (e) => { e.preventDefault(); const t = ta.value.trim(); if (!t) return ta.focus(); askAssistant(0, t); };
+  ta.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); f.requestSubmit(); } };
+  ta.focus();
+  app.querySelectorAll("[data-job]").forEach((b) => (b.onclick = () => {
+    const j = CLAUDE_JOBS.find((x) => x[0] === b.dataset.job);
+    if (!j[3]) return askAssistant(0, jobText(j[0]));
+    pickMatterThen((id) => askAssistant(id, jobText(j[0])));
+  }));
+  app.querySelectorAll("[data-fjob]").forEach((b) => (b.onclick = () => {
+    const j = firmJobs.find((x) => x.id === +b.dataset.fjob);
+    if (!j.matter) return askAssistant(0, "Read how_we_work first.\n\n" + j.text);
+    pickMatterThen((id) => askAssistant(id, j.text));
+  }));
+}
+
+// ---------- emails filed automatically ----------
+async function refreshMailCount() {
+  try { const r = await api("/api/mail/count"); const b = $("#mailcount"); b.hidden = !r.unfiled; b.textContent = r.unfiled; } catch {}
+  try { const r = await api("/api/tocheck/count"); const b = $("#checkcount"); b.hidden = !r.count; b.textContent = r.count; } catch {}
+  try { const r = await api("/api/todo/count"); const b = $("#todocount"); b.hidden = !r.count; b.textContent = r.count; } catch {}
+}
+
+// ---------- To check: everything the AI made waits here until a person approves it ----------
+async function viewCheck() {
+  const items = await api("/api/tocheck");
+  app.innerHTML = `<h1>To check</h1>
+  <p class="sub">Everything the AI has written waits here until someone has read it. Open it, correct it if needed, then mark it checked.
+  Want changes? Tell Claude what to change and it will save a new version here.</p>
+  <div class="card flush">${items.length ? items.map((i) => `<div class="mailrow" data-kind="${i.kind}" data-id="${i.id}" data-mid="${i.matter_id}">
+     <div><b>${esc(i.title)}</b> <span class="pill">${i.kind === "note" ? "AI draft" : "Document"}</span></div>
+     <div class="muted small"><a href="#/matter/${i.matter_id}">${esc(i.ref)} · ${esc(i.client)}</a> · ${esc(i.created_by || "")} · ${ukDate((i.created_at || "").slice(0, 10))}</div>
+     <div class="actions">
+       ${i.kind === "note" ? `<a class="btn secondary" href="#/matter/${i.matter_id}/ai">Read it</a>` : `<a class="btn secondary" href="/api/documents/${i.id}/file?download=1">Open in Word</a><a class="btn secondary" href="#/doc/${i.id}">View</a>`}
+       <button data-ok>Checked, it's fine</button>
+       ${i.kind === "document" ? `<button class="secondary" data-change>Ask for changes</button>` : ""}
+     </div><div data-box></div></div>`).join("") : `<p class="muted" style="padding:16px 20px;margin:0">Nothing to check. All AI work has been approved.</p>`}</div>`;
+  app.querySelectorAll(".mailrow").forEach((row) => {
+    const { kind, id, mid } = row.dataset;
+    row.querySelector("[data-ok]").onclick = async () => { await api(`/api/tocheck/${kind}/${id}`, { method: "POST" }); refreshMailCount(); route(); };
+    const ch = row.querySelector("[data-change]");
+    if (ch) ch.onclick = () => {
+      const box = row.querySelector("[data-box]");
+      box.innerHTML = `<form class="form" style="margin-top:10px"><textarea name="t" rows="3" placeholder="e.g. Make paragraph 4 stronger and add the date of the refusal"></textarea>
+        <div style="display:flex;gap:8px;margin-top:8px"><span data-mic></span><button>Ask Claude to change it</button></div></form>`;
+      const f = box.querySelector("form"); box.querySelector("[data-mic]").append(speakButton(f, "Speak"));
+      f.onsubmit = async (e) => { e.preventDefault(); if (!f.t.value.trim()) return;
+        await api(`/api/tocheck/${kind}/${id}`, { method: "POST" });
+        askAssistant(+mid, `Revise document id=${id} as follows, keeping everything else the same, and save the revised version as a new document: ${f.t.value.trim()}`); };
+    };
+  });
+}
+
+// ---------- How we work: the firm's own instructions that every AI job follows ----------
+async function viewHowWeWork() {
+  const h = await api("/api/howwework");
+  const ro = h.can_edit ? "" : "readonly";
+  app.innerHTML = `<h1>How we work</h1>
+  <p class="sub">Every AI job in Vellum reads this first, so drafts come out the way the firm does things. Write it as you would brief a new trainee.
+  ${h.can_edit ? "Changes take effect straight away." : "Only the principal can change it."}</p>
+  ${h.sections.map((x) => `<div class="card"><h3 style="margin-top:0">${esc(x.title)}</h3><p class="muted small">${esc(x.hint)}</p>
+     <textarea data-key="${x.key}" rows="5" ${ro}>${esc(x.text)}</textarea>${h.can_edit ? `<div class="right"><button class="secondary small" data-save="${x.key}">Save</button></div>` : ""}</div>`).join("")}
+  <h2>Each type of matter</h2>
+  <div class="card"><p class="muted" style="margin-top:0">Anything particular about one type of matter: the steps you always take, the documents you always ask for, your usual arguments.</p>
+    <div class="row"><div><label>Type of matter</label><select id="mt">${Object.entries(h.matter_types).map(([a, ts]) => `<optgroup label="${esc(a)}">${ts.map((t) => `<option>${esc(t)}</option>`).join("")}</optgroup>`).join("")}</select></div></div>
+    <textarea id="mttext" rows="6" ${ro}></textarea>${h.can_edit ? `<div class="right"><button class="secondary small" id="mtsave">Save</button></div>` : ""}</div>
+  <h2>Our own jobs for Claude</h2>
+  <div class="card"><p class="muted" style="margin-top:0">Jobs the firm does again and again, written once so everyone gets the same result. They appear on <b>Ask Claude</b>, on every matter's <b>Ask Claude</b> button, and in Claude under <b>+</b> › Vellum.</p>
+    ${h.jobs.length ? `<div class="jobs">${h.jobs.map((j) => `<div class="jobrow"><div><b>${esc(j.title)}</b><span class="muted">${j.matter ? "On a matter" : "Not about one matter"} · ${esc(j.text.slice(0, 140))}${j.text.length > 140 ? "…" : ""}</span></div>
+      ${h.can_edit ? `<button class="secondary small" data-editjob="${j.id}">Edit</button><button class="link" data-deljob="${j.id}">Remove</button>` : ""}</div>`).join("")}</div>` : `<p class="muted">None yet. For example: <i>"Client care letter for a fixed-fee spouse visa: use our template wording, fee £X plus VAT, list the documents we need."</i></p>`}
+    ${h.can_edit ? `<form id="jobf" class="form" data-nomic style="margin-top:14px"><input type="hidden" name="jobid"><div class="row"><div><label>Name of the job</label><input name="title" required placeholder="e.g. Client care letter: spouse visa"></div>
+      <div style="flex:0 0 auto"><label class="check" style="margin-top:30px"><input type="checkbox" name="matter" checked> Works on one matter</label></div></div>
+      <label>What should Claude do?</label><textarea name="text" rows="4" required placeholder="Write it as you'd brief a trainee: what to read, what to produce, what to save on the matter."></textarea>
+      <button>Save the job</button></form>` : ""}</div>
+  <h2>Examples of our best work</h2>
+  <div class="card flush">${h.examples.length ? `<table><tr><th>Example</th><th>Kind</th><th>Added</th><th></th></tr>${h.examples.map((e) => `<tr><td>${esc(e.title)}</td><td>${esc(e.kind)}</td><td class="muted">${esc(e.added_by || "")} ${ukDate((e.created_at || "").slice(0, 10))}</td>
+      <td class="right">${h.can_edit ? `<button class="secondary small" data-delex="${e.id}">Remove</button>` : ""}</td></tr>`).join("")}</table>`
+    : `<p class="muted" style="padding:16px 20px;margin:0">No examples yet. Add a few letters, statements or grounds you're proud of (with client details removed) and the AI will copy their style.</p>`}</div>
+  ${h.can_edit ? `<div class="card"><form id="exf" class="form"><div class="row"><div><label>Name</label><input name="title" required placeholder="e.g. Client care letter, asylum appeal"></div>
+     <div><label>Kind</label><select name="kind">${h.kinds.map((k) => `<option>${esc(k)}</option>`).join("")}</select></div></div>
+     <label>Word or PDF file</label><input type="file" name="file" accept=".docx,.pdf,.txt">
+     <label>or paste the text</label><textarea name="text" rows="4"></textarea>
+     <p class="muted small">Take out client names and details first.</p><button>Add example</button></form></div>` : ""}`;
+  app.querySelectorAll("[data-save]").forEach((b) => (b.onclick = async () => {
+    const t = app.querySelector(`textarea[data-key="${b.dataset.save}"]`).value;
+    try { await api("/api/howwework/" + b.dataset.save, { method: "PUT", body: { text: t } }); toast("Saved"); } catch (e) { toast(e.message, true); }
+  }));
+  if ($("#jobf")) {
+    $("#jobf").onsubmit = async (e) => { e.preventDefault(); const f = e.target.elements;
+      try { await api("/api/claude-jobs", { method: "POST", body: { id: f.jobid.value ? +f.jobid.value : null, title: f.title.value, text: f.text.value, matter: f.matter.checked } }); toast("Saved. It's on Ask Claude now."); viewHowWeWork(); }
+      catch (err) { toast(err.message, true); } };
+    app.querySelectorAll("[data-editjob]").forEach((b) => (b.onclick = () => { const j = h.jobs.find((x) => x.id === +b.dataset.editjob), f = $("#jobf").elements;
+      f.jobid.value = j.id; f.title.value = j.title; f.text.value = j.text; f.matter.checked = !!j.matter; f.title.focus(); $("#jobf").scrollIntoView({ block: "center" }); }));
+    app.querySelectorAll("[data-deljob]").forEach((b) => (b.onclick = async () => { if (!confirm("Remove this job?")) return; await api("/api/claude-jobs/" + b.dataset.deljob, { method: "DELETE" }); viewHowWeWork(); }));
+  }
+  const loadType = () => ($("#mttext").value = h.types[$("#mt").value] || "");
+  $("#mt").onchange = loadType; loadType();
+  if ($("#mtsave")) $("#mtsave").onclick = async () => {
+    const k = $("#mt").value; h.types[k] = $("#mttext").value;
+    await api("/api/howwework/" + encodeURIComponent("type:" + k), { method: "PUT", body: { text: $("#mttext").value } }); toast("Saved");
+  };
+  app.querySelectorAll("[data-delex]").forEach((b) => (b.onclick = async () => { if (confirm("Remove this example?")) { await api("/api/howwework/examples/" + b.dataset.delex, { method: "DELETE" }); route(); } }));
+  if ($("#exf")) $("#exf").onsubmit = async (e) => {
+    e.preventDefault();
+    const r = await fetch("/api/howwework/examples", { method: "POST", body: new FormData(e.target) });
+    if (!r.ok) return toast((await r.json()).detail || "Couldn't add it", true);
+    toast("Example added"); route();
+  };
+}
+async function viewMail() {
+  const [items, boxes, ms] = await Promise.all([api("/api/mail/unfiled"), api("/api/mailboxes"), api("/api/matters")]);
+  const mine = boxes.filter((b) => b.user_id === ME.id);
+  const opts = ms.map((m) => `<option value="${m.id}">${esc(m.ref)} · ${esc(m.client)} · ${esc(m.title)}</option>`).join("");
+  app.innerHTML = `<h1>Emails to file</h1>
+  <p class="sub">Vellum reads new emails in your Inbox and Sent folder every few minutes and files them to the right matter by itself,
+  when the matter reference is in the email, it's a reply in a conversation already on a matter, or it's to or from the client.
+  The ones it isn't sure about wait here. Emails that aren't about any matter are left alone.</p>
+  <div class="card flush">${items.length ? items.map((i) => `<div class="mailrow" data-id="${i.id}">
+      <div><b>${esc(i.subject || "(no subject)")}</b> <span class="pill">${i.direction === "out" ? "Sent" : "Received"}</span></div>
+      <div class="muted small">${i.direction === "out" ? "To " + esc(i.to_addrs) : "From " + esc(i.from_addr)} · ${esc((i.sent_on || "").replace("T", " "))}${i.reason ? " · " + esc(i.reason) : ""}</div>
+      <div class="actions">
+        ${i.suggestions.map((m) => `<button data-file="${m.id}">File to ${esc(m.ref)} · ${esc(m.client)}</button>`).join("")}
+        <select data-pick style="width:auto;max-width:340px"><option value="">Another matter…</option>${opts}</select>
+        <button class="secondary" data-read>Read it</button>
+        <button class="secondary" data-ignore>Not for a matter</button>
+      </div><div data-text></div></div>`).join("") : `<p class="muted" style="padding:16px 20px;margin:0">Nothing waiting. Everything has been filed.</p>`}</div>
+  <h2>Your mailbox</h2>
+  <div class="card">
+    ${boxes.length ? `<table class="flush"><tr><th>Mailbox</th><th>Last checked</th><th class="num">Filed</th><th></th></tr>${boxes.map((b) => `<tr>
+      <td>${esc(b.address)}${b.user_id !== ME.id ? ` <span class="muted">(${esc(b.owner)})</span>` : ""}${b.last_error ? `<div class="owed small">${esc(b.last_error)}</div>` : ""}</td>
+      <td>${esc((b.last_sync || "not yet").replace("T", " "))}</td><td class="num">${b.filed_count}</td>
+      <td class="num"><button class="secondary small" data-rmbox="${b.id}">Disconnect</button></td></tr>`).join("")}</table>
+      <p><button class="secondary" id="checknow">Check for new emails now</button></p>` : ""}
+    ${mine.length ? "" : `<form id="mbf" class="form" autocomplete="off">
+      <p class="muted" style="margin-top:0">Connect your work email once. Vellum only reads it, never sends or deletes, and never marks emails as read.
+      Your email password is stored encrypted.</p>
+      <div class="row"><div><label>Email address</label><input name="address" type="email" required placeholder="e.g. fatima@sonylaw.com"></div>
+      <div><label>Email password</label><input name="password" type="password" required autocomplete="new-password"></div></div>
+      <div class="row"><div><label>File emails from the last</label><select name="days_back"><option value="7">7 days</option><option value="30" selected>30 days</option><option value="90">3 months</option><option value="365">12 months</option></select></div>
+      <div><label>Mail server <span class="muted">(leave blank for Bluehost)</span></label><input name="host" placeholder="mail.sonylaw.com"></div></div>
+      <button>Connect my email</button></form>`}
+  </div>`;
+  app.querySelectorAll(".mailrow").forEach((row) => {
+    const id = row.dataset.id;
+    const fileTo = async (mid) => { try { await api(`/api/mail/${id}/file`, { method: "POST", body: { matter_id: +mid } }); toast("Filed"); refreshMailCount(); route(); } catch (e) { toast(e.message, true); } };
+    row.querySelectorAll("[data-file]").forEach((b) => (b.onclick = () => fileTo(b.dataset.file)));
+    row.querySelector("[data-pick]").onchange = (e) => e.target.value && fileTo(e.target.value);
+    row.querySelector("[data-ignore]").onclick = async () => { await api(`/api/mail/${id}/ignore`, { method: "POST" }); refreshMailCount(); route(); };
+    row.querySelector("[data-read]").onclick = async () => {
+      const t = row.querySelector("[data-text]");
+      if (t.innerHTML) return (t.innerHTML = "");
+      const r = await api(`/api/mail/${id}/text`); t.innerHTML = `<pre>${esc(r.text)}</pre>`;
+    };
+  });
+  app.querySelectorAll("[data-rmbox]").forEach((b) => (b.onclick = async () => {
+    if (!confirm("Stop filing emails from this mailbox? Emails already filed stay on their matters.")) return;
+    await api("/api/mailboxes/" + b.dataset.rmbox, { method: "DELETE" }); route();
+  }));
+  if ($("#checknow")) $("#checknow").onclick = async () => { await api("/api/mailboxes/check", { method: "POST" }); toast("Checking. New emails appear in a minute or two."); setTimeout(route, 20000); };
+  if ($("#mbf")) $("#mbf").onsubmit = async (e) => {
+    e.preventDefault();
+    const v = Object.fromEntries(new FormData(e.target)); v.days_back = +v.days_back;
+    const btn = e.target.querySelector("button"); btn.disabled = true; btn.textContent = "Signing in…";
+    try { await api("/api/mailboxes", { method: "POST", body: v }); toast("Connected. Vellum is filing your emails now."); route(); }
+    catch (err) { toast(err.message, true); btn.disabled = false; btn.textContent = "Connect my email"; }
+  };
+}
+
+// ---------- law updates (checked every morning at about 4am) ----------
+function lawList(items) {
+  if (!items.length) return `<p class="muted" style="padding:16px 20px;margin:0">Nothing new.</p>`;
+  return `<table>${items.map((i) => `<tr><td style="width:120px">${ukDate(i.published)}<div class="muted">${esc(i.source)}</div></td>
+    <td>${/^https:\/\//.test(i.link) ? `<a href="${esc(i.link)}" target="_blank" rel="noopener noreferrer">${esc(i.title)}</a>` : esc(i.title)}
+    ${i.seen ? "" : ` <span class="pill imm">New</span>`}
+    ${i.summary ? `<div class="muted">${esc(i.summary)}</div>` : ""}</td></tr>`).join("")}</table>`;
+}
+async function viewLaw() {
+  const law = await api("/api/law-updates");
+  const groups = {};
+  law.items.forEach((i) => (groups[i.source] = groups[i.source] || []).push(i));
+  app.innerHTML = `<div class="mhead"><div class="grow"><h1>Law updates</h1>
+    <p class="sub">Vellum checks GOV.UK (Home Office and UKVI guidance, Immigration Rules changes, family procedure) and Find Case Law
+    (Upper Tribunal IAC, Family Court, Family Division) every morning at about 4am. Always read the source before relying on it.</p>
+    <p class="muted small">Last checked: ${law.checked ? (() => { const d = new Date(law.checked.replace(" ", "T")); return isNaN(d) ? esc(law.checked) : d.toLocaleDateString("en-GB", { day: "numeric", month: "short" }) + " at " + d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }); })() : "not yet"}${law.errors ? ` · <span class="owed">Some sources couldn't be reached this time. Vellum will try again tomorrow.</span> <details style="display:inline"><summary class="link" style="display:inline;cursor:pointer">Details</summary><span class="small">${esc(law.errors)}</span></details>` : ""}</p></div>
+    <div style="margin-top:16px;display:flex;gap:8px"><button class="secondary" id="lawseen">Mark all read</button><button id="lawcheck">Check now</button></div></div>
+    ${Object.keys(groups).length ? Object.entries(groups).map(([g, items]) => `<h2>${esc(g)}</h2><div class="card flush">${lawList(items)}</div>`).join("") : `<div class="card"><p class="muted" style="margin:0">Nothing found yet. Press Check now.</p></div>`}`;
+  $("#lawcheck").onclick = async (e) => {
+    e.target.disabled = true; e.target.textContent = "Checking…";
+    try { const r = await api("/api/law-updates/check", { method: "POST" }); toast(`${r.added} new item${r.added === 1 ? "" : "s"}`); route(); }
+    catch (err) { toast(err.message, true); e.target.disabled = false; e.target.textContent = "Check now"; }
+  };
+  $("#lawseen").onclick = async () => { await api("/api/law-updates/seen", { method: "POST" }); route(); };
+}
+
+// ---------- today ----------
+async function viewToday() {
+  const iso = (d) => d.toISOString().slice(0, 10);
+  const t0 = today(), in21 = iso(new Date(Date.now() + 21 * 864e5)), wk = iso(new Date(Date.now() + 7 * 864e5));
+  const [d, todo, evs] = await Promise.all([api("/api/dashboard"), api("/api/todo"), api(`/api/calendar?start=${t0}&end=${in21}`)]);
+  const h = new Date().getHours();
+  const key = evs.filter((e) => e.kind === "key date" && !e.done);
+  const books = evs.filter((e) => e.kind === "booking" && e.date === t0);
+  const dueWeek = key.filter((e) => e.date <= wk).length;
+  // agenda: overdue first, then each day
+  const groups = [];
+  if (d.overdue.length) groups.push({ label: "Overdue", late: true, items: d.overdue.map((m) => ({ date: m.next_date, title: m.next_date_note || "Key date", client: m.client, ref: m.ref, matter_id: m.id, who: m.fee_earner })) });
+  const byDay = {}; [...key, ...books].forEach((e) => (byDay[e.date] = byDay[e.date] || []).push(e));
+  Object.keys(byDay).sort().forEach((k) => groups.push({ date: k, items: byDay[k] }));
+  const dayLabel = (k) => { const x = new Date(k + "T00:00"); const tm = iso(new Date(Date.now() + 864e5));
+    return { n: x.getDate(), w: k === t0 ? "Today" : k === tm ? "Tomorrow" : x.toLocaleDateString("en-GB", { weekday: "short" }), m: x.toLocaleDateString("en-GB", { month: "short" }) }; };
+  const agenda = groups.map((g) => { const dl = g.date ? dayLabel(g.date) : null;
+    return `<div class="ag-day ${g.late ? "late" : ""} ${g.date === t0 ? "is-today" : ""}">
+      <div class="ag-date">${g.late ? `<b>!</b><span>Overdue</span>` : `<b>${dl.n}</b><span>${dl.w}${dl.w === "Today" || dl.w === "Tomorrow" ? "" : " " + dl.m}</span>`}</div>
+      <div class="ag-items">${g.items.map((e) => `<a class="ag-item ${e.kind === "booking" ? "booking" : "key"}" ${e.matter_id ? `href="#/matter/${e.matter_id}"` : ""}>
+        <span class="bar"></span><div><div class="t">${e.time ? `<span class="muted">${esc(e.time)}</span> ` : ""}${esc(e.title)}</div>
+        <div class="muted">${e.client ? esc(e.client) + " · " + esc(e.ref || "") : "Bookings calendar"}${g.late ? " · was due " + ukDate(e.date) : ""}${e.who ? " · " + esc(e.who) : ""}</div></div></a>`).join("")}</div></div>`; }).join("");
+  const mine = todo.tasks.filter((t) => t.due_date && t.due_date <= wk || t.urgent).slice(0, 7);
+  app.innerHTML = `<div class="today">
+    <div class="tdh"><div><h1>Good ${h < 12 ? "morning" : h < 18 ? "afternoon" : "evening"}, ${esc(ME.name.split(" ")[0])}</h1>
+      <p class="sub" style="margin:0">${new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}</p></div></div>
+    <div class="stats tdstats">
+      <a href="#/matters"><span>Open matters</span><b>${d.open_count}</b></a>
+      <a href="#/calendar"><span>Deadlines in the next 7 days</span><b class="${dueWeek ? "" : ""}">${dueWeek}</b></a>
+      <a href="#/calendar"><span>Overdue dates</span><b class="${d.overdue.length ? "owed" : ""}">${d.overdue.length}</b></a>
+      <a href="${ME.role === "admin" ? "#/reports" : "#/matters"}"><span>Unpaid bills</span><b class="${d.total_owed > 0 ? "owed" : ""}">${money(d.total_owed)}</b></a>
+    </div>
+    ${d.reconciliation_due && d.reconciliation_due.length ? `<div class="warnbox tdwarn"><b>Client account reconciliation is due.</b> It's required at least every 5 weeks. <a href="#/accounts">Do it now</a></div>` : ""}
+    <div class="tdcols">
+      <section class="tdcard"><header><h2>Coming up</h2><a href="#/calendar">Calendar</a></header>
+        ${agenda || `<p class="empty-note">No hearings or deadlines in the next three weeks.</p>`}</section>
+      <div class="tdright">
+        <section class="tdcard"><header><h2>My to-do</h2><a href="#/todo">See all ${todo.tasks.length}</a></header>
+          ${mine.length ? mine.map((t) => `<div class="mini-rem ${t.due_date && t.due_date < t0 ? "late" : ""}" data-id="${t.id}"><button class="rcheck" style="--c:#007aff" aria-label="Done"></button>
+            <div><div>${esc(t.title)}</div><div class="muted">${t.due_date ? remDue(t.due_date) : ""}${t.client ? " · " + esc(t.client) : ""}${t.urgent ? ` · <span style="color:#ff9500">Urgent</span>` : ""}</div></div></div>`).join("") : `<p class="empty-note">Nothing due this week.</p>`}</section>
+        <section class="tdcard"><header><h2>Who owes money</h2>${ME.role === "admin" ? `<a href="#/reports">Reports</a>` : ""}</header>
+          ${d.unpaid.length ? d.unpaid.slice(0, 8).map((m) => `<a class="owe-row" href="#/matter/${m.id}/accounts"><div><div>${esc(m.client)}</div><div class="muted">${esc(m.ref)} · ${esc(m.matter_type || m.title)}</div></div><b>${money(m.owed)}</b></a>`).join("")
+            + (d.unpaid.length > 8 ? `<p class="muted" style="margin:8px 0 0">and ${d.unpaid.length - 8} more</p>` : "") : `<p class="empty-note">Everyone has paid.</p>`}</section>
+      </div>
+    </div></div>`;
+  app.querySelectorAll(".mini-rem").forEach((el) => (el.querySelector(".rcheck").onclick = async () => {
+    el.classList.add("ticked"); await api("/api/tasks/" + el.dataset.id, { method: "PATCH", body: { done: 1 } });
+    setTimeout(() => { el.remove(); refreshMailCount(); }, 600); }));
+}
+
+// ---------- matters list ----------
+let MLIST = { status: "Open", area: "", mine: 0 };
+async function viewMatters(q) {
+  const qs = new URLSearchParams({ q, status: MLIST.status, area: MLIST.area, mine: MLIST.mine });
+  const ms = await api("/api/matters?" + qs);
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const when = (d) => { if (!d) return ""; const n = Math.round((new Date(d + "T00:00:00") - today) / 864e5);
+    return n < 0 ? `<span class="due late">${-n} day${n === -1 ? "" : "s"} ago</span>` : n === 0 ? `<span class="due soon">Today</span>` : n === 1 ? `<span class="due soon">Tomorrow</span>` : n <= 7 ? `<span class="due soon">In ${n} days</span>` : ""; };
+  const chip = (grp, v, cur, l) => `<button class="fchip ${String(v) === String(cur) ? "on" : ""}" data-g="${grp}" data-v="${v}">${l}</button>`;
+  const SV = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>`;
+  app.innerHTML = `<div class="ml-head"><h1>Matters</h1><span class="ml-count">${ms.length} ${MLIST.status ? MLIST.status.toLowerCase() : ""}</span>
+      <label class="ml-search">${SV}<input id="mq" placeholder="Filter by client, reference, court ref or Home Office ref" value="${esc(q)}" autocomplete="off"></label></div>
+    <div class="ml-bar">
+      <div class="fgroup">${chip("status", "Open", MLIST.status, "Open")}${chip("status", "On hold", MLIST.status, "On hold")}${chip("status", "Closed", MLIST.status, "Closed")}${chip("status", "", MLIST.status, "All")}</div>
+      <div class="fgroup">${chip("area", "", MLIST.area, "All areas")}${chip("area", "family", MLIST.area, "Family")}${chip("area", "immigration", MLIST.area, "Immigration")}</div>
+      <button class="fchip ${MLIST.mine ? "on" : ""}" data-g="mine" data-v="${MLIST.mine ? 0 : 1}">${MLIST.mine ? "✓ " : ""}Only mine</button>
+    </div>
+    ${ms.length ? `<div class="ml"><table><thead><tr><th>Client</th><th>Matter</th><th>Responsible</th><th>Next key date</th><th>Last worked on</th><th class="num">Owed</th></tr></thead><tbody>
+    ${ms.map((m) => `<tr class="click" onclick="location.hash='#/matter/${m.id}'">
+      <td><div class="ml-client"><span class="avatar sm">${esc(initials(m.client))}</span><span><b>${esc(m.client)}</b><small>${esc(m.ref)}</small></span></div></td>
+      <td><div class="ml-matter"><i class="adot ${esc(m.area || "")}"></i><span>${esc(m.matter_type || m.title)}<small>${m.area === "family" ? "Family" : m.area === "immigration" ? "Immigration" : "Other"}${m.matter_type && m.matter_type !== m.title ? " · " + esc(m.title) : ""}</small></span></div></td>
+      <td class="muted">${esc(m.person_responsible || m.fee_earner || "")}</td>
+      <td>${m.next_date ? `<div class="ml-date">${ukDate(m.next_date)} ${when(m.next_date)}</div><small class="muted">${esc(m.next_date_note || "")}</small>` : `<span class="muted">None set</span>`}</td>
+      <td class="muted">${m.last_activity ? ukDate(m.last_activity.slice(0, 10)) : ""}</td>
+      <td class="num">${m.owed > 0 ? `<b class="owed">${money(m.owed)}</b>` : `<span class="muted">Nothing</span>`}</td></tr>`).join("")}</tbody></table></div>`
+    : `<div class="empty-state"><h3>No matters here</h3><p>${q ? "Nothing matches that. Try part of the name or reference." : "Try another filter, or start a new matter."}</p><a class="btn" href="#/new">New matter</a></div>`}`;
+  let t; $("#mq").oninput = (e) => { clearTimeout(t); t = setTimeout(() => { history.replaceState(null, "", "#/matters?q=" + encodeURIComponent(e.target.value)); viewMatters(e.target.value).then(() => { const i = $("#mq"); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }); }, 300); };
+  app.querySelectorAll(".fchip").forEach((b) => (b.onclick = () => { const g = b.dataset.g, v = b.dataset.v; MLIST[g] = g === "mine" ? +v : v; viewMatters(q); }));
+}
+
+// ---------- calendar ----------
+let CAL = null, CALS = null;
+async function viewCalendar() {
+  // Google Calendar-style: Day / Week / Month, mini month, calendars to tick on and off, click to add.
+  const S = CALS = CALS || Object.assign({ view: "week", show: { key: true, task: true, booking: true }, mine: false }, JSON.parse(localStorage.getItem("cbCal") || "{}"));
+  S.anchor = S.anchor || new Date();
+  const save = () => localStorage.setItem("cbCal", JSON.stringify({ view: S.view, show: S.show, mine: S.mine }));
+  const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const addD = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+  const monday = (d) => addD(d, -((d.getDay() + 6) % 7));
+  const a = new Date(S.anchor.getFullYear(), S.anchor.getMonth(), S.anchor.getDate());
+  let start, days;
+  if (S.view === "day") { start = a; days = 1; }
+  else if (S.view === "week") { start = monday(a); days = 7; }
+  else { start = monday(new Date(a.getFullYear(), a.getMonth(), 1)); days = 42; }
+  const end = addD(start, days - 1);
+  const t0 = iso(new Date());
+  const [evsAll, people] = await Promise.all([api(`/api/calendar?start=${iso(start)}&end=${iso(end)}`), api("/api/people")]);
+  const cat = (e) => e.kind === "booking" ? "booking" : e.kind === "key date" ? "key" : "task";
+  const evs = evsAll.filter((e) => S.show[cat(e)] && (!S.mine || cat(e) === "booking" || !e.who || e.who === ME.name));
+  evs.forEach((e, i) => (e._i = i));
+  const by = {}; evs.forEach((e) => (by[e.date] = by[e.date] || []).push(e));
+  const label = (e) => cat(e) === "booking" ? e.title : `${e.client ? e.client.split(" ")[0] + ": " : ""}${e.title}`;
+  const chip = (e) => `<button class="gev ${cat(e)} ${e.done ? "done" : ""} ${e.time ? "timed" : ""}" data-ev="${e._i}" title="${esc(label(e))}">${e.time ? `<i></i><span class="tm">${esc(e.time)}</span>` : ""}<span class="tt">${esc(label(e))}</span></button>`;
+  let title;
+  if (S.view === "month") title = a.toLocaleDateString("en-GB", { month: "long", year: "numeric" });
+  else if (S.view === "week") { const e2 = addD(start, 6); title = start.getMonth() === e2.getMonth() ? start.toLocaleDateString("en-GB", { month: "long", year: "numeric" }) : `${start.toLocaleDateString("en-GB", { month: "short" })} – ${e2.toLocaleDateString("en-GB", { month: "short", year: "numeric" })}`; }
+  else title = a.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+
+  // mini month
+  const mm = new Date(S.mini || new Date(a.getFullYear(), a.getMonth(), 1)); S.mini = mm;
+  const mStart = monday(mm);
+  let mini = `<div class="mini-head"><b>${mm.toLocaleDateString("en-GB", { month: "long", year: "numeric" })}</b><button class="icon" id="mprev">‹</button><button class="icon" id="mnext">›</button></div><div class="mini-grid">${["M", "T", "W", "T", "F", "S", "S"].map((d) => `<span class="dh">${d}</span>`).join("")}`;
+  for (let i = 0; i < 42; i++) { const d = addD(mStart, i), k = iso(d);
+    mini += `<button class="md ${d.getMonth() !== mm.getMonth() ? "other" : ""} ${k === t0 ? "today" : ""} ${k === iso(a) ? "sel" : ""}" data-go="${k}">${d.getDate()}</button>`; }
+  mini += `</div>`;
+
+  let body = "";
+  const HOUR = 48, FROM = 0;
+  if (S.view === "month") {
+    let cells = "";
+    for (let i = 0; i < 42; i++) {
+      const d = addD(start, i), k = iso(d), list = by[k] || [];
+      const show = list.slice(0, 3);
+      cells += `<div class="mc ${d.getMonth() !== a.getMonth() ? "other" : ""} ${d.getDay() === 0 || d.getDay() === 6 ? "wkend" : ""}" data-day="${k}">
+        <div class="mc-n"><button class="dn ${k === t0 ? "today" : ""}" data-go-day="${k}">${d.getDate() === 1 ? d.toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : d.getDate()}</button></div>
+        ${show.map(chip).join("")}${list.length > 3 ? `<button class="more" data-go-day="${k}">${list.length - 3} more</button>` : ""}</div>`;
+    }
+    body = `<div class="gmonth"><div class="gm-head">${["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d) => `<span>${d}</span>`).join("")}</div><div class="gm-grid">${cells}</div></div>`;
+  } else {
+    const cols = [...Array(days)].map((_, i) => addD(start, i));
+    const tmpl = `grid-template-columns: 64px repeat(${days}, minmax(0, 1fr))`;
+    const head = cols.map((d) => { const k = iso(d); return `<div class="wh ${k === t0 ? "today" : ""}"><span class="wd">${d.toLocaleDateString("en-GB", { weekday: "short" }).toUpperCase()}</span><button class="wn" data-go-day="${k}">${d.getDate()}</button></div>`; }).join("");
+    const allday = cols.map((d) => { const k = iso(d); const list = (by[k] || []).filter((e) => !e.time);
+      return `<div class="ad" data-day="${k}">${list.slice(0, 4).map(chip).join("")}${list.length > 4 ? `<button class="more" data-go-day="${k}">${list.length - 4} more</button>` : ""}</div>`; }).join("");
+    const hours = [...Array(24)].map((_, h) => `<div class="hl"><span>${h ? String(h).padStart(2, "0") + ":00" : ""}</span></div>`).join("");
+    const colsHtml = cols.map((d) => {
+      const k = iso(d);
+      const timed = (by[k] || []).filter((e) => e.time).map((e) => { const [h, m] = e.time.split(":").map(Number); const s = h * 60 + m;
+        let en = e.end ? e.end.split(":").map(Number) : null; let f = en ? en[0] * 60 + en[1] : s + 60; if (f <= s) f = s + 30; return { e, s, f }; }).sort((x, y) => x.s - y.s);
+      // side-by-side when they overlap
+      const lanes = []; timed.forEach((t) => { let l = lanes.findIndex((end) => end <= t.s); if (l < 0) { l = lanes.length; lanes.push(0); } lanes[l] = t.f; t.l = l; });
+      const n = Math.max(1, lanes.length);
+      const evh = timed.map((t) => `<button class="tev ${cat(t.e)}" data-ev="${t.e._i}" style="top:${(t.s / 60) * HOUR}px;height:${Math.max(22, ((t.f - t.s) / 60) * HOUR - 2)}px;left:calc(${(t.l / n) * 100}% + 2px);width:calc(${100 / n}% - 6px)"><b>${esc(label(t.e))}</b><span>${esc(t.e.time)}${t.e.end ? " – " + esc(t.e.end) : ""}${t.e.where ? ", " + esc(t.e.where) : ""}</span></button>`).join("");
+      const now = new Date(); const nowLine = k === t0 ? `<div class="nowline" style="top:${((now.getHours() * 60 + now.getMinutes()) / 60) * HOUR}px"></div>` : "";
+      return `<div class="tc ${d.getDay() === 0 || d.getDay() === 6 ? "wkend" : ""}" data-day="${k}">${evh}${nowLine}</div>`;
+    }).join("");
+    body = `<div class="gweek"><div class="gw-head" style="${tmpl}"><div class="tz">GMT</div>${head}</div>
+      <div class="gw-allday" style="${tmpl}"><div class="tz small">All day</div>${allday}</div>
+      <div class="gw-scroll" id="gwscroll"><div class="gw-grid" style="${tmpl}"><div class="hours">${hours}</div>${colsHtml}</div></div></div>`;
+  }
+
+  const sw = (k, l) => `<label class="calsw ${k}"><input type="checkbox" data-show="${k}" ${S.show[k] ? "checked" : ""}><span class="box"></span>${l}</label>`;
+  app.innerHTML = `<div class="gcal full">
+    <div class="gcal-top">
+      <button class="secondary" id="ctoday">Today</button>
+      <button class="icon" id="cprev" title="Previous"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
+      <button class="icon" id="cnext" title="Next"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+      <h1>${esc(title)}</h1><div style="flex:1"></div>
+      <div class="seg">${[["day", "Day"], ["week", "Week"], ["month", "Month"]].map(([k, l]) => `<button class="${S.view === k ? "on" : ""}" data-view="${k}">${l}</button>`).join("")}</div>
+      <button class="icon" id="calmore" title="More"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg></button>
+    </div>
+    <div class="gcal-body">
+      <aside class="gcal-side">
+        <button class="gcreate" id="gcreate"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>Add</button>
+        <div class="mini">${mini}</div>
+        <h4>Show</h4>
+        ${sw("key", "Hearings and deadlines")}${sw("task", "Tasks")}${sw("booking", "Bookings")}
+        <h4>Whose</h4>
+        <label class="calsw mine"><input type="checkbox" id="cmine" ${S.mine ? "checked" : ""}><span class="box"></span>Only mine</label>
+      </aside>
+      <section class="gcal-main">${body}</section>
+    </div></div>`;
+
+  const go = (d) => { S.anchor = d; S.mini = new Date(d.getFullYear(), d.getMonth(), 1); viewCalendar(); };
+  const step = S.view === "day" ? 1 : S.view === "week" ? 7 : 0;
+  $("#cprev").onclick = () => go(step ? addD(a, -step) : new Date(a.getFullYear(), a.getMonth() - 1, 1));
+  $("#cnext").onclick = () => go(step ? addD(a, step) : new Date(a.getFullYear(), a.getMonth() + 1, 1));
+  $("#ctoday").onclick = () => go(new Date());
+  app.querySelectorAll("[data-view]").forEach((b) => (b.onclick = () => { S.view = b.dataset.view; save(); viewCalendar(); }));
+  app.querySelectorAll("[data-show]").forEach((c) => (c.onchange = () => { S.show[c.dataset.show] = c.checked; save(); viewCalendar(); }));
+  $("#cmine").onchange = (e) => { S.mine = e.target.checked; save(); viewCalendar(); };
+  $("#mprev").onclick = () => { S.mini = new Date(mm.getFullYear(), mm.getMonth() - 1, 1); viewCalendar(); };
+  $("#mnext").onclick = () => { S.mini = new Date(mm.getFullYear(), mm.getMonth() + 1, 1); viewCalendar(); };
+  app.querySelectorAll("[data-go]").forEach((b) => (b.onclick = () => { const d = new Date(b.dataset.go + "T00:00"); S.anchor = d; viewCalendar(); }));
+  app.querySelectorAll("[data-go-day]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); S.anchor = new Date(b.dataset.goDay + "T00:00"); S.view = "day"; save(); viewCalendar(); }));
+  app.querySelectorAll("[data-ev]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); calPopover(evs[+b.dataset.ev], b); }));
+  app.querySelectorAll(".mc[data-day], .ad[data-day], .tc[data-day]").forEach((c) => (c.onclick = (e) => { if (e.target.closest("[data-ev],[data-go-day]")) return; calAdd(c.dataset.day, people); }));
+  $("#gcreate").onclick = () => calAdd(iso(a), people);
+  const sc = $("#gwscroll"); if (sc) sc.scrollTop = 7.5 * HOUR;
+  $("#calmore").onclick = (e) => showMenu(e.clientX - 200, e.clientY + 10, [
+    { label: "Add to Google, Outlook or my phone", fn: calShare },
+    ...(ME.role === "admin" ? [{ label: "Show the bookings calendar", fn: calBookings }] : [])]);
+}
+function calPopover(e, el) {
+  document.querySelectorAll(".gpop").forEach((x) => x.remove());
+  const p = document.createElement("div"); p.className = "gpop";
+  const cat = e.kind === "booking" ? "booking" : e.kind === "key date" ? "key" : "task";
+  const when = new Date(e.date + "T00:00").toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" }) + (e.time ? ` · ${e.time}${e.end ? " – " + e.end : ""}` : "");
+  p.innerHTML = `<div class="gpop-bar"><button class="icon gpx" title="Close">×</button></div>
+    <div class="gpop-row"><span class="sq ${cat}"></span><div><div class="gpop-t">${esc(e.title)}</div><div class="muted">${esc(when)}</div></div></div>
+    ${e.client ? `<div class="gpop-row"><span class="ic">${FOLDER_ICON}</span><div><a href="#/matter/${e.matter_id}">${esc(e.client)}</a> <span class="muted">${esc(e.ref || "")}</span></div></div>` : ""}
+    ${e.where ? `<div class="gpop-row"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-7-6.1-7-11a7 7 0 0 1 14 0c0 4.9-7 11-7 11z"/><circle cx="12" cy="10" r="2.5"/></svg></span><div>${esc(e.where)}</div></div>` : ""}
+    ${e.who ? `<div class="gpop-row"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg></span><div>${esc(e.who)}</div></div>` : ""}
+    <div class="gpop-row"><span class="ic"></span><div class="muted small">${cat === "booking" ? "From the Sony Law bookings calendar" : cat === "key" ? (e.task_id ? "Deadline or hearing" : "The matter's next key date") : "Task"}${e.done ? " · done" : ""}</div></div>
+    <div class="gpop-acts">${e.task_id && !e.done ? `<button class="secondary small" id="gpdone">Mark done</button>` : ""}${e.matter_id ? `<a class="btn small" href="#/matter/${e.matter_id}">Open matter</a>` : ""}</div>`;
+  document.body.append(p);
+  const r = el.getBoundingClientRect(); const w = 340;
+  let left = r.right + 8; if (left + w > innerWidth - 12) left = Math.max(12, r.left - w - 8);
+  p.style.left = left + "px"; p.style.top = Math.min(innerHeight - p.offsetHeight - 12, Math.max(12, r.top - 10)) + "px";
+  const close = () => { p.remove(); document.removeEventListener("mousedown", out); };
+  const out = (ev) => { if (!p.contains(ev.target)) close(); };
+  setTimeout(() => document.addEventListener("mousedown", out), 0);
+  p.querySelector(".gpx").onclick = close;
+  p.querySelectorAll("a").forEach((x) => x.addEventListener("click", close));
+  if (p.querySelector("#gpdone")) p.querySelector("#gpdone").onclick = async () => { await api("/api/tasks/" + e.task_id, { method: "PATCH", body: { done: 1 } }); close(); toast("Done"); viewCalendar(); };
+}
+function calAdd(day, people) {
+  const b = openModal("Add to the calendar", `<form class="form" id="caf">
+    <input name="title" class="big" required placeholder="Add title, e.g. Hearing at Taylor House">
+    <div class="row"><div><label>Date</label><input name="due_date" type="date" value="${day}" required></div>
+      <div><label>What is it?</label><select name="kind"><option value="">Task</option><option value="hearing">Hearing</option><option value="deadline">Deadline</option><option value="appointment">Appointment</option></select></div></div>
+    <label>Matter (optional)</label><input id="cam" placeholder="Client or reference" autocomplete="off"><div class="pick" id="caml"></div>
+    <div class="row"><div><label>For</label><select name="assigned_to">${people.map((p) => `<option ${p === ME.name ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></div>
+      <div style="flex:0 0 auto"><label class="tick" style="margin-top:34px!important"><input type="checkbox" name="urgent"> Urgent</label></div></div>
+    <div class="modal-foot"><button type="button" class="secondary" onclick="closeModal()">Cancel</button><button>Save</button></div></form>`);
+  const f = b.querySelector("#caf"); f.title.focus();
+  const mid = matterPicker(b.querySelector("#cam"), b.querySelector("#caml"));
+  f.onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(f));
+    try { await api("/api/tasks", { method: "POST", body: { title: v.title, due_date: v.due_date, kind: v.kind || null, urgent: !!v.urgent, assigned_to: v.assigned_to, matter_id: mid() } });
+      closeModal(); toast("Added"); route(); } catch (err) { toast(err.message, true); } };
+}
+function matterPicker(input, list) {
+  let id = null, t;
+  input.oninput = () => { id = null; clearTimeout(t); t = setTimeout(async () => {
+    if (!input.value.trim()) return (list.innerHTML = "");
+    const ms = (await api("/api/matters?q=" + encodeURIComponent(input.value))).slice(0, 6);
+    list.innerHTML = ms.map((x) => `<div data-id="${x.id}">${esc(x.client)} · ${esc(x.title)} <span class="muted">${esc(x.ref)}</span></div>`).join("");
+    list.querySelectorAll("[data-id]").forEach((d) => (d.onclick = () => { id = +d.dataset.id; input.value = d.textContent; list.innerHTML = ""; }));
+  }, 200); };
+  return () => id;
+}
+async function calBookings() {
+  const st = await api("/api/admin/settings");
+  const b = openModal("Show the bookings calendar", `<p style="margin-top:0">To show the Sony Law bookings Google Calendar here: in Google Calendar on a computer, open <b>Settings</b>, click the bookings calendar on the left, scroll to <b>Integrate calendar</b> and copy the <b>Secret address in iCal format</b>. Paste it here.</p>
+    <input id="bkurl" placeholder="https://calendar.google.com/calendar/ical/…/basic.ics" value="${esc(st.bookings_ics_url || "")}">
+    <p class="muted small">Bookings show in purple, refreshed every 10 minutes. Keep the address private: anyone with it can see the bookings.</p><div class="modal-foot"><button id="bksave">Save</button></div>`);
+  b.querySelector("#bksave").onclick = async () => { const v = b.querySelector("#bkurl").value.trim();
+    if (v && !v.startsWith("https://")) return toast("It should start with https://", true);
+    await api("/api/admin/settings", { method: "POST", body: { bookings_ics_url: v } }); closeModal(); toast("Saved"); viewCalendar(); };
+}
+async function calShare() {
+  const { url } = await api("/api/calendar/link");
+  const b = openModal("See these dates in Outlook or on your phone", `<p style="margin-top:0">Copy this private link. <b>Google Calendar:</b> on a computer, click <b>+</b> next to "Other calendars" › <b>From URL</b>, paste it. <b>Outlook:</b> Add calendar › Subscribe from web. <b>iPhone:</b> Settings › Calendar › Accounts › Add subscribed calendar. You get a reminder the day before each date, and a week before hearings.</p>
+    <input readonly value="${esc(url)}" id="calurl"><p class="muted small">It shows matter references and what's due, never client names. It updates by itself. Keep the link private.</p>
+    <div class="modal-foot"><button id="calcopy">Copy link</button></div>`);
+  b.querySelector("#calcopy").onclick = () => { navigator.clipboard.writeText(url); toast("Copied"); };
+  b.querySelector("#calurl").select();
+}
+
+// ---------- my time (suggested from what you did) ----------
+async function viewTime(day) {
+  day = day || new Date().toISOString().slice(0, 10);
+  const t = await api("/api/timesheet?day=" + day);
+  const total = t.entries.reduce((s, e) => s + e.minutes, 0);
+  app.innerHTML = `<div class="mhead"><div class="grow"><h1>My time</h1><p class="sub">Vellum watches what you open, write and send, and suggests time for you to tick. Nothing is recorded until you save it.</p></div></div>
+  <div class="row" style="align-items:center;margin-bottom:12px"><div style="flex:0 0 auto"><input type="date" id="tday" value="${day}"></div>
+    <div class="muted" style="flex:1">${ukDate(day)} · ${Math.floor(total / 60)}h ${total % 60}m recorded</div></div>
+  <h2>Suggested from your day</h2>
+  <div class="card flush">${t.suggestions.length ? `<table class="sugg"><tr><th></th><th>Matter</th><th>What you did</th><th>Minutes</th></tr>
+    ${t.suggestions.map((s, i) => `<tr data-i="${i}"><td style="width:28px"><input type="checkbox" checked style="width:auto"></td>
+      <td>${esc(s.client)}<div class="muted">${esc(s.ref)} · ${esc(s.title)}</div></td>
+      <td><input class="desc" value="${esc(s.description)}"></td><td><input type="number" min="1" step="6" value="${s.minutes}"></td></tr>`).join("")}</table>
+    <div style="padding:12px 16px;display:flex;justify-content:flex-end"><button id="tsave">Save the ticked entries</button></div>`
+    : `<p class="muted" style="padding:16px 20px;margin:0">Nothing to suggest${t.entries.length ? ", your time looks recorded" : " for this day yet"}.</p>`}</div>
+  <h2>Recorded</h2>
+  <div class="card flush">${t.entries.length ? `<table><tr><th>Matter</th><th>What</th><th class="num">Minutes</th><th></th></tr>${t.entries.map((e) => `<tr><td>${esc(e.client)}<div class="muted">${esc(e.ref)}</div></td><td>${esc(e.description)}</td><td class="num">${e.minutes}</td><td class="right">${e.invoice_id ? `<span class="muted small">Billed</span>` : `<button class="link" onclick="delTime(${e.id})">remove</button>`}</td></tr>`).join("")}</table>` : `<p class="muted" style="padding:16px 20px;margin:0">Nothing recorded on this day.</p>`}</div>
+  <h2>Add time by hand</h2>
+  <form class="card form" id="tman"><div class="row"><div style="flex:2"><label>Matter</label><input id="tmq" placeholder="Start typing a client or reference" autocomplete="off"><div class="pick" id="tml"></div></div>
+    <div><label>Minutes</label><input name="minutes" type="number" min="1" required></div></div>
+    <label>What did you do?</label><input name="description" required><p style="text-align:right;margin-bottom:0"><button>Add</button></p></form>`;
+  $("#tday").onchange = (e) => viewTime(e.target.value);
+  if ($("#tsave")) $("#tsave").onclick = async () => {
+    let n = 0;
+    for (const tr of app.querySelectorAll(".sugg tr[data-i]")) {
+      if (!tr.querySelector("input[type=checkbox]").checked) continue;
+      const s = t.suggestions[+tr.dataset.i];
+      await api(`/api/matters/${s.matter_id}/time`, { method: "POST", body: { minutes: +tr.querySelector("input[type=number]").value, description: tr.querySelector(".desc").value, entry_date: day } }); n++;
+    }
+    toast(`Saved ${n} entr${n === 1 ? "y" : "ies"}`); viewTime(day);
+  };
+  let mid = 0, tt;
+  $("#tmq").oninput = (e) => { mid = 0; clearTimeout(tt); tt = setTimeout(async () => {
+    const ms = (await api("/api/matters?q=" + encodeURIComponent(e.target.value))).slice(0, 8);
+    $("#tml").innerHTML = ms.map((x) => `<div data-id="${x.id}">${esc(x.client)} · ${esc(x.title)} <span class="muted">${esc(x.ref)}</span></div>`).join("");
+    $("#tml").querySelectorAll("[data-id]").forEach((d) => (d.onclick = () => { mid = +d.dataset.id; $("#tmq").value = d.textContent; $("#tml").innerHTML = ""; }));
+  }, 200); };
+  $("#tman").onsubmit = async (e) => {
+    e.preventDefault(); if (!mid) return toast("Choose the matter from the list", true);
+    const v = Object.fromEntries(new FormData(e.target));
+    try { await api(`/api/matters/${mid}/time`, { method: "POST", body: { minutes: +v.minutes, description: v.description, entry_date: day } }); toast("Added"); viewTime(day); } catch (err) { toast(err.message, true); }
+  };
+}
+
+// ---------- reports (admin) ----------
+// ---------- risk and compliance ----------
+const todayIso = () => new Date().toISOString().slice(0, 10);
+async function closeFile(m) {
+  const c = await api(`/api/matters/${m.id}/close-check`);
+  const b = openModal("Close this file", `<p class="muted" style="margin-top:0">Vellum checks the file is finished before it's closed.</p>
+    <div>${c.items.map((i) => `<div class="kv"><span>${i.ok ? `<span class="pill good">Done</span>` : `<span class="pill ${i.must ? "bad" : ""}">${i.must ? "Must fix" : "Check"}</span>`}</span><div>${esc(i.text)}</div></div>`).join("")}</div>
+    ${c.can_close ? `<form class="form" id="clf" data-nomic>
+      <div class="row"><div><label>Keep the file until</label><input name="destroy_after" type="date" value="${c.destroy_after}"></div></div>
+      <p class="muted small" style="margin:4px 0 10px">The firm keeps closed files for ${c.keep_years} years, then destroys them (UK GDPR: don't keep personal data longer than needed). ${esc(c.child_note)}</p>
+      <label>Closing note (optional)</label><textarea name="note" rows="2" placeholder="e.g. Leave to remain granted. Closing letter sent and original documents returned."></textarea>
+      <div class="notebox small">Before closing: send the client a closing letter, return any original documents, and tell them how long we keep their file.</div>
+      <div class="modal-foot"><button>Close the file</button></div></form>`
+      : `<div class="warnbox">Sort out the "Must fix" items first, then try again.</div>`}`);
+  const f = b.querySelector("#clf");
+  if (f) f.onsubmit = async (e) => { e.preventDefault(); try { await api(`/api/matters/${m.id}/close`, { method: "POST", body: Object.fromEntries(new FormData(f)) }); closeModal(); toast("File closed"); route(); } catch (err) { toast(err.message, true); } };
+}
+function idCheck(m) {
+  const b = openModal("Client ID check", `<form class="form" id="idf">
+    <p class="muted" style="margin-top:0">Check identity before doing work, and look again if anything doesn't add up. Keep copies of the documents on the file (Client documents folder).</p>
+    <label>ID seen</label><select name="documents" required><option value="">Choose…</option><option>Passport (original seen)</option><option>BRP / eVisa share code checked</option><option>National ID card (original seen)</option><option>Driving licence (original seen)</option><option>Home Office letter / ARC card</option><option>Other (say in notes)</option></select>
+    <label>Proof of address</label><input name="address_doc" placeholder="e.g. Council tax bill, March 2026 (or none: asylum support address)">
+    <div class="row"><div><label>Met in person?</label><select name="met_in_person"><option value="1">Yes</option><option value="0">No, video or remote</option></select></div>
+      <div><label>Risk</label><select name="risk" required><option value="">Choose…</option><option>Low</option><option>Medium</option><option>High</option></select></div></div>
+    <label>Where is the money for fees coming from?</label><input name="funds_source" placeholder="e.g. Client's wages; sponsor (husband) paying">
+    <label>Anything unusual? (risk notes)</label><textarea name="risk_notes" rows="2" placeholder="e.g. Third party paying fees, documents look altered, client unsure of details"></textarea>
+    <div class="modal-foot"><button>Save the ID check</button></div></form>`);
+  const f = b.querySelector("#idf");
+  f.onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(f)); v.met_in_person = v.met_in_person === "1"; v.matter_id = m.id;
+    try { await api(`/api/clients/${m.client_id}/id-check`, { method: "POST", body: v }); closeModal(); toast(v.risk === "High" ? "Saved. High risk: tell the supervising solicitor before going further." : "ID check saved"); route(); } catch (err) { toast(err.message, true); } };
+}
+function addUndertaking(m) {
+  const b = openModal("Record an undertaking", `<form class="form" id="unf">
+    <p class="muted" style="margin-top:0">An undertaking is a promise the firm must keep (for example, to hold money or send documents). The SRA treats breaking one as serious, so every one goes on the register.</p>
+    <label>Given to</label><input name="given_to" required placeholder="e.g. Home Office Presenting Officers Unit, other side's solicitor">
+    <label>What we promised</label><textarea name="wording" required rows="3" placeholder="e.g. To send the original passport by 15 January 2027"></textarea>
+    <div class="row"><div><label>Given on</label><input name="given_on" type="date" value="${todayIso()}" required></div><div><label>Due by</label><input name="due" type="date"></div></div>
+    <div class="modal-foot"><button>Add to the register</button></div></form>`);
+  const f = b.querySelector("#unf");
+  f.onsubmit = async (e) => { e.preventDefault(); try { await api("/api/undertakings", { method: "POST", body: { ...Object.fromEntries(new FormData(f)), matter_id: m ? m.id : null } }); closeModal(); toast("Undertaking recorded"); route(); } catch (err) { toast(err.message, true); } };
+}
+function addComplaint(m) {
+  const b = openModal("Log a complaint", `<form class="form" id="cpf">
+    <p class="muted" style="margin-top:0">Log every complaint, even a small one by phone. The firm must send a final answer within 8 weeks and tell the client they can go to the Legal Ombudsman.</p>
+    <div class="row"><div><label>From</label><input name="complainant" required value="${m ? esc(m.client.name) : ""}"></div><div><label>Received</label><input name="received" type="date" value="${todayIso()}" required></div></div>
+    <label>What is the complaint?</label><textarea name="summary" required rows="3"></textarea>
+    <label>About</label><select name="about"><option>Service</option><option>Fees / bill</option><option>Delay</option><option>Communication</option><option>Outcome</option><option>Staff conduct</option><option>Other</option></select>
+    <div class="modal-foot"><button>Log the complaint</button></div></form>`);
+  const f = b.querySelector("#cpf");
+  f.onsubmit = async (e) => { e.preventDefault(); try { await api("/api/complaints", { method: "POST", body: { ...Object.fromEntries(new FormData(f)), matter_id: m ? m.id : null } }); closeModal(); toast("Complaint logged. Acknowledge it in writing."); route(); } catch (err) { toast(err.message, true); } };
+}
+function reviewFile(m) {
+  const qs = ["Client care letter sent, with costs information", "ID checked and conflict check done", "Key dates and deadlines on the calendar", "Advice recorded in attendance notes", "Client kept up to date", "Client money handled correctly", "Bills match the time recorded"];
+  const b = openModal("Review this file", `<form class="form" id="rvf">
+    <p class="muted" style="margin-top:0">Tick what you've checked.</p>
+    ${qs.map((q) => `<label class="tick"><input type="checkbox" name="q" value="${esc(q)}"> ${esc(q)}</label>`).join("")}
+    <label>Result</label><select name="outcome" required><option>No problems</option><option>Minor points</option><option>Needs action</option></select>
+    <label>Notes</label><textarea name="notes" rows="2"></textarea>
+    <label>Actions for the fee earner (goes on their to-do list)</label><input name="actions" placeholder="e.g. Add attendance note for 3 Dec call">
+    <div class="modal-foot"><button>Save review</button></div></form>`);
+  const f = b.querySelector("#rvf");
+  f.onsubmit = async (e) => { e.preventDefault(); const fd = new FormData(f); const ticks = fd.getAll("q");
+    const body = { outcome: fd.get("outcome"), actions: fd.get("actions"), notes: (ticks.length ? "Checked: " + ticks.join("; ") + ". " : "") + (fd.get("notes") || "") };
+    try { await api(`/api/matters/${m.id}/review`, { method: "POST", body }); closeModal(); toast("Review saved"); route(); } catch (err) { toast(err.message, true); } };
+}
+window.closeComplaint = async (id) => { const o = prompt("What was the outcome? (e.g. Apology and £100 off the bill; client told about the Legal Ombudsman)"); if (!o) return; await api(`/api/complaints/${id}/close`, { method: "POST", body: { outcome: o } }); route(); };
+window.discharge = async (id) => { if (!confirm("Mark this undertaking as done?")) return; await api(`/api/undertakings/${id}/discharge`, { method: "POST" }); route(); };
+window.destroyFile = async (id, ref) => { const t = prompt(`This permanently deletes every document on ${ref}. The accounts records and log are kept.\n\nType ${ref} to confirm:`); if (!t) return;
+  try { await api(`/api/matters/${id}/destroy`, { method: "POST", body: { confirm: t } }); toast("Documents destroyed"); route(); } catch (e) { toast(e.message, true); } };
+window.reviewById = async (id) => reviewFile(await api("/api/matters/" + id));
+
+async function viewCompliance() {
+  const r = await api("/api/compliance");
+  const admin = ME.role === "admin";
+  const tbl = (head, rows, empty) => rows.length ? `<table><tr>${head.map((h) => `<th>${h}</th>`).join("")}</tr>${rows.join("")}</table>` : `<p class="muted" style="padding:14px 18px;margin:0">${empty}</p>`;
+  const ml = (x, id = x.matter_id ?? x.id) => x.ref ? `<a href="#/matter/${id}">${esc(x.ref)}</a>` : `<span class="muted">Firm</span>`;
+  const n = (v, bad) => `<b class="${v && bad ? "owed" : ""}">${v}</b>`;
+  app.innerHTML = `<div class="mhead"><div class="grow"><h1>Risk and compliance</h1><p class="sub">The registers and checks the SRA expects, in one place. Anything in red needs doing.</p></div>
+    <div style="display:flex;gap:8px;margin-top:16px"><button class="secondary" id="gcomp">Log a complaint</button><button class="secondary" id="gund">Record an undertaking</button></div></div>
+  <div class="stats"><div><span>Open complaints</span>${n(r.complaints.length, r.complaints.some((c) => c.overdue))}</div>
+    <div><span>Open undertakings</span>${n(r.undertakings.length, r.undertakings.some((c) => c.overdue))}</div>
+    <div><span>Clients without ID check</span>${n(r.missing_id.length, true)}</div>
+    <div><span>Old client money</span>${n(r.old_money.length, true)}</div>
+    <div><span>Files to review</span>${n(r.review.due_count, false)}</div></div>
+  ${r.reconciliation_due.length ? `<div class="warnbox">Client account reconciliation is due (every 5 weeks): ${r.reconciliation_due.map((x) => esc(x.bank)).join(", ")}. <a href="#/accounts">Go to Accounts</a></div>` : ""}
+  <h2>Complaints register</h2><div class="card flush">${tbl(["Received", "From", "Matter", "Complaint", "Final answer due", ""], r.complaints_all.map((c) => `<tr><td>${ukDate(c.received)}</td><td>${esc(c.complainant)}</td><td>${ml(c)}</td><td>${esc(c.summary)}${c.outcome ? `<div class="muted small">Outcome: ${esc(c.outcome)}</div>` : ""}</td>
+    <td class="${c.overdue ? "owed" : ""}">${c.status === "Open" ? ukDate(c.final_response_due) : `<span class="pill good">Closed ${ukDate(c.closed_at)}</span>`}</td><td class="right">${c.status === "Open" ? `<button class="link" onclick="closeComplaint(${c.id})">Close</button>` : ""}</td></tr>`), "No complaints. Log every complaint here, even small ones.")}</div>
+  <h2>Undertakings register</h2><div class="card flush">${tbl(["Given", "By", "To", "Matter", "What we promised", "Due", ""], r.undertakings_all.map((x) => `<tr><td>${ukDate(x.given_on)}</td><td>${esc(x.given_by)}</td><td>${esc(x.given_to)}</td><td>${ml(x)}</td><td>${esc(x.wording)}</td>
+    <td class="${x.overdue ? "owed" : ""}">${x.discharged_on ? `<span class="pill good">Done ${ukDate(x.discharged_on)}</span>` : ukDate(x.due)}</td><td class="right">${x.discharged_on ? "" : `<button class="link" onclick="discharge(${x.id})">Mark done</button>`}</td></tr>`), "No undertakings given.")}</div>
+  <div class="row" style="align-items:start">
+    <div><h2>Clients without an ID check</h2><div class="card flush">${tbl(["Client", "Matter", "Opened"], r.missing_id.map((x) => `<tr><td>${esc(x.name)}</td><td><a href="#/matter/${x.id}">${esc(x.ref)}</a></td><td class="muted">${ukDate((x.created_at || "").slice(0, 10))}</td></tr>`), "Every open client has been checked.")}</div></div>
+    <div><h2>Client money held too long</h2><div class="card flush">${tbl(["Client", "Matter", "Held", "Last movement"], r.old_money.map((x) => `<tr><td>${esc(x.name)}</td><td><a href="#/matter/${x.id}/accounts">${esc(x.ref)}</a>${x.status !== "Open" ? ` <span class="pill bad">${esc(x.status)}</span>` : ""}</td><td class="owed">${money(x.balance)}</td><td class="muted">${ukDate(x.last_movement)}</td></tr>`), "None. (Money untouched for 3 months, or left on a closed file, shows here. Return it promptly.)")}</div></div></div>
+  <h2>File reviews${admin ? "" : ""}</h2><p class="muted small" style="margin-top:-6px">${r.review.due_count} open file(s) not reviewed in the last 6 months. This month's sample, two per fee earner:</p>
+  <div class="card flush">${tbl(["Matter", "Client", "Fee earner", "Last review", ""], r.review.sample.map((x) => `<tr><td><a href="#/matter/${x.id}">${esc(x.ref)}</a></td><td>${esc(x.name)}</td><td>${esc(x.who || "")}</td><td class="muted">${x.last_review ? ukDate(x.last_review) : "Never"}</td><td class="right">${admin ? `<button class="link" onclick="reviewById(${x.id})">Review</button>` : ""}</td></tr>`), "All files reviewed recently.")}</div>
+  ${r.reviews.length ? `<div class="card flush">${tbl(["Reviewed", "Matter", "By", "Result", "Notes"], r.reviews.slice(0, 10).map((x) => `<tr><td>${ukDate(x.reviewed_on)}</td><td><a href="#/matter/${x.matter_id}">${esc(x.ref)}</a></td><td>${esc(x.reviewer)}</td><td>${esc(x.outcome)}</td><td class="muted small">${esc(x.notes || "")}</td></tr>`), "")}</div>` : ""}
+  <h2>Closed files past their keep-until date</h2><p class="muted small" style="margin-top:-6px">Closed files are kept for ${r.keep_years} years, then destroyed. Accounts records and the log are kept.</p>
+  <div class="card flush">${tbl(["Matter", "Client", "Closed", "Keep until", ""], r.destroy.map((x) => `<tr><td><a href="#/matter/${x.id}">${esc(x.ref)}</a></td><td>${esc(x.name)}</td><td>${ukDate(x.closed_at)}</td><td class="owed">${ukDate(x.destroy_after)}</td><td class="right">${admin ? `<button class="link" onclick="destroyFile(${x.id}, '${esc(x.ref)}')">Destroy documents</button>` : ""}</td></tr>`), "Nothing to destroy yet.")}</div>`;
+  $("#gcomp").onclick = () => addComplaint(null);
+  $("#gund").onclick = () => addUndertaking(null);
+}
+
+async function viewReports() {
+  const r = await api("/api/reports");
+  const hm = (m) => `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
+  const sum = (a, k) => a.reduce((s, x) => s + (x[k] || 0), 0);
+  const tbl = (head, rows) => rows.length ? `<table><tr>${head.map((h) => `<th ${h.startsWith("#") ? 'class="num"' : ""}>${h.replace("#", "")}</th>`).join("")}</tr>${rows.join("")}</table>` : `<p class="muted" style="padding:14px 18px;margin:0">Nothing yet.</p>`;
+  const mlink = (x) => `<a href="#/matter/${x.matter_id}">${esc(x.client)}</a><div class="muted">${esc(x.ref)}</div>`;
+  app.innerHTML = `<div class="mhead"><div class="grow"><h1>Reports</h1><p class="sub">How the firm is doing this year. Only partners and admins see this page.</p></div></div>
+  <div class="stats"><div><span>Unbilled time (WIP)</span><b>${money(sum(r.wip_matters, "value"))}</b></div>
+    <div><span>Owed to us</span><b class="${sum(r.debtors, "unpaid") ? "owed" : ""}">${money(sum(r.debtors, "unpaid"))}</b></div>
+    <div><span>Billed this year</span><b>${money(sum(r.billed_people, "year"))}</b></div>
+    <div><span>Client money held</span><b>${money(sum(r.client_money, "held"))}</b></div>
+    <div><span>Matters opened this year</span><b>${sum(r.opened, "n")}</b></div></div>
+  <div class="row" style="align-items:start">
+    <div><h2>Who owes us, by age</h2><div class="card flush">${tbl(["Band", "#Owed"], Object.entries(r.aged).map(([k, v]) => `<tr><td>${k} days</td><td class="num ${v && k !== "0-30" ? "owed" : ""}">${money(v)}</td></tr>`))}</div>
+      <div class="card flush">${tbl(["Client", "Bill", "#Days", "#Owed"], r.debtors.map((d) => `<tr><td>${mlink(d)}</td><td>${esc(d.number)}</td><td class="num">${d.days}</td><td class="num owed">${money(d.unpaid)}</td></tr>`))}</div></div>
+    <div><h2>Unbilled time by matter</h2><div class="card flush">${tbl(["Matter", "#Time", "#Value"], r.wip_matters.slice(0, 15).map((x) => `<tr><td>${mlink(x)}</td><td class="num">${hm(x.minutes)}</td><td class="num">${money(x.value)}</td></tr>`))}</div></div></div>
+  <div class="row" style="align-items:start">
+    <div><h2>People</h2><div class="card flush">${tbl(["Person", "#Time this month", "#Time this year", "#Unbilled", "#Billed this year"],
+      [...new Set([...r.time_people, ...r.wip_people, ...r.billed_people].map((p) => p.name))].map((n) => {
+        const t = r.time_people.find((p) => p.name === n) || {}, w = r.wip_people.find((p) => p.name === n) || {}, b = r.billed_people.find((p) => p.name === n) || {};
+        return `<tr><td>${esc(n)}</td><td class="num">${hm(t.month || 0)}</td><td class="num">${hm(t.year || 0)}</td><td class="num">${money(w.value || 0)}</td><td class="num">${money(b.year || 0)}</td></tr>`; }))}</div></div>
+    <div><h2>Client money held</h2><div class="card flush">${tbl(["Client", "#Held"], r.client_money.map((x) => `<tr><td>${mlink(x)}</td><td class="num">${money(x.held)}</td></tr>`))}</div></div></div>
+  <div class="row" style="align-items:start">
+    <div><h2>New matters this year</h2><div class="card flush">${tbl(["Type", "#Opened", "#Still open"], r.opened.map((x) => `<tr><td>${areaPill(x.area)} ${esc(x.type)}</td><td class="num">${x.n}</td><td class="num">${x.open}</td></tr>`))}</div></div>
+    <div><h2>How clients found us</h2><div class="card flush">${tbl(["Source", "#Matters"], r.referrers.map((x) => `<tr><td>${esc(x.referrer)}</td><td class="num">${x.n}</td></tr>`))}</div></div></div>
+  <h2>Conflict checks</h2><div class="card flush">${tbl(["When", "Names checked", "Result", "By"], r.conflicts.map((c) => `<tr><td class="muted">${esc((c.checked_at || "").slice(0, 16))}</td><td>${esc(c.names)}</td><td class="${c.hits ? "owed" : "paid"}">${esc(c.result || (c.hits ? c.hits + " found" : "Clear"))}</td><td class="muted">${esc(c.checked_by || "")}</td></tr>`))}</div>`;
+}
+
+// ---------- speak to fill ----------
+// Press, speak, press again. The recording is typed out on the Vellum server and (if AI is on)
+// sorted into the form's boxes. Filled boxes are highlighted so they can be checked.
+const MIC_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>`;
+function formFields(form) {
+  const out = [];
+  form.querySelectorAll("input[name], select[name], textarea[name]").forEach((el) => {
+    if (el.type === "hidden" || el.type === "checkbox" || el.type === "file" || el.closest("[hidden]")) return;
+    const lab = el.closest("div")?.querySelector("label")?.textContent || el.placeholder || el.name;
+    const f = { name: el.name, label: lab + (el.type === "date" ? " (date)" : "") + (el.placeholder ? ` (e.g. ${el.placeholder.replace(/^e\.g\.\s*/, "")})` : "") };
+    if (el.tagName === "SELECT") f.options = [...el.options].map((o) => o.value).filter(Boolean);
+    out.push(f);
+  });
+  return out;
+}
+
+// Every form gets a Speak button: say the details and Vellum fills the right boxes, then you check and edit.
+function autoMic(root = document) {
+  root.querySelectorAll("form").forEach((f) => {
+    if (f.dataset.mic || f.querySelector("button.mic") || f.querySelector('input[type=password], input[name=password], input[type=file]') || f.closest("[data-nomic]")) return;
+    const boxes = f.querySelectorAll('input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=submit]):not([type=search]), textarea, select');
+    if (boxes.length < 1 || (boxes.length === 1 && boxes[0].tagName !== "TEXTAREA")) return;
+    if (!formFields(f).length && !f.querySelector("textarea")) return;
+    f.dataset.mic = "1";
+    const bar = document.createElement("div"); bar.className = "micbar";
+    bar.append(speakButton(f, "Speak"));
+    if (/flex|grid/.test(getComputedStyle(f).display)) { bar.style.margin = "0"; bar.style.alignSelf = "flex-end"; f.append(bar); } else f.prepend(bar);
+  });
+}
+new MutationObserver(() => autoMic()).observe(document.documentElement, { childList: true, subtree: true });
+
+// Address boxes: type part of an address and pick it from the list (see Settings for full addresses).
+function addressAssist(el) {
+  if (el.dataset.addr) return; el.dataset.addr = "1"; el.setAttribute("autocomplete", "off");
+  const wrap = document.createElement("div"); wrap.className = "addr-wrap"; el.before(wrap); wrap.append(el);
+  const list = document.createElement("div"); list.className = "addr-list"; list.hidden = true; wrap.append(list);
+  let timer = null, items = [], on = -1, seq = 0;
+  const hide = () => { list.hidden = true; on = -1; };
+  const draw = (r) => {
+    items = r.items || [];
+    if (!items.length) return hide();
+    list.innerHTML = items.map((it, i) => `<div data-i="${i}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-7-6.2-7-11.5A7 7 0 0 1 19 9.5C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/></svg><span>${esc(it.label)}${it.hint ? ` <small>${esc(it.hint)}</small>` : ""}</span></div>`).join("") +
+      (r.full ? "" : `<p class="addr-note">Postcode only. For full addresses, add an address lookup key in Settings.</p>`);
+    list.hidden = false; on = -1;
+  };
+  const choose = async (it) => {
+    hide();
+    try { const r = await api("/api/address/pick?" + new URLSearchParams({ id: it.id, typed: el.value }));
+      el.value = r.address; el.classList.add("filled"); el.dispatchEvent(new Event("change", { bubbles: true })); el.focus(); }
+    catch (e) { toast(e.message, true); }
+  };
+  el.addEventListener("input", (e) => {
+    if (!e.isTrusted) return;
+    clearTimeout(timer); const q = el.value.trim();
+    if (q.length < 2) return hide();
+    timer = setTimeout(async () => { const n = ++seq; try { const r = await api("/api/address?q=" + encodeURIComponent(q)); if (n === seq) draw(r); } catch { hide(); } }, 260);
+  });
+  el.addEventListener("keydown", (e) => {
+    if (list.hidden) return;
+    const rows = list.querySelectorAll("[data-i]");
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); on = (on + (e.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length; rows.forEach((r, i) => r.classList.toggle("on", i === on)); }
+    else if (e.key === "Enter" && on >= 0) { e.preventDefault(); choose(items[on]); }
+    else if (e.key === "Escape") { e.stopPropagation(); hide(); }
+  });
+  list.addEventListener("mousedown", (e) => { const r = e.target.closest("[data-i]"); if (r) { e.preventDefault(); choose(items[+r.dataset.i]); } });
+  el.addEventListener("blur", () => setTimeout(hide, 150));
+}
+new MutationObserver(() => document.querySelectorAll('input[name=address]:not([type=email]):not([data-addr]), textarea[name=firm_address]:not([data-addr])').forEach(addressAssist))
+  .observe(document.documentElement, { childList: true, subtree: true });
+
+function fillForm(form, values) {
+  let n = 0;
+  for (const [k, v] of Object.entries(values || {})) {
+    const el = form.querySelector(`[name="${k}"]`);
+    if (!el || el.closest("[hidden]") || !v) continue;
+    if (el.tagName === "SELECT" && ![...el.options].some((o) => o.value === v)) continue;
+    el.value = v; el.classList.add("filled"); el.dispatchEvent(new Event("change", { bubbles: true })); el.dispatchEvent(new Event("input", { bubbles: true })); n++;
+    el.addEventListener("input", () => el.classList.remove("filled"), { once: true });
+  }
+  return n;
+}
+function speakButton(form, label = "Speak the details") {
+  const b = document.createElement("button");
+  b.type = "button"; b.className = "mic";
+  b.innerHTML = `${MIC_SVG}<span>${label}</span>`;
+  let rec = null, chunks = [];
+  const reset = () => { b.classList.remove("rec"); b.disabled = false; b.querySelector("span").textContent = label; };
+  b.onclick = async () => {
+    if (rec) { rec.stop(); return; }
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+    catch { return toast("Vellum can't hear you. Allow the microphone when the browser asks.", true); }
+    chunks = [];
+    rec = new MediaRecorder(stream);
+    rec.ondataavailable = (e) => chunks.push(e.data);
+    rec.onstop = async () => {
+      stream.getTracks().forEach((t) => t.stop()); rec = null;
+      b.classList.remove("rec"); b.disabled = true; b.querySelector("span").textContent = "Typing it out…";
+      const fd = new FormData();
+      fd.append("audio", new Blob(chunks, { type: chunks[0]?.type || "audio/webm" }), "speech.webm");
+      fd.append("fields", JSON.stringify(formFields(form)));
+      try {
+        const r = await api("/api/voice/fill", { method: "POST", body: fd });
+        const n = fillForm(form, r.values);
+        if (n) toast(`Filled ${n} box${n === 1 ? "" : "es"}. Check the highlighted ones.`);
+        else if (r.text) {
+          const notes = form.querySelector("textarea");
+          if (notes) { notes.value = (notes.value ? notes.value + "\n" : "") + r.text; notes.classList.add("filled"); }
+          toast(r.ai ? "Couldn't match what you said to the boxes. It's in the notes box instead." : "Typed out into the notes box. (Switch AI on to fill the boxes automatically.)", !r.ai);
+        } else toast("Didn't catch that. Try again a little closer to the microphone.", true);
+      } catch (e) { toast(e.message, true); }
+      reset();
+    };
+    rec.start();
+    b.classList.add("rec"); b.querySelector("span").textContent = "Listening… press to stop";
+  };
+  return b;
+}
+
+// A plain microphone that types what you say into a box (used on the Ask Claude page).
+function dictateButton(ta, after) {
+  const b = document.createElement("button");
+  b.type = "button"; b.className = "cl-mic"; b.title = "Speak instead of typing";
+  b.innerHTML = MIC_SVG;
+  let rec = null, chunks = [];
+  b.onclick = async () => {
+    if (rec) { rec.stop(); return; }
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch { return toast("Allow the microphone when the browser asks.", true); }
+    chunks = []; rec = new MediaRecorder(stream);
+    rec.ondataavailable = (e) => chunks.push(e.data);
+    rec.onstop = async () => {
+      stream.getTracks().forEach((t) => t.stop()); rec = null; b.classList.remove("rec"); b.classList.add("busy"); b.disabled = true;
+      const fd = new FormData(); fd.append("audio", new Blob(chunks, { type: chunks[0]?.type || "audio/webm" }), "speech.webm");
+      try { const r = await api("/api/voice/text", { method: "POST", body: fd });
+        if (r.text) { ta.value = (ta.value.trim() ? ta.value.trim() + " " : "") + r.text; ta.focus(); after && after(); } else toast("Didn't catch that. Try again.", true); }
+      catch (e) { toast(e.message, true); }
+      b.classList.remove("busy"); b.disabled = false;
+    };
+    rec.start(); b.classList.add("rec"); b.title = "Listening… press again when you've finished";
+  };
+  return b;
+}
+
+// ---------- new matter ----------
+let TYPES = null;
+async function viewNew() {
+  const [clients, people] = await Promise.all([api("/api/clients"), api("/api/people")]);
+  TYPES = TYPES || await api("/api/matter-types");
+  const st = { area: null, type: null };
+  app.innerHTML = `<div class="crumb"><a href="#/matters">Matters</a> › New matter</div><h1>New matter</h1><p class="sub">Start from the client's documents, or choose the area of law and type it in.</p>
+    <div class="intake" id="intake">
+      <div class="intake-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v6M9 14l3-3 3 3"/></svg></div>
+      <div class="grow"><b>Fill everything in from the client's documents</b><div class="muted">Choose the client's folder (or a few files, like the refusal letter and passport). Vellum reads them, fills in the form below for you to check, and files every document into the new matter.</div>
+        <div id="intakemsg"></div></div>
+      <div class="intake-btns"><button type="button" id="infolder">Choose a folder</button><button type="button" class="secondary" id="infiles">Choose files</button></div>
+    </div>
+    <h2 style="margin-top:8px">1. Area</h2><div class="choices" id="areas">${Object.entries(TYPES.areas).map(([k, a]) => `<button type="button" class="choice" data-area="${k}">${esc(a.label)}<small>${esc(a.hint)}</small></button>`).join("")}</div>
+    <div id="typebox" hidden><h2>2. Type of matter</h2><div class="choices" id="types"></div></div>
+    <form id="nf" hidden><div class="mhead" style="align-items:center"><h2 class="grow" style="margin-bottom:10px">3. Details</h2><span id="spk"></span></div>
+    <div class="card">
+      <div class="row"><div style="flex:2"><label>Matter description</label><input name="title" required></div>
+        <div><label>Funding</label><select name="funding">${TYPES.funding.map((f) => `<option>${esc(f)}</option>`).join("")}</select></div></div>
+      <div class="row"><div><label>Person responsible</label><select name="fee_earner">${people.map((p) => `<option ${p === ME.name ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></div>
+        <div><label>Person acting</label><select name="person_acting"><option value="">Same person</option>${people.map((p) => `<option>${esc(p)}</option>`).join("")}</select></div>
+        <div><label>Person assisting</label><select name="person_assisting"><option value="">Nobody</option>${people.map((p) => `<option>${esc(p)}</option>`).join("")}</select></div></div>
+      <div class="row"><div><label>How did they find us?</label><select name="referrer"><option value="">Choose…</option>${(TYPES.referrers || []).map((r) => `<option>${esc(r)}</option>`).join("")}</select></div>
+        <div><label>Fee estimate given (£, optional)</label><input name="fee_estimate" inputmode="decimal" placeholder="e.g. 1500"></div></div>
+      <div class="row"><div><label>Court, tribunal or office</label><input name="forum"></div><div><label>Court or appeal ref</label><input name="court_ref" placeholder="e.g. PA/12345/2026"></div>
+        <div><label>Next key date</label><input type="date" name="next_date"></div><div><label>What's due then</label><input name="next_date_note" placeholder="e.g. Bundle due"></div></div>
+    </div>
+    <div class="card"><h3>Client</h3>
+      <label>Is this a new client?</label><select name="client_id"><option value="">Yes, a new client (fill in below)</option>${clients.map((c) => `<option value="${c.id}">Existing: ${esc(c.name)}</option>`).join("")}</select>
+      <div id="newc"><div class="row"><div><label>Full name</label><input name="name"></div><div><label>Date of birth</label><input type="date" name="dob"></div><div><label>Nationality</label><input name="nationality"></div></div>
+      <div class="row"><div><label>Email</label><input name="email" type="email"></div><div><label>Phone</label><input name="phone"></div><div><label>Language</label><input name="language" placeholder="e.g. Urdu, Tigrinya"></div></div>
+      <div class="row"><div><label>Home Office ref</label><input name="ho_ref"></div><div><label>Passport number</label><input name="passport_no"></div></div>
+      <label>Address</label><input name="address"></div>
+      <label>Notes</label><textarea name="notes" placeholder="Anything else said at the first meeting"></textarea>
+    </div>
+    <div class="card"><h3>Other side and conflict check</h3>
+      <p class="muted" style="margin-top:0">Vellum checks every name against all clients, everyone on other matters and the documents.</p>
+      <div class="row"><div><label>Other side (if any)</label><input name="other_side" placeholder="e.g. the husband, the other parent"></div>
+        <div><label>Anyone else to check</label><input name="more_names" placeholder="Names, separated by commas"></div></div>
+      <div id="conflicts" class="muted">Type the client's name to check.</div>
+    </div>
+    <p><button>Create matter</button></p></form>`;
+  const f = $("#nf");
+  $("#spk").append(speakButton(f));
+  // ---- start from documents: a whole folder, some files, or files dropped on the box ----
+  let intakeFiles = [];
+  const pickFiles = (folder) => { const i = document.createElement("input"); i.type = "file"; i.multiple = true; if (folder) i.webkitdirectory = true;
+    i.onchange = () => readIntake([...i.files]); i.click(); };
+  $("#infolder").onclick = () => pickFiles(true);
+  $("#infiles").onclick = () => pickFiles(false);
+  const ib = $("#intake");
+  ib.ondragover = (e) => { e.preventDefault(); ib.classList.add("over"); };
+  ib.ondragleave = () => ib.classList.remove("over");
+  ib.ondrop = (e) => { e.preventDefault(); ib.classList.remove("over"); readIntake([...e.dataTransfer.files]); };
+  const readIntake = async (files) => {
+    files = files.filter((x) => !/(^|\/)\.|thumbs\.db$|desktop\.ini$/i.test(x.webkitRelativePath || x.name));
+    if (!files.length) return;
+    intakeFiles = files;
+    const msg = $("#intakemsg");
+    if (!st.area) { pickArea(Object.keys(TYPES.areas)[0]); }
+    if (!st.type) { f.hidden = false; }
+    msg.innerHTML = `<div class="intake-status"><span class="spin"></span> Reading ${files.length} document${files.length === 1 ? "" : "s"}… this takes about half a minute.</div>`;
+    ib.classList.add("busy");
+    const fd = new FormData(); files.slice(0, 40).forEach((x) => fd.append("files", x, x.name));
+    fd.append("fields", JSON.stringify(formFields(f).filter((x) => !["client_id", "fee_earner", "person_acting", "person_assisting", "funding"].includes(x.name))));
+    try {
+      const r = await api("/api/intake", { method: "POST", body: fd });
+      if (r.area && TYPES.areas[r.area]) { pickArea(r.area); if (r.matter_type) pickType(r.matter_type); else { f.hidden = false; } }
+      f.client_id.value = ""; $("#newc").hidden = false;
+      const n = fillForm(f, r.values);
+      msg.innerHTML = `<div class="intake-status ok"><b>Filled ${n} box${n === 1 ? "" : "es"} from ${r.read} document${r.read === 1 ? "" : "s"}.</b> Check the highlighted boxes. All ${files.length} file${files.length === 1 ? "" : "s"} will be saved to the matter when you create it.
+        ${r.notes ? `<div class="small" style="margin-top:4px;white-space:pre-wrap">${esc(r.notes)}</div>` : ""}${r.skipped.length ? `<div class="small muted">Not read (still saved): ${r.skipped.map(esc).join(", ")}</div>` : ""}</div>`;
+      runConflicts();
+      f.scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch (err) {
+      msg.innerHTML = `<div class="intake-status bad">${esc(err.message)} You can still type the details in. The files will be saved to the matter.</div>`;
+      if (!f.hidden) f.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+    ib.classList.remove("busy");
+  };
+  const pickArea = (k) => {
+    st.area = k; st.type = null;
+    document.querySelectorAll("#areas .choice").forEach((b) => b.classList.toggle("on", b.dataset.area === k));
+    $("#types").innerHTML = TYPES.areas[k].types.map(([t]) => `<button type="button" class="choice" data-type="${esc(t)}">${esc(t)}</button>`).join("");
+    $("#typebox").hidden = false; f.hidden = true;
+    document.querySelectorAll("#types .choice").forEach((b) => (b.onclick = () => pickType(b.dataset.type)));
+  };
+  const pickType = (t) => {
+    st.type = t;
+    document.querySelectorAll("#types .choice").forEach((b) => b.classList.toggle("on", b.dataset.type === t));
+    const forum = (TYPES.areas[st.area].types.find((x) => x[0] === t) || [])[1] || "";
+    f.title.value = t; f.forum.value = forum;
+    if (st.area === "family") f.funding.value = "Private: hourly rate";
+    f.hidden = false; f.title.focus();
+    f.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+  document.querySelectorAll("#areas .choice").forEach((b) => (b.onclick = () => pickArea(b.dataset.area)));
+  f.client_id.onchange = () => { $("#newc").hidden = !!f.client_id.value; runConflicts(); };
+  const conflictNames = () => {
+    const v = Object.fromEntries(new FormData(f));
+    const client = v.client_id ? f.client_id.selectedOptions[0].textContent.replace(/^Existing: /, "") : v.name;
+    return [client, v.other_side, ...(v.more_names || "").split(",")].map((x) => (x || "").trim()).filter((x) => x.length > 2);
+  };
+  let ct; const runConflicts = () => { clearTimeout(ct); ct = setTimeout(async () => {
+    const names = conflictNames(); const box = $("#conflicts");
+    if (!names.length) { box.innerHTML = "Type the client's name to check."; return; }
+    const r = await api("/api/conflicts", { method: "POST", body: { names } });
+    const own = f.client_id.value ? r.hits.filter((h) => h.level !== "client") : r.hits;
+    box.innerHTML = !own.length ? `<div class="okbox">✓ No conflicts found for ${names.map(esc).join(", ")}.</div>`
+      : `<div class="${own.some((h) => h.level === "conflict") ? "warn" : "notebox"}"><b>${own.some((h) => h.level === "conflict") ? "Possible conflict. Check before opening:" : "Found elsewhere in Vellum:"}</b>
+         <ul>${own.map((h) => `<li>${esc(h.detail)} <a href="#/matter/${h.matter_id}" target="_blank">open</a></li>`).join("")}</ul></div>`;
+  }, 400); };
+  ["name", "other_side", "more_names"].forEach((n) => f[n].addEventListener("input", runConflicts));
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const v = Object.fromEntries(new FormData(f));
+    const body = { title: v.title, area: st.area, matter_type: st.type, funding: v.funding, fee_earner: v.fee_earner, forum: v.forum,
+      court_ref: v.court_ref, next_date: v.next_date || null, next_date_note: v.next_date_note,
+      person_responsible: v.fee_earner, person_acting: v.person_acting || null, person_assisting: v.person_assisting || null,
+      referrer: v.referrer || null, fee_estimate: v.fee_estimate ? parseFloat(v.fee_estimate.replace(/[£,]/g, "")) : null,
+      other_side: v.other_side, conflict_names: conflictNames() };
+    if (v.client_id) body.client_id = +v.client_id;
+    else {
+      if (!v.name) return toast("Add the client's name", true);
+      body.client = { name: v.name, dob: v.dob || null, nationality: v.nationality, email: v.email, phone: v.phone, language: v.language, ho_ref: v.ho_ref, passport_no: v.passport_no, address: v.address };
+    }
+    try {
+      const r = await api("/api/matters", { method: "POST", body });
+      if (v.notes.trim()) await api(`/api/matters/${r.id}`, { method: "PATCH", body: { notes: v.notes } });
+      if (intakeFiles.length) {
+        toast(`Matter ${r.ref} opened. Saving ${intakeFiles.length} document(s)…`);
+        for (let i = 0; i < intakeFiles.length; i += 15) {
+          const fd = new FormData(); intakeFiles.slice(i, i + 15).forEach((x) => fd.append("files", x, x.name));
+          try { await api(`/api/matters/${r.id}/documents`, { method: "POST", body: fd }); } catch (e2) { toast(e2.message, true); }
+        }
+      }
+      toast(`Matter ${r.ref} opened`); location.hash = "#/matter/" + r.id;
+    } catch (err) { toast(err.message, true); }
+  };
+}
+
+// ---------- matter ----------
+const TABS = [["overview", "Matter and correspondence"], ["work", "Tasks & time"], ["accounts", "Money"], ["bundles", "Bundles"], ["ai", "Ask AI"], ["activity", "Activity log"]];
+
+async function viewMatter(id, tab) {
+  const m = await api("/api/matters/" + id);
+  app.innerHTML = `<div class="crumb"><a href="#/matters">Matters</a> › ${esc(m.ref)}</div>
+  <div class="mhead"><div class="grow"><h1>${esc(m.client.name)} <span style="color:var(--faint);font-weight:400">·</span> ${esc(m.title)}</h1>
+    <div class="meta">${areaPill(m.area)}${m.matter_type && m.matter_type !== m.title ? `<span>${esc(m.matter_type)}</span>` : ""}<span>${esc(m.ref)}</span>${m.forum ? `<span>${esc(m.forum)}${m.court_ref ? " · " + esc(m.court_ref) : ""}</span>` : ""}
+      <span>${esc(m.fee_earner || "")}</span><span class="pill ${m.status === "Open" ? "good" : ""}">${esc(m.status)}</span>
+      ${m.owed > 0 ? `<span class="owed">${money(m.owed)} owed</span>` : ""}</div></div>
+    <div class="mh-actions"><button class="secondary" id="timer">${timerLabel(id)}</button><button id="askclaude">Ask Claude</button><button class="icon" id="mmore" title="More"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg></button></div></div>
+  ${m.status === "Closed" ? `<div class="notebox" style="margin:0 0 14px">This file was closed on ${ukDate(m.closed_at)}${m.closed_by ? " by " + esc(m.closed_by) : ""}. Keep it until <b>${ukDate(m.destroy_after)}</b>${m.destroyed_at ? `. Documents destroyed on ${ukDate(m.destroyed_at)}.` : ", then it can be destroyed from Risk and compliance."}</div>` : ""}
+  <div class="tabs">${TABS.map(([k, l]) => `<a href="#/matter/${id}/${k}" class="${k === tab ? "on" : ""}">${l}${k === "overview" ? ` (${m.documents.length + m.notes.length})` : ""}</a>`).join("")}</div>
+  <div id="tab"></div>`;
+  $("#timer").onclick = () => toggleTimer(m);
+  MREF[m.id] = m.ref;
+  $("#askclaude").onclick = async (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect();
+    const firm = (await api("/api/claude-jobs").catch(() => [])).filter((j) => j.matter);
+    showMenu(r.right - 280, r.bottom + 6, ["Ask Claude to…", ...CLAUDE_JOBS.filter((j) => j[3]).map(([k, t]) => ({ label: t.replace("a matter", "this matter"), fn: () => askAssistant(m.id, jobText(k)) })),
+      ...(firm.length ? ["-", "Our own jobs", ...firm.map((j) => ({ label: j.title, fn: () => askAssistant(m.id, j.text) }))] : []), "-",
+      { label: "Ask something else…", fn: () => askAssistant(m.id, "") }]); };
+  $("#mmore").onclick = (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); showMenu(r.right - 230, r.bottom + 6, [
+    { label: "Print cover sheet", fn: () => (location.hash = "#/cover/" + id) },
+    { label: "What's missing from the file?", fn: () => askAssistant(m.id, MISSING_PROMPT) },
+    "-",
+    m.status === "Closed" ? { label: "Reopen file", fn: async () => { if (!confirm("Reopen this file?")) return; await api(`/api/matters/${m.id}/reopen`, { method: "POST" }); toast("File reopened"); route(); } }
+      : { label: "Close file…", fn: () => closeFile(m) }]); };
+  const el = $("#tab");
+  (({ overview: tabOverview, documents: tabDocs, work: tabWork, accounts: tabAccounts, bundles: tabBundles, ai: tabAI, activity: tabActivity })[tab] || tabOverview)(el, m);
+}
+
+window.delNote = async (id) => { if (confirm("Delete this note?")) { await api("/api/notes/" + id, { method: "DELETE" }); route(); } };
+
+function dropZone(zone, onFiles) {
+  const inp = document.createElement("input"); inp.type = "file"; inp.multiple = true; inp.hidden = true; zone.after(inp);
+  zone.onclick = () => inp.click();
+  inp.onchange = () => onFiles(inp.files);
+  zone.ondragover = (e) => { e.preventDefault(); zone.classList.add("over"); };
+  zone.ondragleave = () => zone.classList.remove("over");
+  zone.ondrop = (e) => { e.preventDefault(); zone.classList.remove("over"); onFiles(e.dataTransfer.files); };
+}
+
+async function uploadFiles(mid, files, folder = "") {
+  if (!files.length) return;
+  const fd = new FormData(); [...files].forEach((f) => fd.append("files", f)); if (folder) fd.append("folder", folder);
+  toast(`Uploading ${files.length} file(s)…`);
+  try { const r = await api(`/api/matters/${mid}/documents`, { method: "POST", body: fd });
+    const s = r.filter((d) => d.sensitive).length;
+    toast(`Saved ${r.length} file(s), encrypted.` + (s ? ` ${s} marked confidential (ID or financial).` : ""));
+    route(); } catch (e) { toast(e.message, true); }
+}
+
+const FOLDER_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
+const AUDIO_RE = /\.(mp3|m4a|ogg|oga|opus|wav|aac|amr|wma|flac|3gp|webm|mp4)$/i;
+function voicePill(d) {
+  if (!AUDIO_RE.test(d.filename) && !(d.mime || "").startsWith("audio/")) return "";
+  const s = d.ocr_status || "";
+  if (s === "done") return "";
+  if (s.startsWith("failed")) return ` <span class="pill" title="${esc(s)}">Couldn't type this out</span>`;
+  return ` <span class="pill">${s === "transcribing" ? "Typing it out…" : "Waiting to be typed out"}</span>`;
+}
+window.docAction = (sel, mid, did, sens) => {
+  const a = sel.value; sel.value = "";
+  if (!a) return;
+  if ((a === "open" || a === "download") && sens && !confirm("This is a confidential document. Opening it will be recorded in the activity log. Continue?")) return;
+  if (a === "open") return window.open(`/api/documents/${did}/file`, "_blank", "noopener");
+  if (a === "download") return (location.href = `/api/documents/${did}/file?download=1`);
+  if (a === "sens") return toggleSens(did, sens ? 0 : 1);
+  if (a === "delete") return delDoc(did);
+  if (a === "comply") return askAssistant(mid, COMPLY_PROMPT(did, sel.closest("tr")?.querySelector("a")?.textContent || $("h1")?.textContent || "this document"));
+  if (a.startsWith("move:")) return api("/api/documents/" + did, { method: "PATCH", body: { category: a.slice(5) } }).then(() => { toast("Moved to " + a.slice(5)); route(); });
+  sessionStorage.setItem("aiPreset", JSON.stringify({ did, task: a, autorun: true })); location.hash = `#/matter/${mid}/ai`;
+};
+// ---------- small building blocks: modal and right-click menu ----------
+function openModal(title, html, { wide = false } = {}) {
+  closeModal();
+  const back = document.createElement("div");
+  back.className = "modal-back";
+  back.innerHTML = `<div class="modal ${wide ? "wide" : ""}" role="dialog" aria-label="${esc(title)}"><div class="modal-head"><h3>${esc(title)}</h3><button class="x" aria-label="Close">×</button></div><div class="modal-body">${html}</div></div>`;
+  document.body.append(back);
+  back.onclick = (e) => { if (e.target === back) closeModal(); };
+  back.querySelector(".x").onclick = closeModal;
+  document.addEventListener("keydown", modalEsc);
+  return back.querySelector(".modal-body");
+}
+function modalEsc(e) { if (e.key === "Escape") closeModal(); }
+function closeModal() { document.querySelectorAll(".modal-back").forEach((m) => m.remove()); document.removeEventListener("keydown", modalEsc); }
+
+function showMenu(x, y, items) {
+  hideMenu();
+  const m = document.createElement("div");
+  m.className = "ctxmenu";
+  m.innerHTML = items.map((it, i) => it === "-" ? `<hr>` : typeof it === "string" ? `<div class="hdr">${esc(it)}</div>` :
+    `<button data-i="${i}" ${it.danger ? 'class="danger"' : ""}>${esc(it.label)}</button>`).join("");
+  document.body.append(m);
+  const r = m.getBoundingClientRect();
+  m.style.left = Math.min(x, innerWidth - r.width - 8) + "px";
+  m.style.top = Math.max(8, Math.min(y, innerHeight - r.height - 8)) + "px";
+  m.querySelectorAll("button").forEach((b) => (b.onclick = () => { hideMenu(); items[+b.dataset.i].fn(); }));
+  setTimeout(() => document.addEventListener("click", hideMenu, { once: true }), 0);
+}
+function hideMenu() { document.querySelectorAll(".ctxmenu").forEach((m) => m.remove()); }
+
+async function downloadPost(url, body, filename) {
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (!r.ok) { let m = r.statusText; try { m = (await r.json()).detail; } catch {} throw new Error(m); }
+  const blob = await r.blob();
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = filename; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+// ---------- the matter: details on the left, correspondence on the right ----------
+let CORR = { folder: "", type: "", sort: "new", q: "", deleted: false, nav: true };
+const ICONS = {
+  pdf: `<svg viewBox="0 0 24 24" fill="none" stroke="#c0392b" stroke-width="1.8"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg>`,
+  word: `<svg viewBox="0 0 24 24" fill="none" stroke="#2557d6" stroke-width="1.8"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13l1.5 5 2.5-5 2.5 5 1.5-5"/></svg>`,
+  email: `<svg viewBox="0 0 24 24" fill="none" stroke="#7c5cc4" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>`,
+  whatsapp: `<svg viewBox="0 0 24 24" fill="none" stroke="#1a9e55" stroke-width="1.8"><path d="M20 12a8 8 0 0 1-11.8 7L4 20l1.1-4A8 8 0 1 1 20 12z"/></svg>`,
+  audio: `<svg viewBox="0 0 24 24" fill="none" stroke="#d98200" stroke-width="1.8"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>`,
+  image: `<svg viewBox="0 0 24 24" fill="none" stroke="#0e8a8a" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/></svg>`,
+  file: `<svg viewBox="0 0 24 24" fill="none" stroke="#6b7280" stroke-width="1.8"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg>`,
+  note: `<svg viewBox="0 0 24 24" fill="none" stroke="#b08900" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
+  ai: `<svg viewBox="0 0 24 24" fill="none" stroke="#c9a24a" stroke-width="1.8"><path d="M12 3l1.8 4.6L18.5 9l-4.7 1.6L12 15l-1.8-4.4L5.5 9l4.7-1.4z"/></svg>`,
+};
+function docKind(d) {
+  const n = d.filename.toLowerCase();
+  if (d.isNote) return d.kind === "ai_draft" ? "ai" : "note";
+  if (/\.(eml|msg)$/.test(n) || n.startsWith("email ")) return "email";
+  if (n.startsWith("whatsapp")) return "whatsapp";
+  if (AUDIO_RE.test(n)) return "audio";
+  if (/\.pdf$/.test(n)) return "pdf";
+  if (/\.(docx?|rtf|odt)$/.test(n)) return "word";
+  if (/\.(png|jpe?g|gif|webp|heic)$/.test(n)) return "image";
+  return "file";
+}
+const TYPE_FILTERS = [["", "Everything"], ["documents", "Documents"], ["email", "Emails"], ["whatsapp", "WhatsApp"], ["note", "Comments and notes"], ["audio", "Voice notes"]];
+const DOC_KINDS = ["Letter to client", "Letter to the Home Office", "Letter to the court or tribunal", "Letter to the other side",
+  "Client care letter", "Witness statement", "Grounds of appeal", "Skeleton argument", "Attendance note", "Covering letter for a bundle", "Other"];
+
+function moneyStrip(m) {
+  const est = m.fee_estimate_pence;
+  const used = m.billed + m.wip;
+  const pct = est ? Math.min(100, Math.round(used / est * 100)) : 0;
+  return `<div class="mstrip">
+    <div><span>Owed</span><b class="${m.owed > 0 ? "owed" : ""}">${money(m.owed)}</b></div>
+    <div><span>Client money held</span><b>${money(m.client_money)}</b></div>
+    <div><span>Unbilled time</span><b>${money(m.wip)}</b></div>
+    ${est ? `<div style="flex:1.6"><span>Against estimate of ${money(est)}</span><div class="bar ${pct >= 80 ? "hot" : ""}"><i style="width:${pct}%"></i></div><small class="${pct >= 80 ? "owed" : "muted"}">${pct}% used${pct >= 80 ? ". Tell the client before it's exceeded." : ""}</small></div>` : ""}
+  </div>`;
+}
+
+function kv(label, value) { return value ? `<div class="kv"><span>${esc(label)}</span><div>${esc(value)}</div></div>` : ""; }
+
+async function tabOverview(el, m) {
+  TYPES = TYPES || await api("/api/matter-types");
+  const c = m.client;
+  const byRole = {};
+  m.cards.forEach((k) => (byRole[k.role] = byRole[k.role] || []).push(k));
+  el.innerHTML = `<div class="lp">
+  <aside class="lp-details">
+    ${moneyStrip(m)}
+    <section class="dsec"><header><h4>Matter</h4><button class="link" id="editm">Edit</button></header>
+      ${kv("Type", [m.matter_type, m.funding].filter(Boolean).join(" · "))}${kv("Court / tribunal", [m.forum, m.court_ref].filter(Boolean).join(" · "))}
+      ${kv("Next key date", m.next_date ? `${ukDate(m.next_date)}${m.next_date_note ? " · " + m.next_date_note : ""}` : "")}
+      ${kv("Person responsible", m.person_responsible || m.fee_earner)}${kv("Person acting", m.person_acting)}${kv("Person assisting", m.person_assisting)}
+      ${kv("Found us through", m.referrer)}${kv("Opened", ukDate((m.created_at || "").slice(0, 10)))}
+      ${m.file_notes ? `<div class="kv"><span>Notes</span><div class="pre">${esc(m.file_notes)}</div></div>` : ""}</section>
+    <section class="dsec"><header><h4>Client <span class="pill lock">Confidential</span></h4><button class="link" id="editc">Edit</button></header>
+      <div class="cardrow"><div class="avatar">${esc(initials(c.name))}</div><div><b>${esc(c.name)}</b>
+        <div class="muted small">${[c.phone, c.email].filter(Boolean).map(esc).join(" · ")}</div></div>
+        <button class="dots" data-client aria-label="More">⋯</button></div>
+      ${kv("Date of birth", c.dob ? ukDate(c.dob) : "")}${kv("Nationality", c.nationality)}${kv("Language", c.language)}
+      ${kv("Home Office ref", c.ho_ref)}${kv("Passport", c.passport_no)}${kv("Address", c.address)}</section>
+    <section class="dsec"><header><h4>People and organisations</h4><button class="link" id="addcard">+ Add</button></header>
+      ${m.cards.length ? Object.entries(byRole).map(([role, ks]) => `<div class="role">${esc(role)}</div>${ks.map((k) => `
+        <div class="cardrow"><div class="avatar sm">${esc(initials(k.organisation || k.name))}</div><div class="grow"><b>${esc(k.name)}</b>${k.organisation ? `<span class="muted"> · ${esc(k.organisation)}</span>` : ""}
+          <div class="muted small">${[k.email, k.phone, k.matter_reference || k.reference ? "Ref " + (k.matter_reference || k.reference) : ""].filter(Boolean).map(esc).join(" · ")}</div></div>
+          <button class="dots" data-card="${k.link_id}" aria-label="More">⋯</button></div>`).join("")}`).join("")
+        : `<p class="muted small" style="margin:4px 0 0">Add the other side, their solicitor, the court, the Home Office caseworker, counsel or an interpreter. Emails from them are then filed to this matter automatically.</p>`}</section>
+    <section class="dsec"><header><h4>Coming up</h4><a class="link" href="#/matter/${m.id}/work">All tasks</a></header>
+      ${m.tasks.filter((t) => !t.done).slice(0, 5).map((t) => `<div class="kv"><span class="${t.due_date && t.due_date < today() ? "owed" : ""}">${t.due_date ? ukDate(t.due_date) : "No date"}</span><div>${t.urgent ? `<span class="pill bad">Urgent</span> ` : ""}${esc(t.title)}${t.auto ? `<div class="muted small">Found in ${esc((m.documents.find((x) => x.id === t.source_doc_id) || {}).filename || "a document")}</div>` : ""}</div></div>`).join("") || `<p class="muted small" style="margin:0">No open tasks.</p>`}</section>
+    <section class="dsec"><header><h4>Risk and compliance</h4></header>
+      ${m.id_check ? `<div class="kv"><span>Client ID</span><div><span class="pill good">Checked</span> ${ukDate(m.id_check.checked_on)}<div class="muted small">${esc(m.id_check.documents)} · ${esc(m.id_check.risk)} risk · ${esc(m.id_check.checked_by)}</div></div></div>`
+        : `<div class="warnbox small" style="margin:0 0 8px">Client ID not checked yet. <button class="link" id="idchk">Record the ID check</button></div>`}
+      ${m.undertakings.filter((x) => !x.discharged_on).map((x) => `<div class="kv"><span class="${x.due && x.due < today() ? "owed" : ""}">Undertaking${x.due ? " · " + ukDate(x.due) : ""}</span><div>${esc(x.wording)}<div class="muted small">To ${esc(x.given_to)}</div></div></div>`).join("")}
+      ${m.complaints.filter((x) => x.status === "Open").map((x) => `<div class="kv"><span class="owed">Complaint</span><div>${esc(x.summary)}<div class="muted small">Received ${ukDate(x.received)}</div></div></div>`).join("")}
+      ${m.reviews[0] ? `<div class="kv"><span>File review</span><div>${ukDate(m.reviews[0].reviewed_on)} · ${esc(m.reviews[0].outcome)}<div class="muted small">${esc(m.reviews[0].reviewer)}</div></div></div>` : ""}
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px">${m.id_check ? `<button class="link" id="idchk">New ID check</button>` : ""}<button class="link" id="addund">Record an undertaking</button><button class="link" id="addcomp">Log a complaint</button>${ME.role === "admin" ? `<button class="link" id="addrev">Review this file</button>` : ""}</div></section>
+    <section class="dsec ai-sec"><header><h4>AI</h4></header>
+      <button class="wide" id="msum">Summarise the whole matter</button>
+      <button class="wide secondary" id="askmiss">What's missing from the file?</button>
+      <button class="wide secondary" id="askopt">What are the client's options?</button>
+      <button class="wide secondary" id="asktime">Work out time from the file</button>
+      <button class="wide secondary" id="askm">Ask Claude about this matter</button></section>
+  </aside>
+  <section class="lp-corr" id="corr"></section></div>`;
+  $("#editm").onclick = () => editMatter(m);
+  $("#editc").onclick = () => editClient(m);
+  $("#addcard").onclick = () => addCard(m);
+  $("#msum").onclick = () => { sessionStorage.setItem("aiPreset", JSON.stringify({ task: "matter_summary", auto: true })); location.hash = `#/matter/${m.id}/ai`; };
+  $("#askm").onclick = () => askAssistant(m.id, "Read the whole file and tell me where this matter stands: what has happened, what is outstanding, and the next deadline.");
+  $("#askopt").onclick = () => askAssistant(m.id, OPTIONS_PROMPT(0, ""));
+  $("#askmiss").onclick = () => askAssistant(m.id, MISSING_PROMPT);
+  $("#asktime").onclick = () => timeFromFile(m);
+  $("#idchk").onclick = () => idCheck(m);
+  $("#addund").onclick = () => addUndertaking(m);
+  $("#addcomp").onclick = () => addComplaint(m);
+  if ($("#addrev")) $("#addrev").onclick = () => reviewFile(m);
+  el.querySelector("[data-client]").onclick = (e) => showMenu(e.clientX, e.clientY, [
+    { label: "Email the client", fn: () => newEmail(m, { to: [c.email].filter(Boolean) }) },
+    { label: "Letter to the client (AI, in our style)", fn: () => newAIDocument(m, { kind: "Letter to client", to: "the client" }) },
+    { label: "Letter to the client from a template", fn: () => letterFromTemplate(m, null) },
+    { label: "Edit the client's details", fn: () => editClient(m) }]);
+  el.querySelectorAll("[data-card]").forEach((b) => (b.onclick = (e) => {
+    const k = m.cards.find((x) => x.link_id === +b.dataset.card);
+    showMenu(e.clientX, e.clientY, [
+      ...(k.email ? [{ label: `Email ${k.name}`, fn: () => newEmail(m, { to: [k.email] }) }] : []),
+      { label: `Letter to ${k.name} (AI, in our style)`, fn: () => newAIDocument(m, { kind: k.role === "Home Office" ? "Letter to the Home Office" : k.role === "Court or tribunal" ? "Letter to the court or tribunal" : k.role.startsWith("Other side") ? "Letter to the other side" : "Other", to: `${k.name}${k.organisation ? " (" + k.organisation + ")" : ""}, ${k.role.toLowerCase()}` }) },
+      { label: `Letter to ${k.name} from a template`, fn: () => letterFromTemplate(m, k.link_id) },
+      { label: "Edit", fn: () => editCard(m, k) },
+      "-", { label: "Take off this matter", danger: true, fn: async () => { await api("/api/matter-cards/" + k.link_id, { method: "DELETE" }); route(); } }]);
+  }));
+  renderCorr($("#corr"), m);
+}
+function initials(n) { return (n || "?").split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase(); }
+
+function editMatter(m) {
+  const people = TYPES.staff || [];
+  const sel = (name, val, opts, blank) => `<select name="${name}">${blank !== undefined ? `<option value="">${blank}</option>` : ""}${opts.map((o) => `<option ${o === val ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>`;
+  const types = (TYPES.areas[m.area] || { types: [] }).types.map((t) => t[0]);
+  const b = openModal("Matter details", `<form class="form" id="mf">
+    <label>Description</label><input name="title" value="${esc(m.title)}" required>
+    <div class="row"><div><label>Type of matter</label>${sel("matter_type", m.matter_type, types.includes(m.matter_type) || !m.matter_type ? types : [m.matter_type, ...types])}</div>
+      <div><label>Funding</label>${sel("funding", m.funding, TYPES.funding, "")}</div><div><label>Status</label>${sel("status", m.status, ["Open", "On hold", "Closed"])}</div></div>
+    <div class="row"><div><label>Court / tribunal</label><input name="forum" value="${esc(m.forum || "")}"></div><div><label>Court or appeal ref</label><input name="court_ref" value="${esc(m.court_ref || "")}"></div></div>
+    <div class="row"><div><label>Next key date</label><input type="date" name="next_date" value="${esc(m.next_date || "")}"></div><div><label>What's due</label><input name="next_date_note" value="${esc(m.next_date_note || "")}"></div></div>
+    <div class="row"><div><label>Person responsible</label>${sel("person_responsible", m.person_responsible || m.fee_earner, people)}</div>
+      <div><label>Person acting</label>${sel("person_acting", m.person_acting, people, "Same person")}</div><div><label>Person assisting</label>${sel("person_assisting", m.person_assisting, people, "Nobody")}</div></div>
+    <div class="row"><div><label>How they found us</label>${sel("referrer", m.referrer, TYPES.referrers || [], "Not recorded")}</div>
+      <div><label>Fee estimate (£)</label><input name="fee_estimate" inputmode="decimal" value="${m.fee_estimate_pence ? (m.fee_estimate_pence / 100).toFixed(2) : ""}"></div></div>
+    <label>Notes</label><textarea name="notes" rows="4">${esc(m.file_notes || "")}</textarea>
+    <div class="modal-foot"><span id="mspk"></span><button>Save</button></div></form>`, { wide: true });
+  const f = b.querySelector("#mf"); b.querySelector("#mspk").append(speakButton(f, "Speak"));
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const v = Object.fromEntries(new FormData(f)); Object.keys(v).forEach((k) => { if (v[k] === "" && k !== "fee_estimate") v[k] = null; });
+    try { await api("/api/matters/" + m.id, { method: "PATCH", body: v }); closeModal(); toast("Saved"); route(); } catch (err) { toast(err.message, true); }
+  };
+}
+function editClient(m) {
+  const c = m.client;
+  const f1 = (k, l, type = "text") => `<div><label>${l}</label><input name="${k}" type="${type}" value="${esc(c[k] || "")}"></div>`;
+  const b = openModal("Client details", `<form class="form" id="cf">
+    ${f1("name", "Full name")}<div class="row">${f1("dob", "Date of birth", "date")}${f1("nationality", "Nationality")}${f1("language", "Language")}</div>
+    <div class="row">${f1("email", "Email", "email")}${f1("phone", "Phone")}</div><div class="row">${f1("ho_ref", "Home Office ref")}${f1("passport_no", "Passport no.")}</div>
+    ${f1("address", "Address")}<div class="modal-foot"><span id="cspk"></span><button>Save</button></div></form>`, { wide: true });
+  const f = b.querySelector("#cf"); b.querySelector("#cspk").append(speakButton(f, "Speak"));
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const v = Object.fromEntries(new FormData(f)); Object.keys(v).forEach((k) => { if (v[k] === "") v[k] = null; });
+    try { await api("/api/matters/" + m.id, { method: "PATCH", body: { client: v } }); closeModal(); toast("Saved"); route(); } catch (err) { toast(err.message, true); }
+  };
+}
+function cardFields(k = {}) {
+  const f1 = (n, l, ph = "", type = "text") => `<div><label>${l}</label><input name="${n}" type="${type}" value="${esc(k[n] || "")}" placeholder="${esc(ph)}"></div>`;
+  return `<div class="row">${f1("name", "Name", "Person, or the office")}${f1("organisation", "Organisation", "e.g. Home Office, Smith & Co")}</div>
+    <div class="row">${f1("email", "Email", "", "email")}${f1("phone", "Phone")}</div>
+    <div class="row">${f1("reference", "Their reference")}${f1("address", "Address")}</div>`;
+}
+function addCard(m) {
+  const b = openModal("Add a person or organisation", `<form class="form" id="kf">
+    <label>Who are they?</label><select name="role">${TYPES.roles.map((r) => `<option>${esc(r)}</option>`).join("")}</select>
+    <label>Already in Vellum? Search</label><input id="ks" placeholder="Name, organisation or email" autocomplete="off"><div class="pick" id="kl"></div>
+    <div id="kn"><p class="muted small">Or add them new:</p>${cardFields()}</div>
+    <div class="modal-foot"><span id="kspk"></span><button>Add to this matter</button></div></form>`, { wide: true });
+  const f = b.querySelector("#kf"); let picked = null;
+  b.querySelector("#kspk").append(speakButton(f, "Speak"));
+  let t; b.querySelector("#ks").oninput = (e) => { clearTimeout(t); t = setTimeout(async () => {
+    const q = e.target.value.trim(); const box = b.querySelector("#kl");
+    if (q.length < 2) { box.innerHTML = ""; return; }
+    const ks = await api("/api/cards?q=" + encodeURIComponent(q));
+    box.innerHTML = ks.map((k) => `<div data-id="${k.id}"><b>${esc(k.name)}</b>${k.organisation ? " · " + esc(k.organisation) : ""}<span class="muted small"> ${esc(k.email || "")} ${k.roles ? "(" + esc(k.roles) + ")" : ""}</span></div>`).join("") || `<div class="muted">No one found. Add them below.</div>`;
+    box.querySelectorAll("[data-id]").forEach((d) => (d.onclick = () => { picked = +d.dataset.id; box.querySelectorAll("div").forEach((x) => x.classList.toggle("on", x === d)); b.querySelector("#kn").hidden = true; }));
+  }, 250); };
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const v = Object.fromEntries(new FormData(f));
+    const body = { role: v.role, card_id: picked };
+    if (!picked) { if (!v.name.trim()) return toast("Type their name", true); body.card = { name: v.name, organisation: v.organisation || null, email: v.email || null, phone: v.phone || null, reference: v.reference || null, address: v.address || null }; }
+    try { await api(`/api/matters/${m.id}/cards`, { method: "POST", body }); closeModal(); toast("Added"); route(); } catch (err) { toast(err.message, true); }
+  };
+}
+function editCard(m, k) {
+  const b = openModal(`${k.role}: ${k.name}`, `<form class="form" id="ef">${cardFields(k)}<label>Reference on this matter</label><input name="matter_reference" value="${esc(k.matter_reference || "")}">
+    <div class="modal-foot"><button>Save</button></div></form>`, { wide: true });
+  b.querySelector("#ef").onsubmit = async (e) => {
+    e.preventDefault();
+    const v = Object.fromEntries(new FormData(e.target)); v.link_id = k.link_id;
+    await api("/api/cards/" + k.id, { method: "PATCH", body: v }); closeModal(); toast("Saved"); route();
+  };
+}
+
+// ----- correspondence -----
+function corrItems(m) {
+  const notes = m.notes.map((n) => ({ isNote: true, id: n.id, kind: n.kind, filename: n.title, uploaded_at: n.created_at, uploaded_by: n.created_by, body: n.body, category: n.kind === "ai_draft" ? "AI drafts" : "Comments" }));
+  return [...m.documents, ...notes];
+}
+function renderCorr(box, m) {
+  const all = corrItems(m);
+  const folders = [...new Set([...TYPES.folders, ...m.documents.map((d) => d.category).filter(Boolean)])];
+  const count = (f) => m.documents.filter((d) => (d.category || "Correspondence") === f).length;
+  let items = CORR.deleted ? m.deleted_documents.map((d) => ({ ...d, deletedItem: true, uploaded_at: d.deleted_at, uploaded_by: "Deleted by " + (d.deleted_by || "") })) : all;
+  if (!CORR.deleted) {
+    if (CORR.folder === "__notes") items = items.filter((d) => d.isNote);
+    else if (CORR.folder) items = items.filter((d) => !d.isNote && (d.category || "Correspondence") === CORR.folder);
+    if (CORR.type) items = items.filter((d) => CORR.type === "documents" ? ["pdf", "word", "file", "image"].includes(docKind(d)) : CORR.type === "note" ? d.isNote : docKind(d) === CORR.type);
+    if (CORR.q) { const q = CORR.q.toLowerCase(); items = items.filter((d) => (d.filename + " " + (d.summary || "") + " " + (d.body || "")).toLowerCase().includes(q)); }
+  }
+  items.sort((a, b) => (b.pinned || 0) - (a.pinned || 0) || (CORR.sort === "name" ? a.filename.localeCompare(b.filename) : CORR.sort === "old" ? a.uploaded_at.localeCompare(b.uploaded_at) : b.uploaded_at.localeCompare(a.uploaded_at)));
+  box.innerHTML = `<div class="corr-bar">
+      <div class="newwrap"><button id="newbtn">+ New ▾</button></div>
+      <input id="cq" placeholder="Search this matter's correspondence" value="${esc(CORR.q)}">
+      <select id="ctype">${TYPE_FILTERS.map(([k, l]) => `<option value="${k}" ${CORR.type === k ? "selected" : ""}>${l}</option>`).join("")}</select>
+      <select id="csort"><option value="new" ${CORR.sort === "new" ? "selected" : ""}>Newest first</option><option value="old" ${CORR.sort === "old" ? "selected" : ""}>Oldest first</option><option value="name" ${CORR.sort === "name" ? "selected" : ""}>By name</option></select>
+      <button class="icon" id="cmore" title="More">⋯</button></div>
+    <div class="corr-main ${CORR.nav ? "" : "nonav"}">
+      <nav class="corr-nav">
+        <a class="${!CORR.folder && !CORR.deleted ? "on" : ""}" data-f="">${FOLDER_ICON}<span>Everything</span><b>${all.length}</b></a>
+        ${folders.map((f) => `<a class="${f === CORR.folder && !CORR.deleted ? "on" : ""} ${count(f) ? "" : "empty"}" data-f="${esc(f)}">${FOLDER_ICON}<span>${esc(f)}</span><b>${count(f) || ""}</b></a>`).join("")}
+        <a class="${CORR.folder === "__notes" ? "on" : ""}" data-f="__notes">${ICONS.note}<span>Comments and notes</span><b>${m.notes.length || ""}</b></a>
+        <a class="${CORR.deleted ? "on" : ""} muted" data-del>🗑<span>Deleted items</span><b>${m.deleted_documents.length || ""}</b></a>
+      </nav>
+      <div class="corr-list" id="clist">
+        ${items.length ? items.map((d) => `<div class="crow ${d.pinned ? "pinned" : ""} ${d.deletedItem ? "deleted" : ""}" data-id="${d.id}" data-note="${d.isNote ? 1 : ""}" tabindex="0">
+          <span class="ic">${ICONS[docKind(d)]}</span>
+          <div class="nm"><div class="t">${d.pinned ? "📌 " : ""}${esc(d.filename)}${d.sensitive ? ` <span class="pill lock">Confidential</span>` : ""}${voicePill(d)}${d.versions ? ` <span class="pill">v${d.versions + 1}</span>` : ""}</div>
+            <div class="muted small">${esc(d.isNote ? (d.body || "").slice(0, 140) : (d.summary || "").split("\n")[0].slice(0, 140) || d.category || "")}</div></div>
+          <div class="when muted small">${ukDate(d.uploaded_at.slice(0, 10))}<br>${esc(d.uploaded_by || "")}</div>
+          <button class="dots" aria-label="Actions">⋯</button></div>`).join("")
+          : `<div class="empty-list">${CORR.deleted ? "Nothing has been deleted." : CORR.q || CORR.type ? "Nothing matches." : "Nothing here yet. Drag files onto this box, or use <b>+ New</b>."}</div>`}
+        ${CORR.deleted ? "" : `<div class="dropline" id="dz">Drop files here to add them${CORR.folder && CORR.folder !== "__notes" ? ` to <b>${esc(CORR.folder)}</b>` : ""}, or click to choose. WhatsApp exports (.zip), emails, voice notes and photos all work.</div>`}
+      </div></div>`;
+  const rerender = () => renderCorr(box, m);
+  box.querySelectorAll(".corr-nav a").forEach((a) => (a.onclick = () => {
+    if (a.hasAttribute("data-del")) { CORR.deleted = true; CORR.folder = ""; } else { CORR.deleted = false; CORR.folder = a.dataset.f; }
+    rerender();
+  }));
+  let qt; $("#cq").oninput = (e) => { clearTimeout(qt); qt = setTimeout(() => { CORR.q = e.target.value; rerender(); $("#cq").focus(); $("#cq").setSelectionRange(CORR.q.length, CORR.q.length); }, 200); };
+  $("#ctype").onchange = (e) => { CORR.type = e.target.value; rerender(); };
+  $("#csort").onchange = (e) => { CORR.sort = e.target.value; rerender(); };
+  $("#cmore").onclick = (e) => showMenu(e.clientX, e.clientY, [
+    { label: CORR.nav ? "Hide the folders" : "Show the folders", fn: () => { CORR.nav = !CORR.nav; rerender(); } },
+    { label: "Print the document list", fn: () => window.open(`/api/matters/${m.id}/document-list.pdf`, "_blank", "noopener") },
+    { label: "New folder", fn: () => newFolder(m) }]);
+  $("#newbtn").onclick = (e) => { e.stopPropagation(); const r = e.target.getBoundingClientRect(); showMenu(r.left, r.bottom + 4, newMenu(m)); };
+  if ($("#dz")) dropZone($("#dz"), (files) => uploadFiles(m.id, files, CORR.folder === "__notes" ? "" : CORR.folder));
+  const list = $("#clist");
+  list.ondragover = (e) => { if (e.dataTransfer?.types?.includes("Files")) { e.preventDefault(); list.classList.add("over"); } };
+  list.ondragleave = (e) => { if (e.target === list) list.classList.remove("over"); };
+  list.ondrop = (e) => { if (!e.dataTransfer?.files?.length) return; e.preventDefault(); list.classList.remove("over"); uploadFiles(m.id, e.dataTransfer.files, CORR.folder === "__notes" ? "" : CORR.folder); };
+  box.querySelectorAll(".crow").forEach((row) => {
+    const d = items.find((x) => String(x.id) === row.dataset.id && !!x.isNote === !!row.dataset.note);
+    const menu = (x, y) => showMenu(x, y, d.deletedItem ? deletedMenu(m, d) : d.isNote ? noteMenu(m, d) : docMenu(m, d, folders));
+    row.oncontextmenu = (e) => { e.preventDefault(); menu(e.clientX, e.clientY); };
+    row.querySelector(".dots").onclick = (e) => { e.stopPropagation(); menu(e.clientX, e.clientY); };
+    row.onclick = () => d.deletedItem ? null : d.isNote ? previewNote(m, d) : previewDoc(m, d);
+    row.ondblclick = () => !d.isNote && !d.deletedItem && openDoc(d);
+    row.onkeydown = (e) => { if (e.key === "Enter") row.onclick(); };
+  });
+}
+function openDoc(d) {
+  if (d.sensitive && !confirm("This is a confidential document. Opening it will be recorded in the activity log. Continue?")) return;
+  if (/\.(docx?|xlsx?|eml|msg|rtf|odt)$/i.test(d.filename)) location.href = `/api/documents/${d.id}/file?download=1`;
+  else window.open(`/api/documents/${d.id}/file`, "_blank", "noopener");
+}
+function newMenu(m) {
+  return ["Create",
+    { label: "New document with AI, in our style", fn: () => newAIDocument(m, {}) },
+    { label: "Letter from a template", fn: () => letterFromTemplate(m, null) },
+    { label: "New email (opens in Outlook)", fn: () => newEmail(m, {}) },
+    { label: "Comment or file note", fn: () => newComment(m) },
+    "-", "Add",
+    { label: "Import files from this computer", fn: () => { const i = document.createElement("input"); i.type = "file"; i.multiple = true; i.onchange = () => uploadFiles(m.id, i.files, CORR.folder === "__notes" ? "" : CORR.folder); i.click(); } },
+    { label: "Record time", fn: () => quickTime(m) },
+    { label: "Work out time from the file", fn: () => timeFromFile(m) },
+    { label: "New folder", fn: () => newFolder(m) },
+    "-", "AI",
+    { label: "Ask Claude about this matter", fn: () => askAssistant(m.id, "Read the whole file and tell me where this matter stands: what has happened, what is outstanding, and the next deadline.") },
+    { label: "What's missing from the file? (checklist and email)", fn: () => askAssistant(m.id, MISSING_PROMPT) },
+    { label: "What are the client's options? (advice and email)", fn: () => askAssistant(m.id, OPTIONS_PROMPT(0, "")) },
+    { label: "Convert money to pounds (OANDA)", fn: () => currencyTool(m) },
+    { label: "Summarise the whole matter", fn: () => { sessionStorage.setItem("aiPreset", JSON.stringify({ task: "matter_summary", auto: true })); location.hash = `#/matter/${m.id}/ai`; } }];
+}
+function docMenu(m, d, folders) {
+  const ai = (task) => () => { sessionStorage.setItem("aiPreset", JSON.stringify({ did: d.id, task, autorun: true })); location.hash = `#/matter/${m.id}/ai`; };
+  return [
+    { label: "Preview", fn: () => previewDoc(m, d) },
+    { label: /\.docx?$/i.test(d.filename) ? "Open in Word" : "Open", fn: () => openDoc(d) },
+    { label: "Email it (opens in Outlook)", fn: () => newEmail(m, { docs: [d.id] }) },
+    { label: "Compare with another document…", fn: () => compareDocs(m, d) },
+    "-", "AI",
+    { label: "Do what this order or letter asks", fn: () => askAssistant(m.id, COMPLY_PROMPT(d.id, d.filename)) },
+    { label: "Explain the client's options after this", fn: () => askAssistant(m.id, OPTIONS_PROMPT(d.id, d.filename)) },
+    { label: "Find deadlines in it", fn: async () => { try { const r = await api(`/api/documents/${d.id}/find-dates`, { method: "POST" }); toast(r.added ? `Added ${r.added} to the to-do list` : "No new deadlines found"); route(); } catch (e) { toast(e.message, true); } } },
+    { label: "Summarise it", fn: ai("summarise") },
+    { label: "Write to the client about it", fn: ai("email") },
+    { label: "Translate into English", fn: ai("translate") },
+    { label: "Check a refusal letter", fn: ai("refusal_review") },
+    { label: "Explain a bank statement", fn: ai("bank_statements") },
+    { label: "Ask Claude about it", fn: () => askAssistant(m.id, `Read document id=${d.id} and tell me what it is, what matters in it, and anything we need to do.`) },
+    "-", "File it",
+    { label: d.pinned ? "Unpin" : "Pin to the top", fn: () => patchDoc(d.id, { pinned: d.pinned ? 0 : 1 }) },
+    { label: "Rename", fn: () => { const n = prompt("New name:", d.filename); if (n && n.trim()) patchDoc(d.id, { filename: n.trim() }); } },
+    { label: "Move to a folder…", fn: () => pickFolder(folders, (f) => patchDoc(d.id, { category: f })) },
+    { label: "Move to another matter…", fn: () => pickMatter(m.id, (mid, ref) => patchDoc(d.id, { matter_id: mid }, `Moved to ${ref}`)) },
+    ...(/\.pdf$/i.test(d.filename) ? [] : [{ label: "Make a PDF copy", fn: async () => { try { await api(`/api/documents/${d.id}/pdf`, { method: "POST" }); toast("PDF made"); route(); } catch (e) { toast(e.message, true); } } }]),
+    { label: "Duplicate", fn: async () => { await api(`/api/documents/${d.id}/duplicate`, { method: "POST" }); route(); } },
+    ...(d.versions ? [{ label: "Earlier versions", fn: () => showVersions(d) }] : []),
+    { label: d.sensitive ? "Unmark confidential" : "Mark as confidential", fn: () => toggleSens(d.id, d.sensitive ? 0 : 1) },
+    "-", { label: "Delete", danger: true, fn: () => delDoc(d.id) }];
+}
+// Compare two documents: what was added (green) and taken out (red), like a Word redline.
+function compareDocs(m, d) {
+  const others = m.documents.filter((x) => x.id !== d.id);
+  if (!others.length) return toast("There's no other document on this matter to compare with.", true);
+  const b = openModal("Compare with…", `<p class="muted" style="margin-top:0">Pick the other version. Vellum shows what changed from the older one to the newer one.</p>
+    <input id="cmpq" placeholder="Type part of the name" autocomplete="off"><div class="pick tall" id="cmpl"></div>`);
+  const draw = (q) => { b.querySelector("#cmpl").innerHTML = others.filter((x) => x.filename.toLowerCase().includes(q.toLowerCase())).slice(0, 60)
+    .map((x) => `<div data-id="${x.id}"><span>${esc(x.filename)}</span><small class="muted" style="margin-left:auto">${ukDate((x.uploaded_at || "").slice(0, 10))}</small></div>`).join("") || `<p class="muted">Nothing matches.</p>`; };
+  draw(""); b.querySelector("#cmpq").oninput = (e) => draw(e.target.value); b.querySelector("#cmpq").focus();
+  b.querySelector("#cmpl").onclick = async (e) => {
+    const r = e.target.closest("[data-id]"); if (!r) return;
+    const o = others.find((x) => x.id === +r.dataset.id);
+    const [older, newer] = (o.uploaded_at || "") <= (d.uploaded_at || "") ? [o, d] : [d, o];
+    closeModal();
+    try {
+      const c = await api(`/api/documents/${older.id}/compare/${newer.id}`);
+      const body = c.paragraphs.map((p) => p.same != null ? `<p>${esc(p.same)}</p>` : p.ins != null ? `<p class="cmp-ins">${esc(p.ins)}</p>` : p.del != null ? `<p class="cmp-del">${esc(p.del)}</p>`
+        : `<p>${p.words.map(([k, t]) => k === "=" ? esc(t) : k === "+" ? `<ins>${esc(t)}</ins>` : `<del>${esc(t)}</del>`).join(" ")}</p>`).join("");
+      const mb = openModal("What changed", `<div class="cmp-head"><div><small>Older</small><b>${esc(c.old)}</b></div><span>→</span><div><small>Newer</small><b>${esc(c.new)}</b></div></div>
+        <p class="muted">${c.changed ? `${c.changed} paragraph${c.changed === 1 ? "" : "s"} changed. <ins>Added</ins> <del>Taken out</del>` : "No changes in the text."}
+        <label class="check" style="display:inline-flex;margin-left:16px"><input type="checkbox" id="cmponly"> Only show the changes</label></p>
+        <div class="cmp" id="cmpbody">${body}</div><div class="modal-foot"><button class="secondary" id="cmpprint">Print</button></div>`, { wide: true });
+      mb.querySelector("#cmponly").onchange = (e) => mb.querySelector("#cmpbody").classList.toggle("only", e.target.checked);
+      mb.querySelector("#cmpprint").onclick = () => { const w = window.open("", "_blank"); w.document.write(`<title>What changed</title><style>body{font:14px/1.6 Segoe UI,Arial;margin:32px}ins{background:#d6f5dd;text-decoration:none}del{background:#fde0dc;color:#a50e0e}.cmp-ins{background:#eefaf0;border-left:3px solid #1e8e3e;padding-left:8px}.cmp-del{background:#fdf0ee;border-left:3px solid #d93025;padding-left:8px;text-decoration:line-through;color:#a50e0e}</style><h2>${esc(c.old)} → ${esc(c.new)}</h2>${body}`); w.document.close(); w.print(); };
+    } catch (err) { toast(err.message, true); }
+  };
+}
+function noteMenu(m, d) {
+  return [{ label: "Read it", fn: () => previewNote(m, d) },
+    { label: "Copy the text", fn: () => { navigator.clipboard.writeText(d.body); toast("Copied"); } },
+    ...(d.kind === "ai_draft" ? [{ label: "Open on the AI tab", fn: () => (location.hash = `#/matter/${m.id}/ai`) }] : []),
+    "-", { label: "Delete", danger: true, fn: () => delNote(d.id) }];
+}
+function deletedMenu(m, d) {
+  return [{ label: "Put it back", fn: async () => { await api(`/api/documents/${d.id}/restore`, { method: "POST" }); toast("Restored"); route(); } },
+    ...(ME.role === "admin" ? [{ label: "Delete for good", danger: true, fn: async () => { if (confirm("Delete this for good? It can't be recovered.")) { await api(`/api/documents/${d.id}/forever`, { method: "DELETE" }); route(); } } }] : [])];
+}
+window.delDoc = async (id) => { if (confirm("Delete this document? It goes to Deleted items, where it can be put back.")) { try { await api("/api/documents/" + id, { method: "DELETE" }); toast("Moved to Deleted items"); route(); } catch (e) { toast(e.message, true); } } };
+async function patchDoc(id, body, msg = "Saved") { try { await api("/api/documents/" + id, { method: "PATCH", body }); toast(msg); route(); } catch (e) { toast(e.message, true); } }
+function pickFolder(folders, cb) {
+  const b = openModal("Move to a folder", `<div class="pick">${folders.map((f) => `<div data-f="${esc(f)}">${FOLDER_ICON} ${esc(f)}</div>`).join("")}</div>`);
+  b.querySelectorAll("[data-f]").forEach((x) => (x.onclick = () => { closeModal(); cb(x.dataset.f); }));
+}
+async function pickMatter(exclude, cb) {
+  const b = openModal("Move to another matter", `<input id="pmq" placeholder="Client name or matter reference" autocomplete="off"><div class="pick" id="pml"></div>`);
+  const load = async () => {
+    const ms = (await api("/api/matters?q=" + encodeURIComponent(b.querySelector("#pmq").value))).filter((x) => x.id !== exclude).slice(0, 30);
+    b.querySelector("#pml").innerHTML = ms.map((x) => `<div data-id="${x.id}" data-ref="${esc(x.ref)}"><b>${esc(x.client)}</b> · ${esc(x.title)} <span class="muted">${esc(x.ref)}</span></div>`).join("");
+    b.querySelectorAll("[data-id]").forEach((x) => (x.onclick = () => { closeModal(); cb(+x.dataset.id, x.dataset.ref); }));
+  };
+  let t; b.querySelector("#pmq").oninput = () => { clearTimeout(t); t = setTimeout(load, 200); }; load(); b.querySelector("#pmq").focus();
+}
+function newFolder(m) { const f = prompt("Name of the new folder:"); if (f && f.trim()) { TYPES.folders.push(f.trim()); CORR.folder = f.trim(); CORR.deleted = false; renderCorr($("#corr"), m); } }
+async function showVersions(d) {
+  const vs = await api(`/api/documents/${d.id}/versions`);
+  openModal("Earlier versions", `<p class="muted">Each time it's saved from Word, the version before is kept here.</p><div class="pick">${vs.map((v) => `<a href="/api/versions/${v.id}/file">Saved over on ${esc(v.replaced_at.replace("T", " ").slice(0, 16))} by ${esc(v.replaced_by || "")}</a>`).join("")}</div>`);
+}
+async function previewDoc(m, d) {
+  const kind = docKind(d);
+  const url = `/api/documents/${d.id}/file`;
+  if (d.sensitive && !confirm("This is a confidential document. Opening it will be recorded in the activity log. Continue?")) return;
+  let inner;
+  if (kind === "pdf" || kind === "image") inner = `<iframe class="pv" src="${url}"></iframe>`;
+  else if (kind === "audio") inner = `<audio controls style="width:100%" src="${url}"></audio><p class="muted">The transcript is saved as its own document on the matter.</p>`;
+  else { const info = await api("/api/documents/" + d.id); inner = info.text ? `<div class="ai-out pvtext">${esc(info.text)}</div>` : `<p>This kind of file can't be shown here.</p>`; }
+  const b = openModal(d.filename, `${d.summary ? `<div class="notebox small"><b>Summary:</b> ${esc(d.summary.slice(0, 400))}</div>` : ""}${inner}
+    <div class="modal-foot"><button class="secondary" id="pvmenu">More…</button><button id="pvopen">${/\.docx?$/i.test(d.filename) ? "Open in Word" : "Open"}</button></div>`, { wide: true });
+  b.querySelector("#pvopen").onclick = () => openDoc({ ...d, sensitive: 0 });
+  b.querySelector("#pvmenu").onclick = (e) => { const folders = [...new Set([...TYPES.folders, ...m.documents.map((x) => x.category).filter(Boolean)])]; closeModal(); showMenu(e.clientX, e.clientY - 300, docMenu(m, d, folders)); };
+}
+function previewNote(m, d) {
+  openModal(d.filename, `<div class="muted small">${esc(d.uploaded_by)} · ${esc(d.uploaded_at.slice(0, 16).replace("T", " "))}</div><div class="ai-out pvtext">${esc(d.body)}</div>
+    <div class="modal-foot"><button class="secondary" onclick="navigator.clipboard.writeText(${JSON.stringify(d.body).replace(/"/g, "&quot;")});toast('Copied')">Copy</button></div>`, { wide: true });
+}
+
+// ----- create things -----
+function recipientsHtml(m, name = "to", checked = []) {
+  const opts = [{ label: `${m.client.name} (client)`, email: m.client.email }, ...m.cards.map((k) => ({ label: `${k.name}${k.organisation ? ", " + k.organisation : ""} (${k.role})`, email: k.email }))].filter((o) => o.email);
+  return opts.map((o) => `<label class="tick"><input type="checkbox" name="${name}" value="${esc(o.email)}" ${checked.includes(o.email) ? "checked" : ""}> ${esc(o.label)} <span class="muted small">${esc(o.email)}</span></label>`).join("") || `<p class="muted small">No email addresses on this matter yet. Type one below.</p>`;
+}
+function newEmail(m, { to = [], docs = [] } = {}) {
+  const b = openModal("New email", `<form class="form" id="ef">
+    <label>To</label>${recipientsHtml(m, "to", to)}<input name="extra" placeholder="Other addresses, separated by commas">
+    <label>Subject</label><input name="subject" value="${esc(m.title)}">
+    <label>What should it say? <span class="muted">(one line is enough for the AI)</span></label>
+    <div class="row" style="align-items:flex-end"><div style="flex:3"><input name="brief" placeholder="e.g. Ask for the last 6 months of bank statements by Friday"></div><div style="flex:0 0 auto"><button type="button" class="secondary" id="eai">Write it with AI</button></div></div>
+    <label>Email</label><textarea name="body" rows="10"></textarea>
+    <details ${docs.length ? "open" : ""}><summary>Attach documents from this matter</summary><div class="pick tall">${m.documents.slice(0, 80).map((d) => `<label class="tick"><input type="checkbox" name="doc" value="${d.id}" ${docs.includes(d.id) ? "checked" : ""}> ${esc(d.filename)}</label>`).join("")}</div></details>
+    <p class="muted small">Opens in Outlook as a new email, ready to check and send. The matter reference goes in the subject so replies file themselves here.</p>
+    <div class="modal-foot"><span id="espk"></span><button>Open in Outlook</button></div></form>`, { wide: true });
+  const f = b.querySelector("#ef"); b.querySelector("#espk").append(speakButton(f, "Speak"));
+  const collect = () => {
+    const fd = new FormData(f);
+    return { to: [...fd.getAll("to"), ...(fd.get("extra") || "").split(",").map((x) => x.trim()).filter((x) => x.includes("@"))],
+      subject: fd.get("subject"), body: fd.get("body"), brief: fd.get("brief"), document_ids: fd.getAll("doc").map(Number) };
+  };
+  b.querySelector("#eai").onclick = async (e) => {
+    const v = collect(); if (!v.brief.trim() && !v.document_ids.length) return toast("Say in a line what it should say", true);
+    e.target.disabled = true; e.target.textContent = "Writing…";
+    try { const r = await api(`/api/matters/${m.id}/email-ai`, { method: "POST", body: v }); f.subject.value = r.subject; f.body.value = r.body; toast(`Drafted (about £${r.cost_gbp.toFixed(2)}). Check it before sending.`); }
+    catch (err) { toast(err.message, true); }
+    e.target.disabled = false; e.target.textContent = "Write it with AI";
+  };
+  f.onsubmit = async (e) => {
+    e.preventDefault(); const v = collect();
+    try { await downloadPost(`/api/matters/${m.id}/email.eml`, v, (v.subject || "email").replace(/[\\/:*?"<>|]/g, " ").slice(0, 60) + ".eml"); closeModal(); toast("Opening in Outlook. Once sent, it files itself to this matter."); }
+    catch (err) { toast(err.message, true); }
+  };
+}
+function newAIDocument(m, { kind = "", to = "" } = {}) {
+  const b = openModal("New document with AI", `<form class="form" id="af">
+    <p class="muted" style="margin-top:0">Claude reads the file, writes it in the firm's style (from How we work) and saves it here in Drafts for you to check in Word.</p>
+    <div class="row"><div><label>What is it?</label><select name="kind">${DOC_KINDS.map((k) => `<option ${k === kind ? "selected" : ""}>${esc(k)}</option>`).join("")}</select></div>
+      <div><label>Who is it to?</label><select name="to"><option>${esc(to || "the client")}</option>${["the client", ...m.cards.map((k) => `${k.name}${k.organisation ? " (" + k.organisation + ")" : ""}, ${k.role.toLowerCase()}`)].filter((x) => x !== to).map((x) => `<option>${esc(x)}</option>`).join("")}<option>Nobody in particular</option></select></div></div>
+    <label>What should it say or cover?</label><textarea name="what" rows="4" placeholder="e.g. Tell her the appeal is listed for 12 January, what to bring, and that we need her payslips"></textarea>
+    <div class="modal-foot"><span id="aspk"></span><button>Write it in Claude</button></div></form>`, { wide: true });
+  const f = b.querySelector("#af"); b.querySelector("#aspk").append(speakButton(f, "Speak"));
+  f.onsubmit = (e) => {
+    e.preventDefault(); const v = Object.fromEntries(new FormData(f)); closeModal();
+    askAssistant(m.id, `Write a ${v.kind.toLowerCase()}${v.to && v.to !== "Nobody in particular" ? " to " + v.to : ""}. ${v.what}\nRead what you need from the file first. Follow How we work and copy the style of any example of this kind. Save it with write_document, then tell me in two lines what you wrote and anything to check.`);
+  };
+}
+async function letterFromTemplate(m, linkId) {
+  const tpls = await api("/api/templates");
+  if (!tpls.length) return toast("No letter templates yet. The admin adds them in Settings.", true);
+  const b = openModal("Letter from a template", `<form class="form" id="lf"><label>Template</label><select name="t">${tpls.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join("")}</select>
+    <label>To</label><select name="to"><option value="">${esc(m.client.name)} (client)</option>${m.cards.map((k) => `<option value="${k.link_id}" ${k.link_id === linkId ? "selected" : ""}>${esc(k.name)} (${esc(k.role)})</option>`).join("")}</select>
+    <div class="modal-foot"><button>Make the letter</button></div></form>`);
+  b.querySelector("#lf").onsubmit = async (e) => {
+    e.preventDefault(); const v = Object.fromEntries(new FormData(e.target));
+    try { const d = await api(`/api/matters/${m.id}/letter`, { method: "POST", body: { template_id: +v.t, card_link_id: v.to ? +v.to : null } });
+      closeModal(); toast("Letter saved to the matter. Opening it in Word…"); location.href = `/api/documents/${d.id}/file?download=1`; setTimeout(route, 800); }
+    catch (err) { toast(err.message, true); }
+  };
+}
+function newComment(m) {
+  const b = openModal("Comment or file note", `<form class="form" id="nf2"><label>Title</label><input name="title" placeholder="e.g. Phone call with client" required>
+    <label>Note</label><textarea name="body" rows="6" required></textarea>
+    <div class="row"><div><label>Time spent (minutes, optional)</label><input name="minutes" type="number" min="0"></div></div>
+    <div class="modal-foot"><span id="nspk"></span><button>Save</button></div></form>`, { wide: true });
+  const f = b.querySelector("#nf2"); b.querySelector("#nspk").append(speakButton(f, "Speak"));
+  f.onsubmit = async (e) => {
+    e.preventDefault(); const v = Object.fromEntries(new FormData(f));
+    try { await api(`/api/matters/${m.id}/notes`, { method: "POST", body: { title: v.title, body: v.body, kind: "note" } });
+      if (+v.minutes > 0) await api(`/api/matters/${m.id}/time`, { method: "POST", body: { minutes: +v.minutes, description: v.title } });
+      closeModal(); toast("Saved"); route(); } catch (err) { toast(err.message, true); }
+  };
+}
+function quickTime(m) {
+  const b = openModal("Record time", `<form class="form" id="qt"><div class="row"><div><label>Minutes</label><input name="minutes" type="number" min="1" required></div><div><label>Date</label><input name="entry_date" type="date" value="${new Date().toISOString().slice(0, 10)}"></div></div>
+    <label>What did you do?</label><input name="description" required><div class="modal-foot"><span id="tspk"></span><button>Save</button></div></form>`);
+  const f = b.querySelector("#qt"); b.querySelector("#tspk").append(speakButton(f, "Speak"));
+  f.onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(f)); v.minutes = +v.minutes;
+    try { await api(`/api/matters/${m.id}/time`, { method: "POST", body: v }); closeModal(); toast("Time recorded"); route(); } catch (err) { toast(err.message, true); } };
+}
+const tabDocs = tabOverview;
+
+// ---------- tasks & time ----------
+function taskList(ts, showMatter = false) {
+  const t0 = today();
+  return `<table>${ts.map((t) => `<tr><td style="width:28px"><input type="checkbox" ${t.done ? "checked" : ""} onchange="doneTask(${t.id}, this.checked)" style="width:auto"></td>
+    <td ${t.done ? `style="text-decoration:line-through;color:#98a2b3"` : ""}>${esc(t.title)}${showMatter && t.ref ? `<div class="muted"><a href="#/matter/${t.matter_id}/work">${esc(t.client)} · ${esc(t.matter_title)}</a></div>` : ""}</td>
+    <td class="${!t.done && t.due_date && t.due_date < t0 ? "owed" : ""}">${ukDate(t.due_date)}</td><td class="muted">${esc(t.assigned_to || "")}</td>
+    <td class="right"><button class="link" onclick="delTask(${t.id})">remove</button></td></tr>`).join("")}</table>`;
+}
+window.doneTask = async (id, v) => { await api("/api/tasks/" + id, { method: "PATCH", body: { done: v ? 1 : 0 } }); route(); };
+window.delTask = async (id) => { await api("/api/tasks/" + id, { method: "DELETE" }); route(); };
+
+function timerLabel(mid) {
+  const t = JSON.parse(localStorage.getItem("cbTimer") || "null");
+  if (!t) return "⏱ Start timer";
+  const mins = Math.max(1, Math.round((Date.now() - t.start) / 60000));
+  return t.mid === mid ? `⏹ Stop timer (${mins} min)` : `⏱ Timer running on another matter`;
+}
+async function toggleTimer(m) {
+  const t = JSON.parse(localStorage.getItem("cbTimer") || "null");
+  if (!t) { localStorage.setItem("cbTimer", JSON.stringify({ mid: m.id, start: Date.now() })); toast("Timer started"); return route(); }
+  if (t.mid !== m.id) { location.hash = `#/matter/${t.mid}`; return; }
+  const mins = Math.max(1, Math.round((Date.now() - t.start) / 60000));
+  const what = prompt(`${mins} minutes. What did you do?`, "");
+  if (what === null) return;
+  await api(`/api/matters/${m.id}/time`, { method: "POST", body: { minutes: mins, description: what || "Work on file" } });
+  localStorage.removeItem("cbTimer"); toast(`Recorded ${mins} minutes`); route();
+}
+setInterval(() => { const b = $("#timer"); if (b && location.hash.startsWith("#/matter/")) b.textContent = timerLabel(+location.hash.split("/")[2]); }, 30000);
+
+async function tabWork(el, m) {
+  const ppl = await api("/api/people");
+  const unbilled = m.time.filter((t) => !t.invoice_id);
+  const val = unbilled.reduce((a, t) => a + Math.round((t.minutes / 60) * t.rate_pence), 0);
+  el.innerHTML = `<div class="card"><h3>Tasks</h3>${m.tasks.length ? taskList(m.tasks) : `<p class="muted">No tasks yet.</p>`}
+    <form id="tf" class="row" style="margin-top:10px"><div style="flex:3"><label>New task</label><input name="title" required placeholder="e.g. Chase client for bank statements"></div>
+    <div><label>Due</label><input type="date" name="due_date"></div><div><label>Who</label><select name="assigned_to">${ppl.map((p) => `<option ${p === ME.name ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></div>
+    <div style="flex:0"><button>Add</button></div></form></div>
+  <div class="card"><h3>Court deadlines</h3><p class="muted">Enter the hearing date and Vellum adds the usual deadlines as tasks (${m.area === "family" ? "from the family bundle rules, PD27A" : "reminders to check the tribunal's directions"}). Weekends are skipped; bank holidays aren't yet, so check dates near them.</p>
+    <form id="hf" class="row"><div><label>Hearing date</label><input type="date" name="hearing_date" required></div><div style="flex:0"><button>Add deadlines</button></div></form></div>
+  <div class="card" style="display:flex;gap:16px;align-items:center;flex-wrap:wrap"><div class="grow"><h3 style="margin:0">Forgot to record time?</h3><p class="muted" style="margin:4px 0 0">Vellum can look at everything on the file and suggest the time in 6-minute units.</p></div><button id="tff">Work out time from the file</button></div>
+  <div class="card"><h3>Time recorded</h3><p>Not yet billed: <b>${Math.floor(unbilled.reduce((a, t) => a + t.minutes, 0) / 60)}h ${unbilled.reduce((a, t) => a + t.minutes, 0) % 60}m</b> worth <b>${money(val)}</b>. Use the ⏱ timer at the top, or add time here.</p>${unbilled.some((t) => !t.rate_pence) ? `<p class="warn">Some time has no hourly rate yet. Ask the admin to set the standard rate in Settings; it's applied when you invoice.</p>` : ""}
+    <form id="wf" class="row"><div><label>Minutes</label><input name="minutes" type="number" min="1" required></div><div style="flex:3"><label>What did you do?</label><input name="description" required placeholder="e.g. Call with client re witness statement"></div>
+    <div><label>Date</label><input name="entry_date" type="date" value="${today()}"></div><div style="flex:0"><button>Add</button></div></form>
+    <table style="margin-top:10px"><tr><th>Date</th><th>Who</th><th>What</th><th class="num">Time</th><th class="num">Value</th><th></th></tr>
+    ${m.time.map((t) => `<tr><td>${ukDate(t.entry_date)}</td><td>${esc(t.user_name)}</td><td>${esc(t.description)}</td><td class="num">${t.minutes}m</td><td class="num">${money(Math.round((t.minutes / 60) * t.rate_pence))}</td>
+      <td>${t.invoice_id ? `<span class="pill">Billed</span>` : `<button class="link" onclick="delTime(${t.id})">remove</button>`}</td></tr>`).join("")}</table></div>`;
+  $("#tff").onclick = () => timeFromFile(m);
+  $("#tf").onsubmit = async (e) => { e.preventDefault(); await api(`/api/matters/${m.id}/tasks`, { method: "POST", body: Object.fromEntries(new FormData(e.target)) }); route(); };
+  $("#hf").onsubmit = async (e) => { e.preventDefault(); const r = await api(`/api/matters/${m.id}/deadlines`, { method: "POST", body: Object.fromEntries(new FormData(e.target)) }); toast(`Added ${r.length} deadlines`); route(); };
+  $("#wf").onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(e.target)); v.minutes = +v.minutes; await api(`/api/matters/${m.id}/time`, { method: "POST", body: v }); route(); };
+}
+window.delTime = async (id) => { try { await api("/api/time/" + id, { method: "DELETE" }); route(); } catch (e) { toast(e.message, true); } };
+
+window.toggleSens = async (id, v) => { await api("/api/documents/" + id, { method: "PATCH", body: { sensitive: v } }); route(); };
+window.delDoc = async (id) => { if (confirm("Delete this document permanently?")) { try { await api("/api/documents/" + id, { method: "DELETE" }); route(); } catch (e) { toast(e.message, true); } } };
+window.quickAI = (mid, did, task) => { sessionStorage.setItem("aiPreset", JSON.stringify({ did, task })); location.hash = `#/matter/${mid}/ai`; };
+
+// Client funds · Office & bills · Time & fees · Financial summary
+const CLIENT_ACTIONS = [
+  ["client_receipt", "New receipt", "Money received to hold for the client, e.g. money on account or for counsel's fees. Goes into the client account."],
+  ["client_payment", "New payment", "Pay money out of client account, e.g. counsel, court fee or a refund. Only up to what we hold for this client."],
+  ["transfer", "Client to office transfer", "Take money from client account to pay our bill. Only after the bill has been sent to the client."],
+  ["client_to_client", "General transfer", "Move client money to another client's matter. Only with clear instructions; say why."],
+  ["request", "Request client funds", "Make a letter asking the client to pay money on account. Saved to Documents."],
+];
+const OFFICE_ACTIONS = [
+  ["office_receipt", "Client paid our bill", "The client paid a bill straight into the office account."],
+  ["office_payment", "Office payment for this matter", "We paid something for this matter from the office account, e.g. a fee before billing it."],
+];
+let MONEY_SUB = "client";
+function txRows(list, showBank) {
+  let bal = 0;
+  return list.map((t) => {
+    bal += t.amount_pence;
+    const rev = t.kind === "reversal";
+    return `<tr><td>${ukDate(t.tx_date)}</td>${showBank ? `<td>${esc(t.bank_name || "")}</td>` : ""}<td class="muted">${esc(t.reference || "")}</td>
+      <td>${esc(t.description || "")}${t.payee ? ` <span class="muted">· ${esc(t.payee)}</span>` : ""}${t.method ? ` <span class="pill">${esc(t.method)}</span>` : ""}${rev ? ` <span class="pill">Correction</span>` : ""}</td>
+      <td class="num wd">${t.amount_pence < 0 ? money(-t.amount_pence) : ""}</td><td class="num dep">${t.amount_pence > 0 ? money(t.amount_pence) : ""}</td><td class="num"><b>${money(bal)}</b></td>
+      <td class="right">${rev ? "" : `<button class="link" onclick="reverseTx(${t.id})">correct</button>`}</td></tr>`;
+  }).join("");
+}
+function ledgerTable(list, showBank, empty) {
+  return list.length ? `<table class="ledger"><tr><th>Date</th>${showBank ? "<th>Bank</th>" : ""}<th>Txn no.</th><th>Description</th><th class="num">Withdrawal</th><th class="num">Deposit</th><th class="num">Balance</th><th></th></tr>${txRows(list, showBank)}</table>`
+    : `<p class="muted" style="padding:16px 20px;margin:0">${empty}</p>`;
+}
+function tabAccounts(el, m) {
+  const unpaidBills = m.invoices.filter((i) => i.unpaid > 0);
+  const clientTx = m.transactions.filter((t) => t.account === "client"), officeTx = m.transactions.filter((t) => t.account === "office");
+  const unbilled = m.time.filter((t) => !t.invoice_id);
+  const reqTotal = (m.funds_requests || []).reduce((a, r) => a + r.amount_pence, 0);
+  const SUBS = [["client", "Client funds"], ["office", "Office & bills"], ["time", "Time & fees"], ["summary", "Financial summary"]];
+  const stats = `<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(170px,1fr))">
+    <div class="card statcard"><span class="muted">Client money held</span><span class="stat">${money(m.client_money)}</span></div>
+    <div class="card statcard"><span class="muted">Billed</span><span class="stat">${money(m.billed)}</span></div>
+    <div class="card statcard"><span class="muted">Outstanding</span><span class="stat ${m.owed > 0 ? "owed" : "paid"}">${money(m.owed)}</span></div>
+    <div class="card statcard"><span class="muted">Unbilled time</span><span class="stat">${money(m.wip || 0)}</span></div></div>`;
+  const banksFor = (kind) => m.banks.filter((b) => b.kind === kind);
+  const bankSel = (kind) => banksFor(kind).length > 1 ? `<div><label>Bank account</label><select name="bank_id">${banksFor(kind).map((b) => `<option value="${b.id}">${esc(b.name)}</option>`).join("")}</select></div>` : "";
+  const methodSel = `<div><label>How</label><select name="method">${(TYPES?.methods || ["Bank transfer", "Cash", "Card", "Cheque", "Other"]).map((x) => `<option>${esc(x)}</option>`).join("")}</select></div>`;
+  const moneyForm = (k, kind) => `<form id="mf" data-kind="${k}">
+      <div class="row"><div><label>Amount £</label><input name="amount" type="number" step="0.01" min="0.01" required></div>
+      <div><label>Date</label><input name="tx_date" type="date" value="${today()}" max="${today()}" required></div>
+      ${k === "client_to_client" ? "" : methodSel}${bankSel(kind)}
+      <div><label>Txn no. / reference</label><input name="reference" placeholder="e.g. bank ref, receipt no."></div></div>
+      ${["transfer", "office_receipt"].includes(k) ? `<div class="row"><div><label>Which bill?</label><select name="invoice_id" ${k === "transfer" ? "required" : ""}><option value="">${k === "transfer" ? "Choose the bill…" : "Not for a particular bill"}</option>${unpaidBills.map((i) => `<option value="${i.id}">Bill ${esc(i.number)}: ${money(i.unpaid)} unpaid</option>`).join("")}</select></div></div>` : ""}
+      ${k === "client_to_client" ? `<div class="row"><div><label>Move to which matter?</label><select name="to_matter_id" id="tomatter" required><option value="">Loading…</option></select></div></div>` : ""}
+      <div class="row">${["client_receipt", "office_receipt"].includes(k) ? `<div><label>Received from</label><input name="payee" placeholder="e.g. the client, a relative"></div>` : ["client_payment", "office_payment"].includes(k) ? `<div><label>Paid to</label><input name="payee" placeholder="e.g. Counsel, HMCTS"></div>` : ""}
+      <div style="flex:2"><label>Description</label><input name="description" ${k === "client_to_client" ? "required" : ""} placeholder="${k === "client_to_client" ? "Why is this money moving? (kept on record)" : "e.g. Money on account"}"></div>
+      <div style="flex:0"><button>Save</button></div></div></form>`;
+  const actionCard = (actions, kind) => `<div class="card"><div class="subtabs" id="acts">${actions.map(([k, l]) => `<button type="button" data-k="${k}">${l}</button>`).join("")}</div><div id="actbody"><p class="muted" style="margin:0">Choose what happened.</p></div></div>`;
+  let body = "";
+  if (MONEY_SUB === "client") {
+    body = `${m.banks_ready ? actionCard(CLIENT_ACTIONS, "client") : `<div class="warn">The firm's bank accounts aren't set up yet, so money can't be recorded. The admin adds them on the <a href="#/accounts">Accounts</a> page.</div>`}
+      <h2>Client ledger</h2><div class="card flush">${ledgerTable(clientTx, m.banks.filter((b) => b.kind === "client").length > 1, "No client money yet.")}</div>
+      ${(m.funds_requests || []).length ? `<h2>Requests for funds</h2><div class="card flush"><table><tr><th>Date</th><th>Request</th><th>For</th><th class="num">Amount</th></tr>${m.funds_requests.map((r) => `<tr><td>${ukDate(r.created_at.slice(0, 10))}</td><td><a href="#/doc/${r.document_id}">Letter</a></td><td>${esc(r.reason || "")}${r.due_date ? ` <span class="muted">by ${ukDate(r.due_date)}</span>` : ""}</td><td class="num">${money(r.amount_pence)}</td></tr>`).join("")}</table></div>` : ""}
+      <p class="muted">Nothing is ever deleted. "correct" reverses a mistake, and both entries stay on record (SRA Accounts Rules).</p>`;
+  } else if (MONEY_SUB === "office") {
+    body = `${m.banks_ready ? actionCard(OFFICE_ACTIONS, "office") : ""}
+      <div class="card"><h3>New bill</h3><form id="if">
+      <label style="display:flex;gap:8px;font-weight:500"><input type="checkbox" name="include_time" checked> Bill all unbilled time (${money(m.wip || 0)})</label>
+      <div class="row"><div><label>Fixed fee £ (optional)</label><input name="fixed_fee" type="number" step="0.01" min="0"></div><div style="flex:2"><label>Fixed fee description</label><input name="fixed_description" placeholder="e.g. Agreed fee for spouse visa application"></div></div>
+      <div class="row"><div style="flex:2"><label>Disbursement (optional)</label><input name="disb_desc" placeholder="e.g. Tribunal fee, translation"></div><div><label>Amount £</label><input name="disb_amount" type="number" step="0.01" min="0"></div></div>
+      <label style="display:flex;gap:8px;font-weight:500;margin-top:12px"><input type="checkbox" name="vat" checked> Add VAT at 20% on fees</label>
+      <p style="margin-bottom:0"><button>Create bill</button> <span class="muted">Saved as a PDF in Documents.</span></p></form></div>
+      <h2>Bills</h2><div class="card flush">${m.invoices.length ? `<table><tr><th>Bill</th><th>Date</th><th class="num">Fees</th><th class="num">VAT</th><th class="num">Disbursements</th><th class="num">Total</th><th class="num">Outstanding</th></tr>
+        ${m.invoices.map((i) => `<tr><td>${i.document_id ? `<a href="#/doc/${i.document_id}">${esc(i.number)}</a>` : esc(i.number)}</td><td>${ukDate(i.issue_date)}</td><td class="num">${money(i.net_pence)}</td><td class="num">${money(i.vat_pence)}</td><td class="num">${money(i.disb_pence)}</td><td class="num"><b>${money(i.net_pence + i.vat_pence + i.disb_pence)}</b></td><td class="num ${i.unpaid > 0 ? "owed" : "paid"}">${i.unpaid > 0 ? money(i.unpaid) : "Paid"}</td></tr>`).join("")}</table>` : `<p class="muted" style="padding:16px 20px;margin:0">No bills yet.</p>`}</div>
+      <h2>Office ledger (this matter)</h2><div class="card flush">${ledgerTable(officeTx, false, "Nothing yet.")}</div>`;
+  } else if (MONEY_SUB === "time") {
+    const byPerson = {};
+    unbilled.forEach((t) => { const p = byPerson[t.user_name] ||= { mins: 0, val: 0 }; p.mins += t.minutes; p.val += Math.round((t.minutes / 60) * t.rate_pence); });
+    body = `<div class="card flush">${m.time.length ? `<table><tr><th>Date</th><th>Who</th><th>Work done</th><th class="num">Time</th><th class="num">Rate</th><th class="num">Value</th><th></th></tr>
+      ${m.time.map((t) => `<tr><td>${ukDate(t.entry_date)}</td><td>${esc(t.user_name)}</td><td>${esc(t.description)}</td><td class="num">${Math.floor(t.minutes / 60)}h ${String(t.minutes % 60).padStart(2, "0")}m</td><td class="num">${money(t.rate_pence)}/h</td><td class="num">${money(Math.round((t.minutes / 60) * t.rate_pence))}</td><td>${t.invoice_id ? `<span class="pill good">Billed</span>` : `<span class="pill">Unbilled</span>`}</td></tr>`).join("")}</table>` : `<p class="muted" style="padding:16px 20px;margin:0">No time recorded yet. Use Start timer at the top, or the Tasks &amp; time tab.</p>`}</div>
+      ${Object.keys(byPerson).length ? `<h2>Unbilled, by person</h2><div class="card flush"><table><tr><th>Who</th><th class="num">Time</th><th class="num">Value (before VAT)</th></tr>${Object.entries(byPerson).map(([p, v]) => `<tr><td>${esc(p)}</td><td class="num">${Math.floor(v.mins / 60)}h ${String(v.mins % 60).padStart(2, "0")}m</td><td class="num">${money(v.val)}</td></tr>`).join("")}</table></div>` : ""}`;
+  } else {
+    const vat = m.invoices.reduce((a, i) => a + i.vat_pence, 0), disb = m.invoices.reduce((a, i) => a + i.disb_pence, 0), fees = m.invoices.reduce((a, i) => a + i.net_pence, 0);
+    const rows = [["Fees billed (before VAT)", fees], ["VAT billed", vat], ["Disbursements billed", disb], ["Total billed", m.billed, 1], ["Paid", m.paid], ["Outstanding", m.owed, 1, m.owed > 0 ? "owed" : "paid"],
+      ["Client money held now", m.client_money, 1], ["Funds requested from client", reqTotal], ["Unbilled time", m.wip || 0]];
+    body = `<div class="card flush"><table>${rows.map(([l, v, b, c]) => `<tr><td>${b ? `<b>${l}</b>` : l}</td><td class="num ${c || ""}">${b ? `<b>${money(v)}</b>` : money(v)}</td></tr>`).join("")}</table></div>`;
+  }
+  el.innerHTML = `${stats}<div class="subtabs" id="msubs">${SUBS.map(([k, l]) => `<button type="button" class="${k === MONEY_SUB ? "on" : ""}" data-s="${k}">${l}</button>`).join("")}</div>${body}`;
+  el.querySelectorAll("#msubs button").forEach((b) => (b.onclick = () => { MONEY_SUB = b.dataset.s; tabAccounts(el, m); }));
+  const acts = $("#acts");
+  if (acts) acts.querySelectorAll("button").forEach((b) => (b.onclick = async () => {
+    acts.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+    const k = b.dataset.k, all = [...CLIENT_ACTIONS, ...OFFICE_ACTIONS], help = all.find((x) => x[0] === k)[2];
+    if (k === "request") {
+      $("#actbody").innerHTML = `<p class="muted" style="margin-top:0">${help}</p><form id="rf"><div class="row"><div><label>Amount £</label><input name="amount" type="number" step="0.01" min="0.01" required></div>
+        <div style="flex:2"><label>What it's for</label><input name="reason" placeholder="e.g. the tribunal hearing and counsel's fee"></div><div><label>Pay by</label><input name="due_date" type="date"></div><div style="flex:0"><button>Make the letter</button></div></div></form>`;
+      $("#rf").onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(e.target)); v.amount = +v.amount;
+        try { const r = await api(`/api/matters/${m.id}/funds-request`, { method: "POST", body: v }); toast(`Request ${r.number} saved to Documents`); location.hash = `#/doc/${r.document_id}`; } catch (err) { toast(err.message, true); } };
+      return;
+    }
+    TYPES = TYPES || await api("/api/matter-types");
+    $("#actbody").innerHTML = `<p class="muted" style="margin-top:0">${help}</p>` + moneyForm(k, OFFICE_ACTIONS.some((x) => x[0] === k) ? "office" : "client");
+    if (k === "client_to_client") {
+      const ms = (await api("/api/matters")).filter((x) => x.id !== m.id);
+      $("#tomatter").innerHTML = `<option value="">Choose the matter…</option>` + ms.map((x) => `<option value="${x.id}">${esc(x.ref)} · ${esc(x.client)} · ${esc(x.title)}</option>`).join("");
+    }
+    const sb = speakButton($("#mf"), "Speak it"); sb.style.marginTop = "12px"; $("#mf").append(sb);
+    $("#mf").onsubmit = async (e) => {
+      e.preventDefault();
+      const v = Object.fromEntries(new FormData(e.target)); v.kind = k; v.amount = +v.amount;
+      ["invoice_id", "bank_id", "to_matter_id"].forEach((x) => (v[x] = v[x] ? +v[x] : null));
+      try { await api(`/api/matters/${m.id}/money`, { method: "POST", body: v }); toast("Saved"); route(); } catch (err) { toast(err.message, true); }
+    };
+  }));
+  const inf = $("#if");
+  if (inf) inf.onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const body = { include_time: f.include_time.checked, vat: f.vat.checked, fixed_fee: +f.fixed_fee.value || 0, fixed_description: f.fixed_description.value,
+      disbursements: +f.disb_amount.value ? [{ description: f.disb_desc.value || "Disbursement", amount: +f.disb_amount.value }] : [] };
+    try { const r = await api(`/api/matters/${m.id}/invoices`, { method: "POST", body }); toast(`Bill ${r.number} created: £${r.total.toFixed(2)}`); location.hash = `#/doc/${r.document_id}`; }
+    catch (err) { toast(err.message, true); }
+  };
+}
+window.reverseTx = async (id) => {
+  const why = prompt("Why does this entry need correcting? (This is kept on record.)");
+  if (!why) return;
+  try { await api(`/api/transactions/${id}/reverse`, { method: "POST", body: { reason: why } }); toast("Corrected"); route(); } catch (e) { toast(e.message, true); }
+};
+
+// ---------- firm accounts ----------
+// ---------- Xero: the accounts go across by themselves ----------
+async function xeroCard(box) {
+  const x = await api("/api/xero");
+  const step = (n, done, title, body) => `<div class="xstep ${done ? "done" : ""}"><span class="n">${done ? "✓" : n}</span><div class="grow"><b>${title}</b>${body ? `<div>${body}</div>` : ""}</div></div>`;
+  let mapping = "";
+  if (x.connected) {
+    let acc = [];
+    try { acc = await api("/api/xero/accounts"); } catch (e) { mapping = `<div class="warnbox">${esc(e.message)}</div>`; }
+    if (acc.length) {
+      const banks = acc.filter((a) => a.bank), other = acc.filter((a) => !a.bank);
+      const sel = (k, list, label, hint) => `<div><label>${label}</label><select name="${k}"><option value="">Choose…</option>${list.map((a) => { const v = a.code || a.id; return `<option value="${esc(v)}" ${x.mapping[k] === v ? "selected" : ""}>${esc(a.code ? a.code + " · " : "")}${esc(a.name)}</option>`; }).join("")}</select>${hint ? `<div class="muted small">${hint}</div>` : ""}</div>`;
+      mapping = `<form id="xmap" class="form"><div class="row">${sel("xero_code_client_bank", banks, "Client bank account in Xero")}${sel("xero_code_office_bank", banks, "Office bank account in Xero")}</div>
+        <div class="row">${sel("xero_code_client_liability", other, "Client money held (liability)", "Where client account money is coded")}${sel("xero_code_fees", other, "Fees (sales)", "Bills: professional charges")}</div>
+        <div class="row">${sel("xero_code_disb", other, "Disbursements", "Bills: disbursements, no VAT")}${sel("xero_code_office_spend", other, "Office payments for matters", "e.g. court fees, counsel")}</div>
+        <div class="row"><div><label>Send entries from</label><input type="date" name="xero_since" value="${esc(x.since || "")}"><div class="muted small">Older entries are left alone, so nothing goes in twice.</div></div></div>
+        <div class="modal-foot"><button>Save</button></div></form>`;
+    }
+  }
+  const c = x.counts || {};
+  box.innerHTML = `<h3>Xero</h3><p class="muted">Keep entering money here as usual. Vellum sends every bill, receipt and payment to Xero every 5 minutes, so the Barclays bank feed in Xero finds a match for each line.</p>
+    ${step(1, x.configured, "Create the Xero app (once)", x.configured ? "" : `Go to <a href="https://developer.xero.com/app/manage" target="_blank" rel="noopener">developer.xero.com</a> › New app › <b>Web app</b>. Name it "Vellum", company URL https://sonylaw.com, and for the redirect URI paste:<br><input readonly value="${esc(x.redirect_uri)}" onclick="this.select()">Then paste its client id and secret here:
+      <form id="xapp" class="row" style="margin-top:8px;align-items:flex-end"><div><label>Client id</label><input name="client_id" required></div><div><label>Client secret</label><input name="client_secret" type="password" required></div><div style="flex:0"><button>Save</button></div></form>`)}
+    ${step(2, x.connected, x.connected ? `Connected to ${esc(x.org)}` : "Connect to the firm's Xero", x.configured && !x.connected ? `<button id="xconn">Connect to Xero</button>` : x.connected ? `<button class="link" id="xdisc">Disconnect</button>` : "")}
+    ${step(3, x.mapped, "Match the accounts", x.connected ? mapping : "")}
+    ${x.connected && x.mapped ? `<div class="row" style="align-items:center;margin-top:10px"><div class="grow muted">${c.sent || 0} sent${c.failed ? `, <span class="owed">${c.failed} need attention</span>` : ""}${c.manual ? `, ${c.manual} to do by hand in Xero` : ""}. ${x.last ? "Last checked " + esc(x.last) + "." : ""}</div><div style="flex:0"><button class="secondary" id="xsync">Send now</button></div></div>
+      ${x.problems.length ? `<table style="margin-top:8px"><tr><th>Entry</th><th>What happened</th><th></th></tr>${x.problems.map((p) => `<tr><td>${p.kind === "invoice" ? "Bill" : "Entry"} ${p.local_id}</td><td class="${p.status === "failed" ? "owed" : ""}">${esc(p.error || "")}</td><td>${p.status === "failed" ? `<button class="link" onclick="xeroRetry('${p.kind}',${p.local_id})">Try again</button>` : ""}</td></tr>`).join("")}</table>` : ""}` : ""}`;
+  if ($("#xapp", box)) $("#xapp", box).onsubmit = async (e) => { e.preventDefault(); try { await api("/api/xero/app", { method: "POST", body: Object.fromEntries(new FormData(e.target)) }); xeroCard(box); } catch (err) { toast(err.message, true); } };
+  if ($("#xconn", box)) $("#xconn", box).onclick = async () => { const r = await api("/api/xero/connect"); location.href = r.url; };
+  if ($("#xdisc", box)) $("#xdisc", box).onclick = async () => { if (confirm("Stop sending entries to Xero?")) { await api("/api/xero/disconnect", { method: "POST" }); xeroCard(box); } };
+  if ($("#xmap", box)) $("#xmap", box).onsubmit = async (e) => { e.preventDefault(); await api("/api/xero/mapping", { method: "POST", body: Object.fromEntries(new FormData(e.target)) }); toast("Saved"); xeroCard(box); };
+  if ($("#xsync", box)) $("#xsync", box).onclick = async () => { try { const r = await api("/api/xero/sync", { method: "POST" }); toast(`Sent ${r.sent}${r.failed ? `, ${r.failed} need attention` : ""}`); xeroCard(box); } catch (e) { toast(e.message, true); } };
+}
+window.xeroRetry = async (k, id) => { try { await api(`/api/xero/retry/${k}/${id}`, { method: "POST" }); viewAccounts(); } catch (e) { toast(e.message, true); } };
+
+async function viewAccounts() {
+  const a = await api("/api/accounts");
+  const admin = ME.role === "admin";
+  app.innerHTML = `<h1>Accounts</h1><p class="sub">Client and office bank accounts, following the SRA Accounts Rules. Your accountant should check the set-up and the first reconciliations.</p>
+  ${a.due.length ? `<div class="warn"><b>Reconciliation due.</b> ${a.due.map((d) => `${esc(d.bank)}: ${d.last ? "last signed off " + ukDate(d.last) : "never reconciled"}`).join("; ")}. Client accounts must be reconciled at least every 5 weeks and signed off (rule 8.3).</div>` : ""}
+  <div class="grid">${a.banks.map((b) => `<div class="card"><div class="muted">${b.kind === "client" ? "Client account" : "Office account"}${b.account_no ? " · ending " + esc(b.account_no) : ""}</div><h3>${esc(b.name)}</h3><div class="stat">${money(b.balance)}</div>
+    <div class="muted">Cash book balance. ${b.last_rec ? `Last reconciled to ${ukDate(b.last_rec.statement_date)}${b.last_rec.signed_off_by ? ", signed off by " + esc(b.last_rec.signed_off_by) : " (not signed off)"}` : "Not reconciled yet."}</div></div>`).join("") || `<div class="card"><p>No bank accounts yet.</p></div>`}</div>
+  ${admin ? `<details class="card"><summary><b>Add a bank account</b></summary><form id="bf" class="row" style="margin-top:10px" data-nomic>
+    <div><label>Name</label><input name="name" required placeholder="e.g. Barclays client account"></div><div><label>Type</label><select name="kind"><option value="client">Client account</option><option value="office">Office account</option></select></div>
+    <div><label>Last 4 digits of account no.</label><input name="account_no" maxlength="4"></div><div><label>Office account opening balance £</label><input name="opening" type="number" step="0.01" value="0"></div>
+    <div style="flex:0"><button>Add</button></div></form><p class="muted">Client account balances are brought in per client (through the import from your old system or "Money received to hold for the client"), so they add up to the bank balance.</p></details>` : ""}
+  ${a.banks.length ? `<div class="card"><h3>Reconcile</h3><p class="muted">Get the bank statement, then enter its closing balance. Vellum checks it against the cash book and, for the client account, the total of all client ledgers.</p>
+    <form id="rf" class="row" data-nomic><div><label>Account</label><select name="bank_id">${a.banks.map((b) => `<option value="${b.id}">${esc(b.name)}</option>`).join("")}</select></div>
+    <div><label>Statement date</label><input type="date" name="statement_date" value="${today()}" required></div><div><label>Statement balance £</label><input name="statement_balance" type="number" step="0.01" required></div>
+    <div style="flex:2"><label>Explanation of any difference</label><input name="explanation" placeholder="e.g. cheque 123 not yet cleared"></div><div style="flex:0"><button>Check</button></div></form></div>` : ""}
+  <div class="card"><h3>Reconciliations</h3><table><tr><th>Account</th><th>Statement date</th><th class="num">Bank</th><th class="num">Cash book</th><th class="num">Client ledgers</th><th>Result</th><th>Signed off</th></tr>
+    ${a.reconciliations.map((r) => `<tr><td>${esc(r.bank)}</td><td>${ukDate(r.statement_date)}</td><td class="num">${money(r.statement_pence)}</td><td class="num">${money(r.cashbook_pence)}</td><td class="num">${r.ledgers_pence === null ? "n/a" : money(r.ledgers_pence)}</td>
+      <td class="${r.difference_pence ? "owed" : "paid"}">${r.difference_pence ? "Doesn't balance" : "Balances"}${r.explanation ? `<div class="muted">${esc(r.explanation)}</div>` : ""}</td>
+      <td>${r.signed_off_by ? esc(r.signed_off_by) : admin ? `<button class="secondary" onclick="signOff(${r.id})">Sign off</button>` : "Waiting"}</td></tr>`).join("")}</table></div>
+  <div class="card"><h3>Client money held, by client</h3><table><tr><th>Client</th><th>Matter</th><th class="num">Held</th></tr>
+    ${a.ledgers.map((l) => `<tr class="click" onclick="location.hash='#/matter/${l.id}/accounts'"><td>${esc(l.name)}</td><td>${esc(l.ref)} ${esc(l.title)}</td><td class="num ${l.balance < 0 ? "owed" : ""}">${money(l.balance)}${l.balance < 0 ? " OVERDRAWN" : ""}</td></tr>`).join("")}
+    <tr><td colspan="2"><b>Total</b></td><td class="num"><b>${money(a.ledgers.reduce((x, l) => x + l.balance, 0))}</b></td></tr></table></div>
+  <div class="card"><h3>All bills</h3><table><tr><th>Bill</th><th>Date</th><th>Client</th><th class="num">Total</th><th class="num">Unpaid</th></tr>
+    ${a.bills.map((i) => `<tr><td>${i.document_id ? `<a href="#/doc/${i.document_id}">${esc(i.number)}</a>` : esc(i.number)}</td><td>${ukDate(i.issue_date)}</td><td>${esc(i.client)} <span class="muted">${esc(i.ref)}</span></td><td class="num">${money(i.net_pence + i.vat_pence + i.disb_pence)}</td><td class="num ${i.unpaid > 0 ? "owed" : "paid"}">${i.unpaid > 0 ? money(i.unpaid) : "Paid"}</td></tr>`).join("")}</table></div>
+  ${a.banks.map((b) => `<details class="card"><summary><b>Cash book: ${esc(b.name)}</b></summary><table><tr><th>Date</th><th>Client</th><th>Details</th><th class="num">Amount</th></tr>
+    ${b.transactions.map((t) => `<tr><td>${ukDate(t.tx_date)}</td><td>${esc(t.client || "")} <span class="muted">${esc(t.ref || "")}</span></td><td>${esc(t.description)}</td><td class="num">${money(t.amount_pence)}</td></tr>`).join("")}</table></details>`).join("")}
+  ${admin ? `<div class="card" id="xerocard"></div><p><a class="btn secondary" href="/api/accounts/export">Download cash book for the accountant (CSV)</a></p>` : ""}`;
+  if ($("#xerocard")) xeroCard($("#xerocard"));
+  const xq = new URLSearchParams(location.hash.split("?")[1] || "").get("xero");
+  if (xq) toast(xq === "connected" ? "Xero connected. Now match the accounts." : xq === "cancelled" ? "Xero wasn't connected" : xq, xq !== "connected");
+  if ($("#bf")) $("#bf").onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(e.target)); v.opening = +v.opening || 0; await api("/api/accounts/banks", { method: "POST", body: v }); viewAccounts(); };
+  if ($("#rf")) $("#rf").onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(e.target)); v.bank_id = +v.bank_id; v.statement_balance = +v.statement_balance;
+    const r = await api("/api/accounts/reconcile", { method: "POST", body: v }); toast(r.difference_pence ? "Doesn't balance yet. See the figures below." : "It balances. An admin can now sign it off.", !!r.difference_pence); viewAccounts(); };
+}
+window.signOff = async (id) => { try { await api(`/api/accounts/reconciliations/${id}/signoff`, { method: "POST" }); toast("Signed off"); viewAccounts(); } catch (e) { toast(e.message, true); } };
+
+async function tabBundles(el, m) {
+  const p = await api("/api/bundle-presets");
+  el.innerHTML = `<div class="card"><h3>Start a new bundle</h3><form id="bf" class="row" data-nomic>
+    <div style="flex:2"><label>Name</label><input name="name" required value="Hearing bundle"></div>
+    <div style="flex:2"><label>Which court?</label><select name="preset">${Object.entries(p).map(([k, v]) => `<option value="${k}" ${(m.area === "family") === (k === "family") ? "selected" : ""}>${esc(v.label)}</option>`).join("")}</select></div>
+    <div><label>Hearing date</label><input name="hearing_date" type="date"></div><div style="flex:0"><button>Create</button></div></form></div>
+  <div class="card"><table><tr><th>Bundle</th><th>Rules</th><th>Hearing</th></tr>
+  ${m.bundles.map((b) => `<tr class="click" onclick="location.hash='#/bundle/${b.id}'"><td>${esc(b.name)}</td><td>${esc(p[b.preset].label)}</td><td>${ukDate(b.hearing_date)}</td></tr>`).join("")}</table>
+  ${m.bundles.length ? "" : `<p class="muted">No bundles yet.</p>`}</div>`;
+  $("#bf").onsubmit = async (e) => {
+    e.preventDefault();
+    const v = Object.fromEntries(new FormData(e.target)); v.hearing_date = v.hearing_date || null;
+    const r = await api(`/api/matters/${m.id}/bundles`, { method: "POST", body: v }); location.hash = "#/bundle/" + r.id;
+  };
+}
+
+// ---------- AI ----------
+const AI_TASKS = [
+  ["matter_summary", "Summarise the whole matter", "The full story from day one: timeline, applications, money, what's outstanding. Uses every document."],
+  ["chronology", "Make a chronology", "Every dated event in a table (date, what happened, which document), with conflicts between documents flagged. Saved as a Word document. Tick documents, or none for the whole file."],
+  ["evidence_table", "Make an evidence table", "One row per document (e.g. each payslip and bank statement) with the figures side by side, then what doesn't match and which months are missing. Saved as a Word document. Leave the box below empty for payslips and bank statements, or list your own columns."],
+  ["summarise", "Summarise a document", "What it is, key facts, deadlines, what to do next."],
+  ["email", "Draft an email to the client", "Plain English, explains the document and next steps."],
+  ["translate", "Translate into English", "Keeps the layout and flags uncertain words."],
+  ["cover_letter", "Draft a cover letter", "To the Home Office or tribunal: requirements, documents relied on, exact financial figures. Tick the documents to use."],
+  ["bank_statements", "Explain bank statements", "Every deposit and large withdrawal in a table, ready for you to explain, plus monthly totals."],
+  ["complaint_response", "Answer a complaint", "Lists each allegation, finds what the file shows for each, and drafts a reply. Tick the complaint and the relevant emails."],
+  ["refusal_review", "Review a refusal letter", "Every reason for refusal, the test, evidence needed, how strong."],
+  ["research", "Country information research", "Searches CPINs, CG cases, UNHCR, EUAA, NGO reports."],
+  ["skeleton", "Draft a skeleton argument", "First draft for the solicitor to correct and approve."],
+  ["ask", "Ask about this matter", "Answers only from the documents you choose."],
+];
+
+function tabAI(el, m) {
+  const preset = JSON.parse(sessionStorage.getItem("aiPreset") || "null"); sessionStorage.removeItem("aiPreset");
+  el.innerHTML = `${ME.ai ? "" : `<div class="warn">AI isn't switched on yet. The admin can add the AI key in Settings.</div>`}
+  <div class="warn"><b>Every AI answer is a draft.</b> Check every fact, date and authority before it leaves the office. The client's name, date of birth, Home Office ref and passport number are replaced with placeholders before anything is sent, and each request is logged. Scanned PDFs and photos are sent as images, so their contents are not anonymised.</div>
+  <div class="grid"><div class="card"><h3>1. What do you need?</h3>
+    <select id="task">${AI_TASKS.map(([k, l]) => `<option value="${k}" ${(preset?.task || "summarise") === k ? "selected" : ""}>${l}</option>`).join("")}</select>
+    <p class="muted" id="taskhelp"></p></div>
+  <div class="card"><h3>2. Which documents?</h3><div style="max-height:320px;overflow:auto">${m.documents.map((d) => `<label style="display:flex;gap:8px;color:var(--ink);font-size:14px"><input type="checkbox" value="${d.id}" class="aidoc" style="width:auto" ${preset?.did === d.id ? "checked" : ""}>${esc(d.filename)} ${d.sensitive ? `<span class="pill lock">Confidential</span>` : ""}</label>`).join("") || `<p class="muted">Upload documents first.</p>`}</div>
+  <label>Anything else? (question, instructions, research questions)</label><textarea id="extra" placeholder="e.g. Keep the email short; client reads English but prefers simple words."></textarea>
+  <p><button id="go">Run</button> <span id="busy" class="muted"></span></p></div></div>
+  <div id="out"></div>`;
+  const help = () => ($("#taskhelp").textContent = AI_TASKS.find((t) => t[0] === $("#task").value)[2]);
+  $("#task").onchange = help; help();
+  $("#go").onclick = async () => {
+    const task = $("#task").value;
+    const ids = [...el.querySelectorAll(".aidoc:checked")].map((i) => +i.value);
+    if (!ids.length && !["research", "ask", "matter_summary", "cover_letter", "complaint_response", "chronology", "evidence_table"].includes(task)) return toast("Tick at least one document", true);
+    $("#go").disabled = true; $("#busy").textContent = "Working… this can take a minute for long documents.";
+    try {
+      const r = await api(`/api/matters/${m.id}/ai`, { method: "POST", body: { task, document_ids: ids, extra: $("#extra").value } });
+      const bad = r.citations.filter((c) => c.status !== "uk_format");
+      $("#out").innerHTML = `<div class="card"><h3>Draft (saved to the matter's notes${r.word_id ? " and as a Word document in Drafts" : ""})</h3><p class="muted">Cost of this request: about ${r.cost_gbp < 0.01 ? "under 1p" : Math.round(r.cost_gbp * 100) + "p"}${r.word_id ? ` · <a href="/api/documents/${r.word_id}/file?download=1">Open the Word document</a>` : ""}</p>
+        ${(r.verified || []).length ? `<div class="${r.verified.every((v) => v.status === "verified") ? "note-ok" : "warn"}"><b>Second check of every case cited</b> (searched the official case law sites). A solicitor must still read each judgment before relying on it.
+          <table style="margin-top:8px">${r.verified.map((v) => `<tr><td><span class="pill ${v.status === "verified" ? "good" : "bad"}">${{ verified: "Found and supports it", not_found: "NOT FOUND", wrong_details: "Wrong details", doesnt_support: "Doesn't support the point", unsure: "Unsure", unchecked: "Not checked" }[v.status] || esc(v.status)}</span></td>
+            <td>${esc(v.citation)}${v.case_name ? `<div class="muted">${esc(v.case_name)}</div>` : ""}</td><td class="muted">${esc(v.note || "")}</td><td>${/^https:\/\//.test(v.url || "") ? `<a href="${esc(v.url)}" target="_blank" rel="noopener">judgment</a>` : ""}</td></tr>`).join("")}</table></div>` : ""}
+        ${r.citations.length ? `<details><summary>Citation format check (${r.citations.length})${bad.length ? `: ${bad.length} don't look like UK citations` : ""}</summary>
+          ${r.citations.map((c) => `<div class="cite ${c.status === "uk_format" ? "uk_format" : "bad"}">${c.status === "uk_format" ? "UK format" : c.status === "foreign" ? "FOREIGN, do not use" : "Unrecognised"}: ${esc(c.citation)} · <a href="${c.verify_url}" target="_blank" rel="noopener">search Find Case Law</a></div>`).join("")}</details>` : ""}
+        ${["chronology", "evidence_table"].includes(task) ? `<div class="ai-out md">${renderMd(r.text)}</div>` : `<div class="ai-out">${esc(r.text)}</div>`}
+        ${r.sources.length ? `<h3 style="margin-top:12px">Sources searched</h3>${r.sources.map((s) => `<div class="cite"><a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.title)}</a></div>`).join("")}` : ""}
+        <p><button class="secondary" onclick="navigator.clipboard.writeText(document.querySelector('.ai-out').textContent);toast('Copied')">Copy</button></p></div>`;
+    } catch (e) { toast(e.message, true); }
+    $("#go").disabled = false; $("#busy").textContent = "";
+  };
+  if ((preset?.autorun || preset?.auto) && ME.ai) $("#go").click();
+}
+
+async function tabActivity(el, m) {
+  const a = await api(`/api/matters/${m.id}/audit`);
+  // group repeats ("opened the matter" 12 times in a row) into one line
+  const rowsA = [];
+  for (const x of a) { const last = rowsA[rowsA.length - 1];
+    if (last && last.username === x.username && last.action === x.action && (last.detail || "") === (x.detail || "") && last.at.slice(0, 10) === x.at.slice(0, 10)) { last.n++; last.first = x.at; }
+    else rowsA.push({ ...x, n: 1, first: x.at }); }
+  const when = (t) => { const d = new Date(t.replace(" ", "T") + "Z"); return d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) + ", " + d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }); };
+  const what = (s) => { s = s.replaceAll("_", " "); return s.charAt(0).toUpperCase() + s.slice(1); };
+  el.innerHTML = `<div class="card flush"><p class="muted" style="padding:14px 18px 0;margin:0 0 6px">Who opened, changed, uploaded, viewed confidential documents or sent anything to AI on this matter. Nothing here can be changed or deleted.</p><table><tr><th>When</th><th>Who</th><th>What</th><th>Details</th></tr>
+  ${rowsA.map((x) => `<tr><td class="muted" style="white-space:nowrap">${when(x.at)}</td><td>${esc(x.username)}</td><td>${esc(what(x.action))}${x.n > 1 ? ` <span class="muted small">× ${x.n} (from ${when(x.first).split(", ")[1]})</span>` : ""}</td><td class="muted">${esc(x.detail)}</td></tr>`).join("")}</table></div>`;
+}
+
+// ---------- bundle builder ----------
+async function viewBundle(id) {
+  const b = await api("/api/bundles/" + id);
+  const m = await api("/api/matters/" + b.matter_id);
+  renderBundle(b, m);
+}
+
+function renderBundle(b, m) {
+  const used = new Set(b.sections.flatMap((s) => s.items.map((i) => i.document_id)));
+  const unused = m.documents.filter((d) => !used.has(d.id));
+  const cont = b.preset !== "family";
+  const nEntries = b.sections.reduce((a, s) => a + 1 + s.items.length, 0);
+  let n = 1 + Math.max(1, Math.ceil(nEntries / 30)); // index pages come first and are numbered
+  const pageRange = (s, it, k) => { const p = it.pages || 1; let r; if (cont) { r = p > 1 ? `${n}-${n + p - 1}` : `${n}`; n += p; } else { r = p > 1 ? `${s.letter}${k}-${s.letter}${k + p - 1}` : `${s.letter}${k}`; } return [r, p]; };
+  const total = b.sections.reduce((a, s) => a + s.items.reduce((x, i) => x + (i.pages || 1), 0), 0);
+  app.innerHTML = `<div class="muted"><a href="#/matter/${m.id}/bundles">${esc(m.client.name)} · ${esc(m.title)}</a> › Bundle</div>
+  <h1>${esc(b.name)}</h1><div class="sub">${esc(b.preset_label)} · ${b.hearing_date ? "Hearing " + ukDate(b.hearing_date) + " · " : ""}about ${total} pages of documents
+   ${b.preset === "family" && total > 350 ? `<span class="owed"> · over the 350-page limit</span>` : ""}</div>
+  <div class="card"><div class="cmd"><input id="cmd" placeholder="Type or say what to do, e.g. “add passport to section C” or “move witness statement to the top of B”"><button class="secondary" id="mic" title="Dictate (uses your browser's speech service)">🎤</button><button id="run">Do it</button></div><div id="cmdmsg" class="muted" style="margin-top:6px"></div></div>
+  <div class="bundle"><div>
+  ${b.sections.map((s) => { let k = 1; return `<div class="section"><div class="head"><span>Section ${s.letter}: <span contenteditable="true" class="sectitle" data-id="${s.id}">${esc(s.title)}</span></span><span class="muted">${s.items.length} docs</span></div>
+    <ol data-section="${s.id}">${s.items.map((it) => { const [r, p] = pageRange(s, it, k); k += p; return `<li class="item" draggable="true" data-item="${it.id}">
+      <span class="grip">⋮⋮</span><input value="${esc(it.label)}" data-label="${it.id}" title="Name shown in the index"><input type="date" value="${esc(it.doc_date || "")}" data-date="${it.id}" title="Document date"><span class="muted">${r}</span><button class="link" title="Take out" onclick="rmItem(${it.id})">✕</button></li>`; }).join("")}</ol></div>`; }).join("")}
+  </div><div>
+    <div class="card"><p><button id="pdf" style="width:100%">Make the bundle PDF</button></p><div id="rep" class="muted">Index with clickable links, bookmarks and page numbers ${cont ? "in one run (index included), as the tribunal requires" : "per section (A1, B1…), as PD27A requires"}.</div></div>
+    <div class="card"><h3>Documents on the matter</h3><p class="muted">Drag into a section.</p><div class="doclist">${unused.map((d) => `<div class="doc" draggable="true" data-doc="${d.id}">${esc(d.filename)} ${d.sensitive ? `<span class="pill lock">Conf.</span>` : ""}</div>`).join("") || `<p class="muted">All documents are in the bundle.</p>`}</div>
+    <div class="drop" id="dz" style="margin-top:8px;padding:14px">Drop new files here to upload</div></div>
+  </div></div>`;
+
+  const reload = async () => renderBundle(await api("/api/bundles/" + b.id), await api("/api/matters/" + m.id));
+  dropZone($("#dz"), async (files) => { await uploadFiles(m.id, files); setTimeout(reload, 400); });
+
+  // typed / spoken commands
+  const runCmd = async () => {
+    const text = $("#cmd").value.trim(); if (!text) return;
+    try { const r = await api(`/api/bundles/${b.id}/command`, { method: "POST", body: { text } }); toast(r.message); reload(); }
+    catch (e) { $("#cmdmsg").textContent = e.message; }
+  };
+  $("#run").onclick = runCmd; $("#cmd").onkeydown = (e) => e.key === "Enter" && runCmd();
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) $("#mic").hidden = true;
+  else $("#mic").onclick = () => { const r = new SR(); r.lang = "en-GB"; r.onresult = (e) => { $("#cmd").value = e.results[0][0].transcript; runCmd(); }; r.start(); $("#cmdmsg").textContent = "Listening…"; };
+
+  // drag and drop
+  let drag = null;
+  app.querySelectorAll("[draggable]").forEach((x) => (x.ondragstart = (e) => { drag = x; e.dataTransfer.effectAllowed = "move"; }));
+  app.querySelectorAll("ol[data-section]").forEach((ol) => {
+    ol.ondragover = (e) => {
+      e.preventDefault(); ol.classList.add("over");
+      if (drag?.dataset.item) { const after = [...ol.children].find((c) => e.clientY < c.getBoundingClientRect().top + c.offsetHeight / 2); ol.insertBefore(drag, after || null); }
+    };
+    ol.ondragleave = () => ol.classList.remove("over");
+    ol.ondrop = async (e) => {
+      e.preventDefault(); ol.classList.remove("over");
+      const sid = +ol.dataset.section;
+      if (drag?.dataset.doc) await api(`/api/bundles/${b.id}/items`, { method: "POST", body: { document_id: +drag.dataset.doc, section_id: sid } });
+      else if (drag?.dataset.item) await api(`/api/bundles/${b.id}/reorder`, { method: "POST", body: { section_id: sid, item_ids: [...ol.children].map((c) => +c.dataset.item) } });
+      drag = null; reload();
+    };
+  });
+  app.querySelectorAll("[data-label]").forEach((i) => (i.onchange = () => api("/api/bundle-items/" + i.dataset.label, { method: "PATCH", body: { label: i.value } })));
+  app.querySelectorAll("[data-date]").forEach((i) => (i.onchange = () => api("/api/bundle-items/" + i.dataset.date, { method: "PATCH", body: { doc_date: i.value } })));
+  app.querySelectorAll(".sectitle").forEach((s) => (s.onblur = () => api("/api/bundle-sections/" + s.dataset.id, { method: "PATCH", body: { title: s.textContent.trim() } })));
+  window.rmItem = async (iid) => { await api("/api/bundle-items/" + iid, { method: "DELETE" }); reload(); };
+
+  $("#pdf").onclick = async () => {
+    $("#pdf").disabled = true; $("#rep").textContent = "Building…";
+    try {
+      const r = await fetch(`/api/bundles/${b.id}/pdf`);
+      if (!r.ok) throw new Error((await r.json()).detail);
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      const name = (r.headers.get("content-disposition").match(/filename="(.+)"/) || [])[1] || "bundle.pdf";
+      $("#rep").innerHTML = `<b>Done:</b> ${esc(r.headers.get("x-bundle-report"))}<br><a href="${url}" target="_blank">Open</a> · <a href="${url}" download="${esc(name)}">Download</a>`;
+    } catch (e) { $("#rep").textContent = e.message; }
+    $("#pdf").disabled = false;
+  };
+}
+
+// ---------- find anything ----------
+let palResults = [], palSel = 0, palTimer;
+function openPalette(q) {
+  $("#palette").hidden = false;
+  const i = $("#palq"); i.value = q; i.focus();
+  palResults = []; $("#palres").innerHTML = "";
+  if (q) runPalette(q);
+}
+function closePalette() { $("#palette").hidden = true; }
+async function runPalette(q) {
+  if (!q.trim()) { $("#palres").innerHTML = ""; palResults = []; return; }
+  try { palResults = await api("/api/search?q=" + encodeURIComponent(q)); } catch { return; }
+  palSel = 0; drawPalette();
+}
+function drawPalette() {
+  $("#palres").innerHTML = palResults.length ? palResults.map((r, i) => `<div class="pal-item ${i === palSel ? "sel" : ""}" data-i="${i}">
+    <span class="kind">${r.type === "matter" ? "Matter" : "Document"}</span>
+    <span><b>${esc(r.title)}</b> ${r.sensitive ? `<span class="pill lock">Confidential</span>` : ""}<div class="sub">${esc(r.sub)}</div></span></div>`).join("")
+    : `<div class="pal-item muted">Nothing found. Try a client's name, a ref, or words from the document.</div>`;
+  $("#palres").querySelectorAll("[data-i]").forEach((el) => (el.onclick = () => openResult(palResults[+el.dataset.i])));
+}
+function openResult(r) {
+  if (!r) return;
+  closePalette();
+  location.hash = r.type === "matter" ? `#/matter/${r.id}` : `#/doc/${r.id}`;
+}
+$("#palq").oninput = (e) => { clearTimeout(palTimer); palTimer = setTimeout(() => runPalette(e.target.value), 180); };
+$("#palq").onkeydown = (e) => {
+  if (e.key === "ArrowDown") { palSel = Math.min(palSel + 1, palResults.length - 1); drawPalette(); e.preventDefault(); }
+  if (e.key === "ArrowUp") { palSel = Math.max(palSel - 1, 0); drawPalette(); e.preventDefault(); }
+  if (e.key === "Enter") openResult(palResults[palSel]);
+  if (e.key === "Escape") closePalette();
+};
+$("#palette").onclick = (e) => { if (e.target.id === "palette") closePalette(); };
+document.addEventListener("keydown", (e) => {
+  if (!ME) return;
+  const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName) || document.activeElement.isContentEditable;
+  if ((e.ctrlKey && (e.key === "k" || e.key === "K")) || (e.key === "/" && !typing)) { e.preventDefault(); openPalette(""); }
+});
+
+// Used by the voice app: opening <casebook>/#search=amina%20refusal%20letter
+async function voiceSearch(q) {
+  history.replaceState(null, "", "#/");
+  let res = [];
+  try { res = await api("/api/search?q=" + encodeURIComponent(q)); } catch { return; }
+  const top = res[0], next = res[1];
+  if (top && top.score >= 80 && (!next || top.score - next.score >= 20)) return openResult(top);
+  await viewToday();
+  openPalette(q);
+}
+
+async function viewDoc(id) {
+  const d = await api("/api/documents/" + id);
+  if (d.sensitive && !confirm("This is a confidential document. Opening it will be recorded in the activity log. Continue?")) return history.back();
+  const viewable = /pdf|image|text\/plain/.test(d.mime || "") || /\.(pdf|png|jpe?g|txt)$/i.test(d.filename);
+  app.innerHTML = `<div class="muted"><a href="#/matter/${d.matter_id}/documents">${esc(d.client)} · ${esc(d.matter_title)}</a> › Document</div>
+  <div class="row" style="align-items:center"><h1 style="flex:3">${esc(d.filename)} ${d.sensitive ? `<span class="pill lock">Confidential</span>` : ""}</h1>
+   <div style="flex:1" class="right"><select id="dact" style="width:auto"><option value="">Do something with it…</option><option value="download">Download</option>
+   <option value="comply">Do what this order or letter asks (Claude)</option>
+   <option value="summarise">Summarise it</option><option value="email">Write an email to the client about it</option><option value="translate">Translate into English</option>
+   <option value="refusal_review">Check a refusal letter</option></select></div></div>
+  ${d.summary ? `<div class="card"><b>Summary</b><div class="ai-out" style="max-height:200px">${esc(d.summary)}</div></div>` : ""}
+  ${AUDIO_RE.test(d.filename) ? `<div class="card"><audio controls preload="none" style="width:100%" src="/api/documents/${id}/file"></audio>
+      <p class="muted">${d.ocr_status === "done" ? "The transcript (and an English translation if it wasn't in English) are saved as separate documents on this matter." : d.ocr_status === "transcribing" ? "Being typed out now. The transcript will appear on the matter's Documents page." : (d.ocr_status || "").startsWith("failed") ? "This couldn't be typed out automatically." : "Waiting to be typed out."}</p></div>`
+  : viewable ? `<iframe class="viewer" src="/api/documents/${id}/file"></iframe>`
+    : `<div class="card"><p>This type of file can't be shown here. <a href="/api/documents/${id}/file?download=1">Download it</a> to open it in Word.</p>${d.text ? `<div class="ai-out">${esc(d.text)}</div>` : ""}</div>`}`;
+  $("#dact").onchange = (e) => docAction(e.target, d.matter_id, id, 0);
+}
+
+// ---------- moving from another system ----------
+const IMPORT_STEPS = [
+  ["matters", "1. Matters", "In your old system, export the list of <b>all matters</b> (open and archived, every member of staff) as a CSV or Excel file. It usually sits under Reports."],
+  ["contacts", "2. Client details", "Export your <b>clients' contact details</b> (names, addresses, emails, phone numbers) as CSV or Excel. Do this after step 1 so details join up with the right clients."],
+  ["balances", "3. Money owed and client money (optional)", "Export each matter's <b>balances</b> as at today: unpaid bills and client money held, for all matters."],
+];
+function viewImport() {
+  app.innerHTML = `<div class="muted"><a href="#/staff">Settings</a> › Moving from another system</div><h1>Bring your files across</h1>
+  <p class="sub">Do the steps in order. Vellum matches the columns for you, whatever your old system calls them. You can run any step again: things already imported are skipped, not doubled.</p>
+  ${IMPORT_STEPS.map(([k, t, how]) => `<div class="card" id="imp-${k}"><h3>${t}</h3><p>${how}</p>
+    <input type="file" accept=".csv,.xlsx" data-kind="${k}" style="width:auto"><div class="imp-out"></div></div>`).join("")}
+  <div class="card"><h3>4. Documents</h3><p>Export each matter's documents into a folder named with the <b>matter number</b> (or the client's name), all inside one main folder. Then choose that main folder here. Vellum puts each file on the right matter.</p>
+    <input type="file" id="impdocs" webkitdirectory multiple style="width:auto"><div id="impdocs-out" class="muted"></div></div>`;
+  app.querySelectorAll("input[data-kind]").forEach((inp) => (inp.onchange = async () => {
+    const kind = inp.dataset.kind, out = inp.nextElementSibling, fd = new FormData();
+    fd.append("file", inp.files[0]);
+    let p;
+    try { p = await api("/api/import/preview?kind=" + kind, { method: "POST", body: fd }); } catch (e) { out.innerHTML = `<p class="owed">${esc(e.message)}</p>`; return; }
+    const opts = (sel) => `<option value="">(not in this file)</option>` + p.header.map((h, i) => `<option value="${i}" ${sel === i ? "selected" : ""}>${esc(h)}</option>`).join("");
+    out.innerHTML = `<p><b>${p.rows}</b> rows found. Check Vellum has matched the columns correctly:</p>
+      <table>${p.targets.map((t) => `<tr><td>${esc(t.label)}${t.required ? " *" : ""}</td><td><select data-key="${t.key}">${opts(p.mapping[t.key])}</select></td>
+        <td class="muted">${esc(p.sample[0] && p.mapping[t.key] !== undefined ? p.sample[0][p.mapping[t.key]] : "")}</td></tr>`).join("")}</table>
+      <p><button>Import ${p.rows} rows</button></p><div class="res"></div>`;
+    out.querySelectorAll("select").forEach((s) => (s.onchange = () => { const td = s.parentNode.nextElementSibling; td.textContent = s.value !== "" && p.sample[0] ? p.sample[0][+s.value] : ""; }));
+    out.querySelector("button").onclick = async (e) => {
+      const mapping = {}; out.querySelectorAll("select").forEach((s) => (mapping[s.dataset.key] = s.value));
+      e.target.disabled = true;
+      try {
+        const r = await api("/api/import/run", { method: "POST", body: { token: p.token, mapping } });
+        out.querySelector(".res").innerHTML = `<p class="paid"><b>Done.</b> Added ${r.added}${r.updated ? `, filled in ${r.updated}` : ""}, skipped ${r.skipped} (already there or blank).</p>${r.problems.map((x) => `<div class="owed">${esc(x)}</div>`).join("")}`;
+      } catch (err) { toast(err.message, true); e.target.disabled = false; }
+    };
+  }));
+  $("#impdocs").onchange = async () => {
+    const files = [...$("#impdocs").files], out = $("#impdocs-out");
+    let saved = 0, unmatched = [];
+    for (let i = 0; i < files.length; i += 20) {
+      out.textContent = `Saving ${Math.min(i + 20, files.length)} of ${files.length}…`;
+      const fd = new FormData();
+      files.slice(i, i + 20).forEach((f) => { fd.append("files", f); fd.append("paths", f.webkitRelativePath || f.name); });
+      try { const r = await api("/api/import/documents", { method: "POST", body: fd }); saved += r.saved; unmatched = unmatched.concat(r.unmatched); }
+      catch (e) { out.textContent = e.message; return; }
+    }
+    out.innerHTML = `<p class="paid"><b>Saved ${saved} documents.</b> They're being made searchable in the background.</p>` +
+      (unmatched.length ? `<p class="owed">${unmatched.length} couldn't be matched to a matter (rename the folder to include the matter number and choose it again):</p><div class="muted">${unmatched.slice(0, 50).map(esc).join("<br>")}</div>` : "");
+  };
+}
+
+// ---------- file cover sheet (print and stick on the paper file) ----------
+async function viewCover(id) {
+  const m = await api("/api/matters/" + id), c = m.client;
+  const row = (l, v) => `<tr><th style="width:34%;text-transform:none;letter-spacing:0;font-size:13px">${l}</th><td style="font-size:15px">${esc(v || "")}</td></tr>`;
+  app.innerHTML = `<div class="noprint mhead" style="align-items:center"><div class="crumb grow"><a href="#/matter/${id}">${esc(c.name)} · ${esc(m.title)}</a> › Cover sheet</div>
+      <button onclick="window.print()">Print</button></div>
+    <div class="card cover" style="max-width:780px;margin:16px auto;padding:36px 40px">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;border-bottom:3px solid var(--navy);padding-bottom:14px;margin-bottom:18px">
+        <div><div style="font-size:13px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)">Sony Law · matter file</div>
+          <div style="font-size:34px;font-weight:700;letter-spacing:-.02em;margin-top:4px">${esc(c.name)}</div>
+          <div style="font-size:18px;color:var(--ink-2)">${esc(m.title)}</div></div>
+        <div style="text-align:right"><div style="font-size:13px;color:var(--muted)">Matter no.</div><div style="font-size:30px;font-weight:700;font-variant-numeric:tabular-nums">${esc(m.ref)}</div></div></div>
+      <table>${row("Area", m.area === "family" ? "Family" : m.area === "immigration" ? "Immigration & asylum" : "Other")}${row("Type of matter", m.matter_type || m.title)}
+        ${row("Fee earner", m.fee_earner)}${row("Funding", m.funding)}${row("Opened", ukDate(m.created_at.slice(0, 10)))}${row("Status", m.status)}
+        ${row("Court / tribunal", m.forum)}${row("Court or appeal ref", m.court_ref)}${row("Home Office ref", c.ho_ref)}
+        ${row("Date of birth", ukDate(c.dob))}${row("Nationality", c.nationality)}${row("Language", c.language)}
+        ${row("Phone", c.phone)}${row("Email", c.email)}${row("Address", c.address)}${row("Next key date", m.next_date ? ukDate(m.next_date) + (m.next_date_note ? " · " + m.next_date_note : "") : "")}</table>
+      <h3 style="margin-top:26px">Key dates and notes</h3>
+      ${Array.from({ length: 6 }, () => `<div style="border-bottom:1px solid #cfcac0;height:30px"></div>`).join("")}
+      <p class="muted" style="margin-top:18px">Printed ${new Date().toLocaleDateString("en-GB")} from Vellum. Confidential: contains client personal data.</p></div>`;
+}
+
+// ---------- phone ----------
+async function viewPhone() {
+  const p = await api("/api/phone");
+  if (!p.url) {
+    app.innerHTML = `<h1>Vellum on your phone</h1><div class="card"><p>Phone access isn't switched on yet.</p>
+      <p class="muted">${ME.role === "admin" ? `Follow the phone guide, then paste the address into <a href="#/staff">Settings</a>.` : "Ask the office admin to set it up."}</p></div>`;
+    return;
+  }
+  app.innerHTML = `<h1>Vellum on your phone</h1>
+  <div class="grid"><div class="card" style="text-align:center"><div class="qr" style="max-width:240px;margin:auto">${p.qr}</div><p><b>${esc(p.url)}</b></p></div>
+  <div class="card"><h3>Set it up once</h3><ol>
+    ${p.cloud ? "" : `<li>Install the <b>Tailscale</b> app from the App Store or Google Play.</li>
+    <li>Open it and sign in with the office Tailscale account the admin gave you. Leave it switched on.</li>`}
+    <li>Point your phone's camera at the QR code and open the link.</li>
+    <li>Sign in to Vellum with your usual username, password and 6-digit code.</li>
+    <li>Add it to your home screen: on iPhone tap <b>Share › Add to Home Screen</b>, on Android tap <b>⋮ › Add to Home screen</b>.</li></ol>
+    <p class="muted">${p.cloud ? "Only people with a Vellum username, password and 6-digit code can get in." : "Only phones signed in to the office Tailscale account can open this link."} Nothing is saved on the phone, and you're signed out after 12 hours. If a phone is lost, tell the admin straight away so they can remove it in Tailscale.</p></div></div>`;
+}
+
+// ---------- staff & backups (admin only) ----------
+const SET_SECS = [["firm", "Firm details"], ["people", "Staff and rates"], ["templates", "Letter templates"], ["connections", "AI and connections"], ["backups", "Backups and updates"], ["moving", "Moving from another system"]];
+let SET_SEC = "firm";
+async function viewStaff(sec) {
+  if (sec) SET_SEC = sec;
+  if (!SET_SECS.some(([k]) => k === SET_SEC)) SET_SEC = "firm";
+  const [st, bk, fs, tpls, fields] = await Promise.all([api("/api/staff"), api("/api/admin/backup"), api("/api/admin/settings"), api("/api/templates"), api("/api/templates/fields")]);
+  const save = `<div class="set-save"><button>Save changes</button></div>`;
+  const S = {
+    firm: `<form id="ff" data-nomic>
+      <div class="set-card"><h3>The firm</h3><p class="set-sub">Used on invoices, letters and the matter cover sheet.</p>
+        <div class="row"><div><label>Firm name</label><input name="firm_name" value="${esc(fs.firm_name || "Sony Law")}"></div><div><label>SRA number</label><input name="firm_sra" value="${esc(fs.firm_sra)}"></div><div><label>VAT number</label><input name="firm_vat" value="${esc(fs.firm_vat)}"></div></div>
+        <label>Address</label><textarea name="firm_address" rows="3">${esc(fs.firm_address)}</textarea>
+        <label>Bank details for invoices</label><textarea name="firm_bank" rows="3">${esc(fs.firm_bank)}</textarea></div>
+      <div class="set-card"><h3>Billing and files</h3>
+        <div class="row"><div><label>Standard hourly rate £ (for anyone without their own)</label><input name="hourly_rate" type="number" step="0.01" value="${esc(fs.hourly_rate)}"></div><div><label>Invoice numbers start after</label><input name="invoice_start" type="number" value="${esc(fs.invoice_start || "1000")}"></div><div><label>Keep closed files for (years)</label><input name="retention_years" type="number" min="1" max="100" value="${esc(fs.retention_years || "6")}"></div></div></div>
+      ${save}</form>`,
+    people: `<div class="set-card flush"><table><tr><th>Name</th><th>Job title</th><th>Username</th><th class="num">Hourly rate (+VAT)</th><th>Role</th><th>Phone code</th><th></th></tr>
+      ${st.map((x) => `<tr><td><b>${esc(x.name)}</b></td><td>${esc(x.job_title || "")}</td><td class="muted">${esc(x.username)}</td><td class="num">${x.hourly_rate_pence ? money(x.hourly_rate_pence) : `<span class="muted">firm rate</span>`}</td><td>${x.role === "admin" ? "Admin" : "Staff"}</td><td>${x.has_2fa ? `<span class="pill good">Set up</span>` : `<span class="pill">Not yet</span>`}</td>
+        <td class="right"><button class="secondary small" data-staff="${x.id}" data-name="${esc(x.name)}">Change</button></td></tr>`).join("")}</table></div>
+      <div class="set-card"><h3>Add a member of staff</h3><form id="af">
+        <div class="row"><div><label>Name</label><input name="name" required></div><div><label>Job title</label><input name="job_title" placeholder="e.g. Solicitor, Caseworker"></div><div><label>Hourly rate £ (before VAT)</label><input name="hourly_rate" type="number" step="0.01" min="0"></div></div>
+        <div class="row"><div><label>Username</label><input name="username" required></div><div><label>Starting password (10+ characters)</label><input name="password" required minlength="10"></div><div><label>Role</label><select name="role"><option value="staff">Staff</option><option value="admin">Admin</option></select></div></div>
+        <p class="muted">Tell them their username and password in person. The first time they sign in, Vellum walks them through setting up the code on their phone.</p>
+        <button>Add</button></form></div>`,
+    templates: `<div class="set-card"><p style="margin-top:0">Make a letter in Word as usual, and type fields in double curly brackets where the client's details go, e.g. <b>{{client_name}}</b>. Save it as a .docx and add it here. <a href="/api/templates/sample">Download an example</a>.</p>
+        <details><summary>All the fields you can use</summary><table>${Object.entries(fields).map(([k, v]) => `<tr><td><code>{{${k}}}</code></td><td>${esc(v)}</td></tr>`).join("")}</table></details></div>
+      ${tpls.length ? `<div class="set-card flush"><table><tr><th>Template</th><th>Added by</th><th></th></tr>${tpls.map((t) => `<tr><td><b>${esc(t.name)}</b></td><td class="muted">${esc(t.uploaded_by)}</td><td class="right"><button class="link" onclick="delTpl(${t.id})">Remove</button></td></tr>`).join("")}</table></div>` : ""}
+      <div class="set-card"><h3>Add a template</h3><form id="tplf" class="row"><div><label>Template name</label><input name="name" required placeholder="e.g. Client care letter"></div><div><label>Word file (.docx)</label><input name="file" type="file" accept=".docx" required></div><div style="flex:0"><button>Add template</button></div></form></div>`,
+    connections: `<div class="set-card"><h3>Health check</h3><div class="health"><div><i class="${bk.ocr ? "hc-ok" : "hc-warn"}"></i>Reading scanned documents<b>${bk.ocr ? "Working" : "Not installed"}</b></div><div><i class="${bk.ai ? "hc-ok" : "hc-warn"}"></i>AI<b>${bk.ai ? "On" : "Off: add the key below"}</b></div><div><i class="${bk.voice ? "hc-ok" : "hc-warn"}"></i>Speaking and voice notes<b>${bk.voice ? "Working" : "Not installed"}</b></div><div><i class="${fs.address_api_key ? "hc-ok" : "hc-warn"}"></i>Address lookup<b>${fs.address_api_key ? "Full addresses" : "Postcodes only"}</b></div></div></div>
+      <div class="set-card"><h3>AI</h3><p class="set-sub">The firm's key from console.anthropic.com. Vellum shows what each AI job costs.</p>
+        <form id="kf" class="row"><div><label>AI key</label><input name="key" type="password" placeholder="${bk.ai ? "Saved. Paste a new one to replace it" : "sk-ant-…"}"></div><div style="flex:0"><button>Save</button></div></form></div>
+      <div class="set-card"><h3>Address lookup</h3><p class="set-sub">Type part of an address in any address box and pick it from the list. Without a key, Vellum completes the postcode only. With an <a href="https://ideal-postcodes.co.uk" target="_blank" rel="noopener">Ideal Postcodes</a> key it finds full Royal Mail addresses. Searching is free; each address you pick uses one credit (about 4p). Only the words typed in the box are sent.</p>
+        <form id="adf" class="row" data-nomic><div><label>Ideal Postcodes API key</label><input name="address_api_key" type="password" placeholder="${fs.address_api_key ? "Saved. Paste a new one to replace it" : "ak_…"}"></div><div style="flex:0"><button>Save</button></div></form></div>
+      <div class="set-card"><h3>Use Vellum from Claude</h3><p>Lets everyone ask Claude (the firm's Claude Team account, on the web, desktop or phone) things like <i>"what's on my to-do list?"</i> or <i>"find the Home Office letter for Amina and summarise it"</i>. Each person signs in with their own Vellum password and code, and everything is in the activity log.</p>
+        <p><b>Set up once (Claude Team owner):</b> in Claude go to <b>Settings › Connectors › Add custom connector</b>, name it Vellum, and paste this address:</p><input readonly id="mcpurl" onclick="this.select()">
+        <p class="muted small">Vellum must be on its web address (the cloud set-up) for Claude to reach it. Then each person clicks <b>Connect</b> next to Vellum in Claude and signs in.</p></div>
+      <div class="set-card"><h3>Word add-in</h3><p>Puts <b>Save to Vellum</b> on Word's Home tab, so a letter is saved straight to its matter (and time recorded, which is required on family matters).</p>
+        <ol class="muted" style="padding-left:18px"><li>On each office computer, download the installer below and double-click it.</li><li>Close Word completely and open it again.</li><li>Press <b>Save to Vellum</b> on the Home tab and sign in once.</li></ol>
+        <a class="btn secondary" href="/office/install-word-addin.cmd">Download the Word add-in installer</a></div>`,
+    backups: `<div class="set-card"><h3>Backups</h3><p>Last backup: <b>${esc(bk.last || "none yet")}</b></p><p class="muted">Saved to ${esc(bk.folder)}. A new backup is made every night.</p><button id="bk" class="secondary">Back up now</button></div>
+      ${bk.cloud ? `<div class="set-card"><h3>Updates</h3><p>This is version <b>${esc(bk.version)}</b>. Vellum runs in a UK data centre and updates itself at 3am when there's a new version.</p>${bk.update_last ? `<p class="muted">Last check: ${esc(bk.update_last)}</p>` : ""}</div>`
+      : `<div class="set-card"><h3>Updates</h3><p>This is version <b>${esc(bk.version)}</b>. New versions install themselves at night (or just after this PC is switched on), never during office hours. Only this PC needs updating: the other computers and phones use it.</p>
+        ${bk.update_last ? `<p class="muted">Last check: ${esc(bk.update_last)}</p>` : ""}
+        <form id="uf"><label class="check"><input type="checkbox" name="auto" ${bk.auto_update ? "checked" : ""}> Install updates automatically</label>
+        <div class="row"><div><label>GitHub access token (only needed if the code is kept private)</label><input name="token" type="password" placeholder="${bk.update_token ? "Saved. Paste a new one to replace it" : "github_pat_…"}"></div><div style="flex:0"><button>Save</button></div></div></form></div>
+      <div class="set-card"><h3>Phone access (Tailscale)</h3>
+        <p>Once Tailscale is set up on this PC (see the guide), paste the private address it gives you here. Staff then scan a QR code on the <a href="#/phone">On your phone</a> page.</p>
+        <form id="pf" class="row"><div><label>Phone address</label><input name="phone_url" placeholder="https://casebook-pc.tail1234.ts.net" value="${esc(fs.phone_url)}"></div><div style="flex:0"><button>Save</button></div></form></div>`}`,
+    moving: `<div class="set-card"><h3>Bring everything across from your old system</h3><p>Matters, clients, balances and documents, from your old system's export. Nothing in the old system is changed.</p><a class="btn" href="#/import">Start bringing files across</a></div>`,
+  };
+  const title = SET_SECS.find(([k]) => k === SET_SEC)[1];
+  app.innerHTML = `<div class="set">
+    <aside class="set-nav"><h1>Settings</h1>${SET_SECS.map(([k, l]) => `<a href="#/staff/${k}" class="${k === SET_SEC ? "on" : ""}">${l}</a>`).join("")}</aside>
+    <section class="set-main"><h2>${title}</h2>${S[SET_SEC]}</section></div>`;
+  const on = (id, ev, fn) => { const el = $("#" + id); if (el) el[ev] = fn; };
+  on("ff", "onsubmit", async (e) => { e.preventDefault(); try { await api("/api/admin/settings", { method: "POST", body: Object.fromEntries(new FormData(e.target)) }); toast("Saved"); } catch (err) { toast(err.message, true); } });
+  on("adf", "onsubmit", async (e) => { e.preventDefault(); const v = e.target.address_api_key.value.trim(); if (!v) return toast("Paste the key first", true);
+    try { await api("/api/admin/settings", { method: "POST", body: { address_api_key: v } }); toast("Saved. Address boxes now find full addresses."); viewStaff(); } catch (err) { toast(err.message, true); } });
+  on("uf", "onsubmit", async (e) => { e.preventDefault(); const body = { auto_update: e.target.auto.checked }; if (e.target.token.value) body.token = e.target.token.value;
+    try { await api("/api/admin/updates", { method: "POST", body }); toast("Saved"); viewStaff(); } catch (err) { toast(err.message, true); } });
+  on("pf", "onsubmit", async (e) => { e.preventDefault(); try { await api("/api/admin/settings", { method: "POST", body: { phone_url: e.target.phone_url.value } }); toast("Saved"); viewStaff(); } catch (err) { toast(err.message, true); } });
+  on("tplf", "onsubmit", async (e) => { e.preventDefault(); try { const r = await api("/api/templates", { method: "POST", body: new FormData(e.target) });
+    toast(r.unknown.length ? `Added, but these fields aren't recognised: ${r.unknown.join(", ")}` : `Added (${r.fields.length} fields)`, !!r.unknown.length); viewStaff(); } catch (err) { toast(err.message, true); } });
+  on("kf", "onsubmit", async (e) => { e.preventDefault(); try { const r = await api("/api/admin/ai-key", { method: "POST", body: { key: e.target.key.value } }); ME.ai = r.ai; toast(r.ai ? "AI switched on" : "AI switched off"); viewStaff(); } catch (err) { toast(err.message, true); } });
+  if ($("#mcpurl")) api("/api/claude-connector").then((r) => { if ($("#mcpurl")) $("#mcpurl").value = r.url; });
+  on("bk", "onclick", async () => { $("#bk").disabled = true; try { const r = await api("/api/admin/backup", { method: "POST" }); toast("Backed up: " + r.file); viewStaff(); } catch (e) { toast(e.message, true); } });
+  on("af", "onsubmit", async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(e.target)); v.hourly_rate = v.hourly_rate ? +v.hourly_rate : null; try { await api("/api/staff", { method: "POST", body: v }); toast("Added"); viewStaff(); } catch (err) { toast(err.message, true); } });
+  app.querySelectorAll("[data-staff]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); const r = b.getBoundingClientRect(); const id = +b.dataset.staff, name = b.dataset.name;
+    const act = (a) => () => staffAction({ value: a }, id, name);
+    showMenu(r.right - 220, r.bottom + 4, [{ label: "Change hourly rate", fn: act("rate") }, { label: "Change job title", fn: act("title") }, { label: "Set a new password", fn: act("pw") }, { label: "New phone (redo the code)", fn: act("2fa") }, "-", { label: "Remove", danger: true, fn: act("rm") }]); }));
+}
+window.delTpl = async (id) => { if (confirm("Remove this template?")) { await api("/api/templates/" + id, { method: "DELETE" }); viewStaff(); } };
+window.staffAction = async (sel, id, name) => {
+  const a = sel.value; sel.value = "";
+  try {
+    if (a === "rate") { const r = prompt(`${name}'s hourly rate in £, before VAT (leave empty to use the firm's standard rate):`); if (r !== null) await api(`/api/staff/${id}/reset`, { method: "POST", body: { hourly_rate: r.trim() ? +r.replace(/[£,]/g, "") : null } }); }
+    if (a === "title") { const t = prompt(`${name}'s job title:`); if (t !== null) await api(`/api/staff/${id}/reset`, { method: "POST", body: { job_title: t } }); }
+    if (a === "pw") { const pw = prompt(`New password for ${name} (10+ characters):`); if (pw) await api(`/api/staff/${id}/reset`, { method: "POST", body: { password: pw } }); }
+    if (a === "2fa" && confirm(`${name} will set up the phone code again next time they sign in. Continue?`)) await api(`/api/staff/${id}/reset`, { method: "POST", body: { reset_2fa: true } });
+    if (a === "rm" && confirm(`Remove ${name}? They won't be able to sign in.`)) await api(`/api/staff/${id}`, { method: "DELETE" });
+    if (a) { toast("Done"); viewStaff(); }
+  } catch (e) { toast(e.message, true); }
+};
+
+boot();

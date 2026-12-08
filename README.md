@@ -1,0 +1,107 @@
+# Vellum: Sony Law case management (prototype)
+
+Simple, private case management for high-street law firms, starting with Sony Law (family, immigration, asylum and human rights).
+**Prototype.** Demo data only. Do not put real client data in it until the "Before real use" list below is done.
+
+## What it does
+
+| Area | What you get |
+|---|---|
+| **Today** | Your tasks, overdue and upcoming dates, who owes money, reconciliation reminders. |
+| **Find anything** | Ctrl+K (or /) from anywhere: names, refs, and the words inside documents ("Amina refusal letter"). The voice app opens `#search=<words>`. |
+| **Matters and clients** | One page per matter: client details, refs, key dates, notes, activity log. |
+| **Documents** | Drag and drop, encrypted on disk, scans read by OCR on the office PC, confidential ID documents flagged and every view logged. Drag Outlook emails in: saved with date and subject, attachments saved separately. In-app viewer. |
+| **Letters** | Word templates with `{{client_name}}`-style fields, filled in from the matter and saved to it. |
+| **Tasks and time** | Tasks with due dates and owners, court deadlines from a hearing date (PD27A), a one-click timer, time records. |
+| **Money** | PDF invoices (time, fixed fee, VAT, disbursements), client and office bank accounts following the SRA Accounts Rules: no client ledger can go overdrawn, transfers only against a bill, corrections instead of deletions, three-way reconciliation with sign-off and a 5-week reminder, central bills record, CSV for the accountant. |
+| **Bundles** | Family (PD27A) and tribunal bundles: hyperlinked index, bookmarks, page numbers, typed/spoken commands. |
+| **Ask AI** | Summaries, client emails, translation, refusal letter review, country research, skeleton drafts, with anonymising and citation checks. Shows the cost of each request. |
+| **Moving from another system** | Matter list, client details and matter balances (CSV/Excel) with column matching, plus document folders matched to matters. |
+| **Phone** | Works as an app on phones (Add to Home Screen). Nothing is stored on the phone. |
+| **Security** | HTTPS inside the office, phone-code sign-in, lockout after 5 wrong tries, staff management, nightly encrypted backups. |
+
+## Installing in the office (Windows)
+
+Two installers are built automatically on GitHub (Actions tab > latest "Build Windows installers" run > Vellum-installers):
+
+1. **Vellum-Main-PC-Setup.exe** (also published as Casebook-Main-PC-Setup.exe, the name the updater looks for): run on ONE office PC, signed in as the person who will normally use that PC. It:
+   - keeps all files in `C:\ProgramData\Casebook`, locked so only that Windows user and administrators can open the folder;
+   - starts Vellum automatically when someone signs in (so the PC must be on and signed in during office hours);
+   - makes the office's own secure (HTTPS) certificate and opens the network port for the office network only;
+   - includes Tesseract so scanned documents become searchable;
+   - shows this PC's name at the end. Write it down.
+   - **Then copy `C:\ProgramData\Casebook\casebook.key` to a USB stick and lock it away.** Without it, files and backups can't be opened.
+2. **Vellum-App-Setup.exe**: run on every other office PC. It asks for the main PC's name, sets up the secure connection and puts a **Vellum** icon on the desktop. The icon opens Vellum in its own window (it uses Microsoft Edge, which every Windows PC has).
+
+First time: open Vellum on the main PC and create the admin account. Then go to **Settings** to add staff, paste the AI key, and check backups. Each person sets up the 6-digit phone code (Microsoft Authenticator) the first time they sign in.
+
+Also recommended on the main PC: turn on BitLocker (Windows Pro), point backups at an external drive (`backup_dir` in `C:\ProgramData\Casebook\config.json`), and keep Windows updated.
+
+## Running it in the cloud (recommended)
+
+Vellum runs on one small server in a UK data centre, so every PC and phone can use it at `https://vellum.sonylaw.com` even when the office is closed. Sign-in is password plus 6-digit code.
+
+**What it costs (Dec 2026):** a 2 CPU / 4 GB server in London, about £20 a month (DigitalOcean, AWS Lightsail or Azure UK South all have UK data centres and a data processing agreement), plus optional UK object storage for off-site backups, about £5 a month.
+
+**Setting it up (once, about 20 minutes):**
+1. Create the server: Ubuntu 24.04, London region, 2 CPU / 4 GB RAM, with SSH key sign-in only. Switch on the provider's weekly backups.
+2. In the firm's DNS (where sonylaw.com is managed), add an `A` record `vellum` pointing at the server's IP address.
+3. Sign in to the server and run:
+   `curl -fsSL https://raw.githubusercontent.com/DanyCoding6/sonylaw-casebook/main/deploy/setup.sh | sudo bash`
+   It asks for the web address, switches on the firewall and automatic security updates, builds Vellum and gets an HTTPS certificate.
+4. It prints the **encryption key**. Put it in the firm's password manager straight away. It also prints a **set-up code**; you need it once, to create the admin account at the web address.
+5. Optional: off-site backups. Create a bucket in UK object storage, put its details in `/opt/casebook/.env` (`CASEBOOK_S3_*`), then run `cd /opt/casebook && docker compose up -d`. Nightly encrypted backups are copied there. The key is never uploaded.
+
+**Updates:** at 3am the server fetches the latest version from GitHub and rebuilds itself if anything changed. Push to `main` and it's live the next morning. To update straight away: `sudo bash /opt/casebook/src/deploy/update.sh --force`.
+
+**Security in the cloud:** HTTPS only (HSTS), password + 6-digit code for everyone, lockout after 5 wrong tries per person and 20 per connection, every document encrypted with a key kept apart from the data, firewall allowing only web and SSH, automatic security updates, fail2ban on SSH, the activity log for every sign-in and document view.
+
+## Phone access from outside the office (Tailscale, office-PC set-up only)
+
+Vellum stays on the office PC. Tailscale makes a private link that only phones signed in to the firm's Tailscale account can use. No ports are opened on the office router and nothing is stored on the phones.
+
+**Cost:** Tailscale's free Personal plan is for non-commercial use only, so a law firm needs the **Standard** plan, $8 per user per month (Dec 2026). Only people who use Vellum away from the office need a Tailscale user.
+
+One-off setup (admin, about 15 minutes):
+
+1. Create the firm's Tailscale account at tailscale.com using a firm Microsoft or Google sign-in, and choose the Standard plan.
+2. In the Tailscale admin console, open **DNS**: switch on **MagicDNS** and **HTTPS Certificates**.
+3. On the main office PC, install Tailscale for Windows and sign in. In the admin console, click the PC and choose **Disable key expiry** so it never drops off.
+4. On the main PC, open Start › **Vellum phone access (Tailscale)**. It switches the link on and copies the phone address (like `https://office-pc.tail1234.ts.net`).
+5. In Vellum, go to **Settings › Phone access**, paste the address and click Save.
+6. Each person installs the Tailscale app on their phone, signs in, then opens **On your phone** in Vellum on their PC and scans the QR code. Then Add to Home Screen.
+
+Keep it locked down: in the admin console **Access controls**, only allow phones to reach the main PC on port 443 (the default policy lets every device reach every other device). Turn on two-step sign-in on the account used for Tailscale. If a phone is lost, remove it under **Machines** straight away. To switch phone access off: run `tailscale serve reset` on the main PC.
+
+Note: the address shows the PC's name to Tailscale's public certificate log (that's how HTTPS certificates work), so give the PC a plain name like `office-pc`, not a client's name.
+
+## Running it for development
+
+```
+pip install -r requirements.txt
+python seed_demo.py            # demo users and made-up clients
+uvicorn app.main:app --port 8765
+```
+Open http://localhost:8765 and sign in as `solicitor` / `changeme` (you'll be asked to set up the phone code).
+To run like the office server (HTTPS, data in ./home): `python casebook_server.py`.
+
+## Done since the first prototype
+- Two-step sign-in with an authenticator app, lockout after 5 wrong tries, admin Staff page.
+- Nightly encrypted backups (keeps 30), restore tested.
+- Scanned PDFs and photos are read (OCR) on the office PC, so bundles are searchable and AI requests can be anonymised.
+- Word documents are turned into PDF using the office's own copy of Word.
+
+## Still to do before real use
+- [ ] Try the installers on the office PCs (built and smoke-tested on GitHub's Windows machines, not yet on real office PCs).
+- [ ] Update the firm's privacy notice and data protection records; data protection impact assessment (special category data).
+- [ ] Bring Sony Law's files across from the old system.
+- [ ] Proper billing: invoice PDFs, VAT. Client money must stay in an SRA Accounts Rules compliant system; this app only tracks it.
+- [ ] Test the AI with the firm's API key and check costs.
+
+## Ideas for next versions
+- Time recording and invoice generation.
+- Email: file emails from Outlook into a matter; send AI-drafted emails to Outlook as drafts.
+- Key-date calculator from directions (e.g. bundle due 5 working days before hearing).
+- Gov.uk form prefill from matter data (FLR(M) etc.), with the solicitor checking and submitting.
+- Meeting transcription saved straight to the matter.
+- Precedents library for letters and statements in Word.

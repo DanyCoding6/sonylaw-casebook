@@ -1,0 +1,18 @@
+fastapi
+uvicorn
+python-multipart
+pypdf
+pypdfium2
+reportlab
+pillow
+cryptography
+python-docx
+anthropic
+pyotp
+qrcode
+pytesseract
+pywin32; sys_platform == "win32"
+olefile
+openpyxl
+faster-whisper
+tzdata

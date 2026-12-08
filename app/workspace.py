@@ -1,0 +1,301 @@
+"""Practice features: cards (people and organisations on a matter), conflict checks,
+the firm calendar (with an Outlook feed), suggested time entries, and reports."""
+import datetime
+import re
+import secrets
+
+from . import db
+
+ROLES = ["Other side", "Other side's solicitor", "Court or tribunal", "Home Office", "Counsel", "Interpreter",
+         "Expert", "Sponsor", "Child", "Family member", "Referrer", "Other"]
+
+
+# ---------- cards ----------
+
+def card_rows(matter_id):
+    return db.rows("""SELECT mc.id AS link_id, mc.role, mc.reference AS matter_reference, c.*
+                      FROM matter_cards mc JOIN cards c ON c.id=mc.card_id WHERE mc.matter_id=?
+                      ORDER BY mc.role, c.name""", matter_id)
+
+
+def find_cards(q, limit=20):
+    like = f"%{q.strip()}%"
+    return db.rows("""SELECT c.*, (SELECT group_concat(DISTINCT mc.role) FROM matter_cards mc WHERE mc.card_id=c.id) AS roles
+                      FROM cards c WHERE c.name LIKE ? OR c.organisation LIKE ? OR c.email LIKE ? ORDER BY c.name LIMIT ?""",
+                   like, like, like, limit)
+
+
+# ---------- conflict check ----------
+
+def _norm(s):
+    return re.sub(r"[^a-z0-9 ]", "", (s or "").lower()).strip()
+
+
+def conflict_check(names: list[str]) -> list[dict]:
+    """Everywhere a name appears: clients, cards on any matter, matter descriptions and documents."""
+    hits = []
+    for raw in names:
+        n = _norm(raw)
+        if len(n) < 3:
+            continue
+        like = f"%{n}%"
+        parts = [p for p in n.split() if len(p) >= 2]
+        for c in db.rows("SELECT id, name FROM clients WHERE lower(name) LIKE ?", like):
+            for m in db.rows("SELECT id, ref, title, status FROM matters WHERE client_id=?", c["id"]):
+                hits.append({"name": raw, "where": "Client", "detail": f"{c['name']} is the client on {m['ref']} ({m['title']}, {m['status']})",
+                             "matter_id": m["id"], "level": "client"})
+        for r in db.rows("""SELECT c.name, c.organisation, mc.role, m.id AS matter_id, m.ref, m.title, cl.name AS client
+                            FROM cards c JOIN matter_cards mc ON mc.card_id=c.id JOIN matters m ON m.id=mc.matter_id
+                            JOIN clients cl ON cl.id=m.client_id
+                            WHERE lower(c.name) LIKE ? OR lower(c.organisation) LIKE ?""", like, like):
+            level = "conflict" if r["role"] in ("Other side", "Other side's solicitor") else "note"
+            hits.append({"name": raw, "where": r["role"], "detail": f"{r['name']}{' (' + r['organisation'] + ')' if r['organisation'] else ''} "
+                         f"is {r['role'].lower()} on {r['ref']} for {r['client']}", "matter_id": r["matter_id"], "level": level})
+        if len(parts) >= 2:
+            fts = " ".join(f'"{p}"' for p in parts)
+            try:
+                rows = db.rows("""SELECT t.document_id, t.matter_id FROM doc_text t WHERE doc_text MATCH ? LIMIT 8""", fts)
+            except Exception:
+                rows = []
+            for r in rows:
+                d = db.one("""SELECT d.filename, m.ref FROM documents d JOIN matters m ON m.id=d.matter_id
+                              WHERE d.id=? AND d.deleted_at IS NULL""", r["document_id"])
+                if d:
+                    hits.append({"name": raw, "where": "Document", "detail": f"Named in “{d['filename']}” on {d['ref']}",
+                                 "matter_id": r["matter_id"], "level": "note"})
+    seen, out = set(), []
+    for h in hits:
+        k = (h["name"], h["detail"])
+        if k not in seen:
+            seen.add(k)
+            out.append(h)
+    return out
+
+
+def record_check(names, hits, who, matter_id=None):
+    result = "No matches found" if not hits else (
+        f"{sum(h['level'] == 'conflict' for h in hits)} possible conflict(s), {len(hits)} match(es)")
+    return db.run("INSERT INTO conflict_checks(names, result, hits, matter_id, checked_by) VALUES (?,?,?,?,?)",
+                  "; ".join(names), result, len(hits), matter_id, who)
+
+
+# ---------- calendar ----------
+
+def events(start: str, end: str):
+    out = []
+    for m in db.rows("""SELECT m.id, m.ref, m.title, m.next_date, m.next_date_note, m.person_responsible, m.fee_earner, c.name AS client
+                        FROM matters m JOIN clients c ON c.id=m.client_id
+                        WHERE m.next_date BETWEEN ? AND ? AND m.status != 'Closed'""", start, end):
+        out.append({"date": m["next_date"], "kind": "key date", "title": m["next_date_note"] or "Key date",
+                    "matter_id": m["id"], "ref": m["ref"], "client": m["client"], "who": m["person_responsible"] or m["fee_earner"]})
+    for t in db.rows("""SELECT t.id, t.title, t.due_date, t.assigned_to, t.done, t.kind AS tkind, t.urgent, m.id AS matter_id, m.ref, c.name AS client
+                        FROM tasks t LEFT JOIN matters m ON m.id=t.matter_id LEFT JOIN clients c ON c.id=m.client_id
+                        WHERE t.due_date BETWEEN ? AND ? AND COALESCE(t.dismissed,0)=0""", start, end):
+        key = t["tkind"] in ("deadline", "hearing")
+        out.append({"date": t["due_date"], "kind": "key date" if key else "task", "title": t["title"], "done": t["done"], "task_id": t["id"],
+                    "urgent": t["urgent"], "matter_id": t["matter_id"], "ref": t["ref"], "client": t["client"], "who": t["assigned_to"]})
+    out += bookings(start, end)
+    return sorted(out, key=lambda e: (e["date"], e["kind"] != "key date", e.get("time") or ""))
+
+
+# ---------- the firm's bookings calendar (Google Calendar, via its secret iCal address) ----------
+
+_BOOK = {"at": 0.0, "events": [], "error": ""}
+
+
+def _ics_dt(v: str):
+    """(date iso, 'HH:MM' or '') from an iCal DTSTART value, shown in UK time."""
+    v = v.strip()
+    if len(v) == 8:
+        return f"{v[:4]}-{v[4:6]}-{v[6:8]}", ""
+    try:
+        dt = datetime.datetime.strptime(v[:15], "%Y%m%dT%H%M%S")
+        if v.endswith("Z"):
+            from zoneinfo import ZoneInfo
+            dt = dt.replace(tzinfo=datetime.timezone.utc).astimezone(ZoneInfo("Europe/London"))
+        return dt.date().isoformat(), dt.strftime("%H:%M")
+    except Exception:
+        return "", ""
+
+
+def parse_ics(text: str):
+    text = re.sub(r"\r?\n[ \t]", "", text)        # unfold long lines
+    out, cur = [], None
+    for line in text.splitlines():
+        if line == "BEGIN:VEVENT":
+            cur = {}
+        elif line == "END:VEVENT" and cur is not None:
+            if cur.get("date"):
+                out.append(cur)
+            cur = None
+        elif cur is not None and ":" in line:
+            k, v = line.split(":", 1)
+            key = k.split(";")[0]
+            if key == "DTSTART":
+                cur["date"], cur["time"] = _ics_dt(v)
+            elif key == "DTEND":
+                cur["end_date"], cur["end"] = _ics_dt(v)
+            elif key == "LOCATION":
+                cur["where"] = v.replace("\\,", ",")[:120]
+            elif key == "SUMMARY":
+                cur["title"] = v.replace("\\,", ",").replace("\\;", ";").replace("\\n", " ")[:200]
+            elif key == "STATUS" and v.strip().upper() == "CANCELLED":
+                cur["cancelled"] = True
+    return [e for e in out if not e.get("cancelled")]
+
+
+def bookings(start: str, end: str):
+    import time
+    import urllib.request
+    url = db.setting("bookings_ics_url")
+    if not url:
+        return []
+    if time.time() - _BOOK["at"] > 600:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Vellum"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                _BOOK["events"] = parse_ics(r.read().decode("utf-8", "replace"))
+            _BOOK["error"] = ""
+        except Exception as e:
+            _BOOK["error"] = f"Couldn't read the bookings calendar ({e.__class__.__name__})"
+        _BOOK["at"] = time.time()
+    return [{"date": e["date"], "time": e.get("time", ""), "end": e.get("end", "") if e.get("end_date") == e["date"] else "",
+             "where": e.get("where", ""), "kind": "booking", "title": e.get("title") or "Booking",
+             "matter_id": None, "ref": "", "client": "", "who": ""}
+            for e in _BOOK["events"] if start <= e["date"] <= end]
+
+
+def calendar_token(user_id):
+    u = db.one("SELECT calendar_token FROM users WHERE id=?", user_id)
+    if u and u["calendar_token"]:
+        return u["calendar_token"]
+    tok = secrets.token_urlsafe(24)
+    db.run("UPDATE users SET calendar_token=? WHERE id=?", tok, user_id)
+    return tok
+
+
+def _ics_text(s):
+    return re.sub(r"([,;\\])", r"\\\1", (s or "").replace("\n", " "))[:200]
+
+
+def ics(user):
+    """An Outlook / phone calendar feed. Only matter references and what's due: no client names."""
+    today = datetime.date.today()
+    evs = events((today - datetime.timedelta(days=60)).isoformat(), (today + datetime.timedelta(days=400)).isoformat())
+    mine = [e for e in evs if e["kind"] != "booking" and not e.get("done")
+            and (e["kind"] == "key date" or not e["who"] or e["who"] == user["name"])]
+    now = datetime.datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Sony Law//Vellum//EN", "CALSCALE:GREGORIAN",
+             "X-WR-CALNAME:Vellum", "REFRESH-INTERVAL;VALUE=DURATION:PT1H"]
+    for i, e in enumerate(mine):
+        d = e["date"].replace("-", "")
+        nd = (datetime.date.fromisoformat(e["date"]) + datetime.timedelta(days=1)).strftime("%Y%m%d")
+        uid = f"{e['kind'].replace(' ', '')}-{e.get('task_id') or e['matter_id']}-{d}@casebook"
+        lines += ["BEGIN:VEVENT", f"UID:{uid}", f"DTSTAMP:{now}", f"DTSTART;VALUE=DATE:{d}", f"DTEND;VALUE=DATE:{nd}",
+                  f"SUMMARY:{_ics_text((e['ref'] + ': ' if e['ref'] else '') + e['title'])}",
+                  "TRANSP:TRANSPARENT",
+                  # reminders: 9am the day before, and a week before for hearings and key dates
+                  "BEGIN:VALARM", "ACTION:DISPLAY", f"DESCRIPTION:{_ics_text('Due tomorrow: ' + e['title'])}",
+                  "TRIGGER:-PT15H", "END:VALARM"]
+        if e["kind"] == "key date":
+            lines += ["BEGIN:VALARM", "ACTION:DISPLAY", f"DESCRIPTION:{_ics_text('In a week: ' + e['title'])}",
+                      "TRIGGER:-P6DT15H", "END:VALARM"]
+        lines.append("END:VEVENT")
+    lines.append("END:VCALENDAR")
+    return "\r\n".join(lines) + "\r\n"
+
+
+# ---------- suggested time ----------
+
+UNIT = 6   # minutes: the usual 0.1 hour unit
+WEIGHTS = {"document_uploaded": 3, "document_new_version": 12, "document_viewed": 2, "sensitive_document_viewed": 2,
+           "ai_request": 6, "assistant_asked": 12, "invoice_created": 6, "bundle_generated": 18, "bundle_command": 3,
+           "task_added": 2, "deadlines_added": 3, "matter_updated": 2, "whatsapp_imported": 6, "letter_created": 12,
+           "note_added": 6, "accounts_": 3}
+LABELS = {"document_uploaded": "adding documents", "document_new_version": "drafting in Word", "document_viewed": "reading documents",
+          "sensitive_document_viewed": "reading documents", "ai_request": "reviewing AI drafts", "assistant_asked": "preparing work with the Assistant",
+          "invoice_created": "billing", "bundle_generated": "preparing the bundle", "bundle_command": "preparing the bundle",
+          "task_added": "planning", "deadlines_added": "diarising deadlines", "matter_updated": "updating the file",
+          "whatsapp_imported": "reviewing WhatsApp messages", "letter_created": "drafting a letter", "note_added": "file note",
+          "email_out": "emails sent", "email_in": "reading emails"}
+
+
+def suggest_time(user, day: str):
+    acts = db.rows("""SELECT action, matter_id, detail FROM audit WHERE username=? AND matter_id IS NOT NULL
+                      AND date(at, 'localtime')=?""", user["username"], day)
+    per = {}
+    for a in acts:
+        key = a["action"] if a["action"] in WEIGHTS else ("accounts_" if a["action"].startswith("accounts_") else None)
+        if not key:
+            continue
+        per.setdefault(a["matter_id"], []).append(key)
+    for e in db.rows("""SELECT i.matter_id, i.direction FROM mail_items i JOIN mailboxes b ON b.id=i.mailbox_id
+                        WHERE b.user_id=? AND i.status='filed' AND date(i.sent_on)=?""", user["id"], day):
+        per.setdefault(e["matter_id"], []).append("email_" + e["direction"])
+    weights = {**WEIGHTS, "email_out": 6, "email_in": 3}
+    out = []
+    for mid, keys in per.items():
+        caps = {}
+        mins = 0
+        for k in keys:
+            w = weights.get(k, 0)
+            if k in ("document_viewed", "sensitive_document_viewed"):
+                if caps.get("view", 0) >= 12:
+                    continue
+                caps["view"] = caps.get("view", 0) + w
+            mins += w
+        done = db.one("SELECT COALESCE(SUM(minutes),0) AS m FROM time_entries WHERE matter_id=? AND user_name=? AND entry_date=?",
+                      mid, user["name"], day)["m"]
+        mins = max(0, mins - done)
+        if mins < 3:
+            continue
+        mins = max(UNIT, round(mins / UNIT) * UNIT)
+        m = db.one("SELECT m.id, m.ref, m.title, m.area, c.name AS client FROM matters m JOIN clients c ON c.id=m.client_id WHERE m.id=?", mid)
+        if not m:
+            continue
+        what = []
+        for k in keys:
+            lab = LABELS.get(k)
+            if lab and lab not in what:
+                what.append(lab)
+        desc = ", ".join(what[:4])
+        out.append({"matter_id": mid, "ref": m["ref"], "client": m["client"], "title": m["title"], "area": m["area"],
+                    "minutes": mins, "description": desc[:1].upper() + desc[1:], "already": done})
+    return sorted(out, key=lambda r: -r["minutes"])
+
+
+# ---------- reports ----------
+
+def reports(user_rate):
+    today = datetime.date.today()
+    year_start = today.replace(month=1, day=1).isoformat()
+    month_start = today.replace(day=1).isoformat()
+    wip = db.rows("""SELECT t.matter_id, t.user_name, t.minutes, t.rate_pence, m.ref, m.title, c.name AS client
+                     FROM time_entries t JOIN matters m ON m.id=t.matter_id JOIN clients c ON c.id=m.client_id
+                     WHERE t.invoice_id IS NULL""")
+    by_matter, by_person = {}, {}
+    for t in wip:
+        v = round(t["minutes"] / 60 * (t["rate_pence"] or user_rate(t["user_name"])))
+        bm = by_matter.setdefault(t["matter_id"], {"matter_id": t["matter_id"], "ref": t["ref"], "client": t["client"],
+                                                   "title": t["title"], "minutes": 0, "value": 0})
+        bm["minutes"] += t["minutes"]
+        bm["value"] += v
+        bp = by_person.setdefault(t["user_name"] or "?", {"name": t["user_name"] or "?", "minutes": 0, "value": 0})
+        bp["minutes"] += t["minutes"]
+        bp["value"] += v
+    return {
+        "wip_matters": sorted(by_matter.values(), key=lambda r: -r["value"]),
+        "wip_people": sorted(by_person.values(), key=lambda r: -r["value"]),
+        "billed_people": db.rows("""SELECT COALESCE(created_by,'?') AS name,
+                 SUM(CASE WHEN issue_date>=? THEN net_pence ELSE 0 END) AS month, SUM(net_pence) AS year
+                 FROM invoices WHERE issue_date>=? GROUP BY created_by ORDER BY year DESC""", month_start, year_start),
+        "time_people": db.rows("""SELECT user_name AS name, SUM(CASE WHEN entry_date>=? THEN minutes ELSE 0 END) AS month,
+                 SUM(minutes) AS year FROM time_entries WHERE entry_date>=? GROUP BY user_name ORDER BY year DESC""",
+                               month_start, year_start),
+        "opened": db.rows("""SELECT area, COALESCE(matter_type, title) AS type, COUNT(*) AS n,
+                 SUM(CASE WHEN status='Open' THEN 1 ELSE 0 END) AS open FROM matters
+                 WHERE created_at>=? GROUP BY area, COALESCE(matter_type, title) ORDER BY n DESC""", year_start),
+        "referrers": db.rows("""SELECT COALESCE(NULLIF(referrer,''),'Not recorded') AS referrer, COUNT(*) AS n FROM matters
+                 WHERE created_at>=? GROUP BY 1 ORDER BY n DESC""", year_start),
+        "conflicts": db.rows("SELECT * FROM conflict_checks ORDER BY id DESC LIMIT 30"),
+    }
