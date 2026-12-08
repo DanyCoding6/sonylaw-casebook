@@ -28,7 +28,7 @@ import urllib.parse
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from . import assistant, crypto, currency, db, lawupdates, playbook, workspace
+from . import assistant, clientcare, crypto, currency, db, lawupdates, playbook, workspace
 
 router = APIRouter()
 
@@ -302,8 +302,14 @@ TOOLS = [
      "inputSchema": _schema({"document_id": {"type": "integer"}, "values": {"type": "object", "additionalProperties": {"type": "string"}}, "filename": {"type": "string"}}, ["document_id", "values"])},
     {"name": "save_official_form", "description": "Download an official blank form or guidance file from a GOV.UK, justice.gov.uk or judiciary.uk address and save it on the matter, so it can be read or filled.",
      "inputSchema": _schema({"matter_id": {"type": "integer"}, "url": {"type": "string"}, "filename": {"type": "string"}}, ["matter_id", "url"])},
+    {"name": "client_progress", "description": "Where a matter stands for the client: its stages and the current one, when the client was last updated, and the documents still needed from the client (with how often they've been chased).",
+     "inputSchema": _schema({"matter_id": {"type": "integer"}}, ["matter_id"])},
+    {"name": "set_stage", "description": "Move a matter to one of its stages (use client_progress for the names). This only records the stage: nothing is sent to the client.",
+     "inputSchema": _schema({"matter_id": {"type": "integer"}, "stage": {"type": "string"}}, ["matter_id", "stage"])},
+    {"name": "ask_client_for", "description": "Add documents or information to the matter's 'Still needed from the client' list, one short item each (e.g. 'Bank statements for the last 6 months'). Staff then chase the client from Vellum. Nothing is sent automatically.",
+     "inputSchema": _schema({"matter_id": {"type": "integer"}, "items": {"type": "array", "items": {"type": "string"}}}, ["matter_id", "items"])},
 ]
-READ_ONLY = {"search_vellum", "how_we_work", "read_example", "list_matters", "matter_overview", "read_document", "form_fields", "my_todo", "calendar", "law_updates", "convert_currency"}
+READ_ONLY = {"search_vellum", "client_progress", "how_we_work", "read_example", "list_matters", "matter_overview", "read_document", "form_fields", "my_todo", "calendar", "law_updates", "convert_currency"}
 for t in TOOLS:
     t["annotations"] = {"readOnlyHint": t["name"] in READ_ONLY, "destructiveHint": False}
 
@@ -400,6 +406,33 @@ def call(name: str, a: dict, u: dict):
     if name == "convert_currency":
         r = currency.convert(float(a["amount"]), a["currency"], a.get("date") or None, u["name"])
         return r["text"] if not r.get("needed") else f"No OANDA rate available automatically. Check {r['link']}"
+    if name in ("client_progress", "set_stage", "ask_client_for"):
+        m = db.one("SELECT * FROM matters WHERE id=?", a.get("matter_id"))
+        if not m:
+            return "No such matter"
+        m = dict(m)
+        if name == "set_stage":
+            if a["stage"] not in clientcare.stage_names(m):
+                return "Not one of this matter's stages: " + ", ".join(clientcare.stage_names(m))
+            clientcare.set_stage(m["id"], a["stage"], chat["who"])
+            db.audit(u["username"], "stage_changed", m["id"], a["stage"] + " (via Claude)")
+            return f"Moved to \"{a['stage']}\". Nothing was sent to the client: staff send the update from Vellum."
+        if name == "ask_client_for":
+            have = {n["item"].lower() for n in clientcare.needs(m["id"], open_only=True)}
+            items = [str(x).strip()[:200] for x in a.get("items") or [] if str(x).strip() and str(x).strip().lower() not in have]
+            for it in items:
+                db.run("INSERT INTO client_needs(matter_id, item, created_by) VALUES (?,?,?)", m["id"], it, chat["who"])
+            return f"Added {len(items)} item(s) to the list of things still needed from the client." if items else "Those are already on the list."
+        p = clientcare.progress(m)
+        lines = [f"Stages: {' > '.join(p['stages'])}", f"Current stage: {p['stage'] or 'not set'}",
+                 f"Client last updated: {p['last_update_at'] or 'never'}" + (f" ({p['days_since_update']} days ago)" if p["last_update_at"] else "")
+                 + (" - an update is due" if p["update_due"] else "")]
+        owed = [n for n in p["needs"] if not n["received_at"]]
+        lines.append("Still needed from the client:" + ("".join(f"\n- {n['item']} (asked {n['requested_at']}" + (f", chased {n['chase_count']}x" if n["chase_count"] else "") + ")" for n in owed) if owed else " nothing"))
+        got = [n for n in p["needs"] if n["received_at"]]
+        if got:
+            lines.append("Received: " + "; ".join(f"{n['item']} ({n['received_at']})" for n in got))
+        return "\n".join(lines)
     return f"Unknown tool {name}"
 
 
@@ -440,7 +473,7 @@ PROMPTS = [
              "the client explaining the options. Save both on the matter with write_document. Don't send anything."},
     {"name": "client_update", "title": "Update the client",
      "description": "A short plain-English update email for the client, saved as a draft.",
-     "text": _FIND + "Draft a short, plain-English email to the client saying where their matter is, what we are waiting for, what they need "
+     "text": _FIND + "Check client_progress for the stage and anything still needed from the client. Draft a short, plain-English email to the client saying where their matter is, what we are waiting for, what they need "
              "to do (with dates) and what happens next. Save it on the matter with write_document as \"Client update\". Don't send it."},
     {"name": "chronology", "title": "Make a chronology",
      "description": "Every dated event in a table, with the document it comes from and conflicts flagged.",

@@ -1,5 +1,6 @@
 import io
 import mimetypes
+import json
 import os
 import re
 import secrets
@@ -10,7 +11,8 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, crypto, bundles, ai, commands, ocr, backup, search, emails, migrate, practice, accounts, voice, lawupdates, mailsync, assistant, playbook, whatsapp, officeaddin, workspace, currency, deadlines
+from . import db, crypto, bundles, ai, commands, ocr, backup, search, emails, migrate, practice, accounts, voice, lawupdates, mailsync, assistant, playbook, whatsapp, officeaddin, workspace, currency, deadlines, clientcare, enquiries
+from . import export as exporter
 from . import currency as currency_mod
 from . import mcpserver, xero, compliance, address
 import urllib.parse
@@ -32,6 +34,8 @@ def _startup():
     currency.init()
     deadlines.init()
     compliance.init()
+    clientcare.init()
+    enquiries.init()
     if os.environ.get("CASEBOOK_NO_WARMUP") != "1":
         voice.warm_up()
     mcpserver.init()
@@ -187,6 +191,7 @@ class NewUser(BaseModel):
     password: str
     role: str = "staff"
     job_title: str = ""
+    experience: str = ""
     hourly_rate: float | None = None
     setup_code: str | None = None
 
@@ -226,7 +231,7 @@ def first_setup(body: NewUser):
 
 @app.get("/api/staff")
 def staff(u=Depends(admin)):
-    return db.rows("SELECT id, username, name, role, job_title, hourly_rate_pence, totp_secret IS NOT NULL AS has_2fa FROM users ORDER BY name")
+    return db.rows("SELECT id, username, name, role, job_title, experience, hourly_rate_pence, totp_secret IS NOT NULL AS has_2fa FROM users ORDER BY name")
 
 
 @app.post("/api/staff")
@@ -234,9 +239,9 @@ def add_staff(body: NewUser, u=Depends(admin)):
     _check_pw(body.password)
     if db.one("SELECT 1 FROM users WHERE username=?", body.username.lower().strip()):
         raise HTTPException(400, "That username is taken")
-    db.run("INSERT INTO users(username, name, pw_hash, role, job_title, hourly_rate_pence) VALUES (?,?,?,?,?,?)",
+    db.run("INSERT INTO users(username, name, pw_hash, role, job_title, experience, hourly_rate_pence) VALUES (?,?,?,?,?,?,?)",
            body.username.lower().strip(), body.name, crypto.hash_pw(body.password),
-           "admin" if body.role == "admin" else "staff", body.job_title,
+           "admin" if body.role == "admin" else "staff", body.job_title, body.experience or None,
            round(body.hourly_rate * 100) if body.hourly_rate else None)
     db.audit(u["username"], "staff_added", None, body.username)
     return {"ok": True}
@@ -255,6 +260,8 @@ def reset_staff(sid: int, body: dict, u=Depends(admin)):
         db.run("UPDATE users SET hourly_rate_pence=? WHERE id=?", round(float(r) * 100) if r not in (None, "") else None, sid)
     if "job_title" in body:
         db.run("UPDATE users SET job_title=? WHERE id=?", body["job_title"], sid)
+    if "experience" in body:
+        db.run("UPDATE users SET experience=? WHERE id=?", (body["experience"] or "").strip()[:300], sid)
     if body.get("reset_2fa"):
         db.run("UPDATE users SET totp_secret=NULL WHERE id=?", sid)
     if not (body.get("password") or body.get("reset_2fa")):
@@ -1245,6 +1252,7 @@ def get_matter(mid: int, u=Depends(user)):
     m["undertakings"] = db.rows("SELECT * FROM undertakings WHERE matter_id=? ORDER BY discharged_on IS NOT NULL, given_on DESC", mid)
     m["complaints"] = db.rows("SELECT * FROM complaints WHERE matter_id=? ORDER BY received DESC", mid)
     m["reviews"] = compliance.reviews(mid)
+    m["progress"] = clientcare.progress(m)
     m["wip"] = sum(round(t["minutes"] / 60 * (t["rate_pence"] or user_rate(t["user_name"]))) for t in m["time"] if not t["invoice_id"])
     m["banks_ready"] = bool(db.one("SELECT 1 FROM bank_accounts WHERE kind='client'")) and \
         bool(db.one("SELECT 1 FROM bank_accounts WHERE kind='office'"))
@@ -2204,6 +2212,11 @@ def _matter_record(mid: int) -> str:
         out.append(f"{t['tx_date']} {t['account']} account: {t['description'] or t['kind']} £{t['amount_pence'] / 100:,.2f}")
     mins = sum(t["minutes"] for t in m["time"])
     out.append(f"Time recorded: {mins // 60}h {mins % 60}m.")
+    pr = m.get("progress") or {}
+    if pr.get("stage"):
+        out.append(f"Stage: {pr['stage']} (stages: {' > '.join(pr['stages'])}). Last update to the client: {pr.get('last_update_at') or 'none recorded'}.")
+    for n in pr.get("needs", []):
+        out.append(f"Asked the client for: {n['item']} ({'received ' + n['received_at'] if n['received_at'] else 'still outstanding, asked ' + (n['requested_at'] or '') + (', chased ' + str(n['chase_count']) + ' times' if n['chase_count'] else '')})")
     return "\n".join(out) + "\n</matter_record>"
 
 
@@ -2791,6 +2804,343 @@ def add_review(mid: int, body: dict, u=Depends(admin)):
                u["name"], (date.today() + timedelta(days=14)).isoformat())
     db.audit(u["username"], "file_reviewed", mid, body["outcome"])
     return {"ok": True}
+
+
+
+# ---------------- keeping clients informed: stages, updates, chasers ----------------
+
+def _client_of(m):
+    return db.one("SELECT * FROM clients WHERE id=?", m["client_id"])
+
+
+@app.get("/api/matters/{mid}/progress")
+def matter_progress(mid: int, u=Depends(user)):
+    m = matter_or_404(mid)
+    return {**clientcare.progress(m), "usual": clientcare.usual_needs(m)}
+
+
+@app.post("/api/matters/{mid}/stage")
+def matter_stage(mid: int, body: dict, u=Depends(user)):
+    m = matter_or_404(mid)
+    stage = (body.get("stage") or "").strip()
+    if stage not in clientcare.stage_names(m):
+        raise HTTPException(400, "Pick one of this matter's stages")
+    clientcare.set_stage(mid, stage, u["name"])
+    db.audit(u["username"], "stage_changed", mid, stage)
+    m = matter_or_404(mid)
+    return {"ok": True, "draft": clientcare.draft_update(m, _client_of(m), stage)}
+
+
+@app.get("/api/matters/{mid}/client-update")
+def client_update_draft(mid: int, stage: str = "", u=Depends(user)):
+    m = matter_or_404(mid)
+    c = _client_of(m)
+    return {**clientcare.draft_update(m, c, stage or None), "email": c.get("email"), "phone": c.get("phone"), "language": c.get("language")}
+
+
+@app.post("/api/matters/{mid}/client-update/sent")
+def client_update_sent(mid: int, body: dict, u=Depends(user)):
+    matter_or_404(mid)
+    kind = body.get("kind") if body.get("kind") in ("update", "chaser", "review") else "update"
+    channel = body.get("channel") if body.get("channel") in ("email", "whatsapp", "phone", "letter") else "email"
+    clientcare.record_sent(mid, kind, channel, u["name"], body.get("stage") or "", body.get("summary") or "", body.get("need_ids") or [])
+    db.audit(u["username"], f"client_{kind}_sent", mid, channel)
+    return {"ok": True}
+
+
+@app.post("/api/matters/{mid}/needs")
+def add_needs(mid: int, body: dict, u=Depends(user)):
+    m = matter_or_404(mid)
+    items = clientcare.usual_needs(m) if body.get("usual") else [str(x).strip() for x in body.get("items") or []]
+    have = {n["item"].lower() for n in clientcare.needs(mid, open_only=True)}
+    added = 0
+    for it in items:
+        if it and it.lower() not in have:
+            db.run("INSERT INTO client_needs(matter_id, item, created_by) VALUES (?,?,?)", mid, it[:200], u["name"])
+            have.add(it.lower())
+            added += 1
+    db.audit(u["username"], "client_needs_added", mid, f"{added} items")
+    return {"added": added}
+
+
+@app.patch("/api/needs/{nid}")
+def update_need(nid: int, body: dict, u=Depends(user)):
+    n = db.one("SELECT * FROM client_needs WHERE id=?", nid)
+    if not n:
+        raise HTTPException(404)
+    if "received" in body:
+        db.run("UPDATE client_needs SET received_at=? WHERE id=?", date.today().isoformat() if body["received"] else None, nid)
+    if body.get("document_id"):
+        db.run("UPDATE client_needs SET document_id=? WHERE id=?", int(body["document_id"]), nid)
+    if (body.get("item") or "").strip():
+        db.run("UPDATE client_needs SET item=? WHERE id=?", body["item"].strip()[:200], nid)
+    db.audit(u["username"], "client_need_changed", n["matter_id"], n["item"])
+    return {"ok": True}
+
+
+@app.delete("/api/needs/{nid}")
+def delete_need(nid: int, u=Depends(user)):
+    n = db.one("SELECT * FROM client_needs WHERE id=?", nid)
+    if n:
+        db.run("DELETE FROM client_needs WHERE id=?", nid)
+        db.audit(u["username"], "client_need_removed", n["matter_id"], n["item"])
+    return {"ok": True}
+
+
+@app.get("/api/matters/{mid}/chaser")
+def chaser_draft(mid: int, u=Depends(user)):
+    m = matter_or_404(mid)
+    c = _client_of(m)
+    try:
+        return {**clientcare.draft_chaser(m, c), "email": c.get("email"), "phone": c.get("phone"), "language": c.get("language")}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/clientcare/due")
+def clientcare_due(u=Depends(user)):
+    return clientcare.due(u["name"])
+
+
+@app.get("/api/clientcare/settings")
+def clientcare_settings(u=Depends(admin)):
+    return clientcare.settings_view()
+
+
+@app.post("/api/clientcare/settings")
+def clientcare_settings_save(body: dict, u=Depends(admin)):
+    try:
+        clientcare.save_setting(body.get("key") or "", str(body.get("text") or ""))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    db.audit(u["username"], "settings_changed", None, body.get("key"))
+    return {"ok": True}
+
+
+@app.get("/api/matters/{mid}/close-suggestions")
+def close_suggestions(mid: int, u=Depends(user)):
+    return clientcare.close_suggestions(matter_or_404(mid))
+
+
+@app.post("/api/matters/{mid}/reminders")
+def add_reminders(mid: int, body: dict, u=Depends(user)):
+    m = matter_or_404(mid)
+    who = deadlines.owner(m) or u["name"]
+    n = 0
+    for it in body.get("items") or []:
+        if (it.get("title") or "").strip() and it.get("due"):
+            db.run("INSERT INTO tasks(matter_id, title, due_date, assigned_to, created_by, kind) VALUES (?,?,?,?,?,?)",
+                   mid, it["title"].strip()[:300], it["due"], who, u["name"], "reminder")
+            n += 1
+    db.audit(u["username"], "reminders_added", mid, str(n))
+    return {"added": n}
+
+
+@app.get("/api/matters/{mid}/review-request")
+def review_request(mid: int, u=Depends(user)):
+    m = matter_or_404(mid)
+    c = _client_of(m)
+    try:
+        return {**clientcare.draft_review_request(m, c), "email": c.get("email"), "phone": c.get("phone")}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+# ---------------- enquiries, quotes and prices ----------------
+
+ENQ_FIELDS = ("name", "phone", "email", "language", "area", "matter_type", "source", "summary", "status", "assigned_to",
+              "follow_up", "lost_reason", "matter_id")
+
+
+def _enq(eid):
+    e = db.one("SELECT * FROM enquiries WHERE id=?", eid)
+    if not e:
+        raise HTTPException(404, "Enquiry not found")
+    e["quote"] = json.loads(e["quote_json"]) if e["quote_json"] else None
+    return e
+
+
+@app.get("/api/enquiries")
+def list_enquiries(status: str = "open", u=Depends(user)):
+    where = {"open": "status IN ('New','Quoted')", "all": "1=1"}.get(status)
+    args = []
+    if where is None:
+        where, args = "status=?", [status]
+    rows = db.rows(f"SELECT id, created_at, name, phone, email, area, matter_type, source, summary, status, assigned_to, follow_up, "
+                   f"quote_total_pence, quoted_at, lost_reason, matter_id, conflict FROM enquiries WHERE {where} "
+                   f"ORDER BY CASE WHEN status IN ('New','Quoted') THEN 0 ELSE 1 END, COALESCE(follow_up, '9999'), id DESC", *args)
+    counts = {r["status"]: r["n"] for r in db.rows("SELECT status, COUNT(*) AS n FROM enquiries GROUP BY status")}
+    return {"items": rows, "counts": counts, "statuses": enquiries.STATUSES, "sources": enquiries.SOURCES,
+            "lost_reasons": enquiries.LOST_REASONS, "people": [r["name"] for r in db.rows("SELECT name FROM users ORDER BY name")],
+            "due": sum(1 for r in db.rows("SELECT follow_up FROM enquiries WHERE status IN ('New','Quoted') AND follow_up <= ?",
+                                         date.today().isoformat()))}
+
+
+@app.post("/api/enquiries")
+def add_enquiry(body: dict, u=Depends(user)):
+    _need(body, "name")
+    vals = {k: (str(body[k]).strip() if body.get(k) not in (None, "") else None) for k in ENQ_FIELDS if k in body}
+    vals.setdefault("status", "New")
+    vals.setdefault("assigned_to", u["name"])
+    vals.setdefault("follow_up", (date.today() + timedelta(days=1)).isoformat())
+    hits = workspace.conflict_check([vals["name"]])
+    vals["conflict"] = "; ".join(h.get("detail") or h.get("name") or "" for h in hits)[:500] if hits else ""
+    cols = list(vals) + ["created_by"]
+    eid = db.run(f"INSERT INTO enquiries({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", *vals.values(), u["name"])
+    workspace.record_check([vals["name"]], hits, u["name"], None)
+    db.audit(u["username"], "enquiry_added", None, vals["name"])
+    return {"id": eid, "conflicts": hits}
+
+
+@app.get("/api/enquiries/{eid}")
+def get_enquiry(eid: int, u=Depends(user)):
+    return _enq(eid)
+
+
+@app.patch("/api/enquiries/{eid}")
+def update_enquiry(eid: int, body: dict, u=Depends(user)):
+    e = _enq(eid)
+    sets = {k: (body[k] if body[k] not in ("",) else None) for k in ENQ_FIELDS if k in body}
+    if sets.get("status") and sets["status"] not in enquiries.STATUSES:
+        raise HTTPException(400, "Unknown status")
+    if sets.get("status") in ("Instructed", "Lost", "Not for us") and e["status"] != sets["status"]:
+        sets["closed_at"] = date.today().isoformat()
+    elif sets.get("status") in ("New", "Quoted"):
+        sets["closed_at"] = None
+    if sets:
+        db.run(f"UPDATE enquiries SET {', '.join(k + '=?' for k in sets)} WHERE id=?", *sets.values(), eid)
+        db.audit(u["username"], "enquiry_changed", sets.get("matter_id"), f"{e['name']}: {', '.join(sets)}")
+    return {"ok": True}
+
+
+@app.delete("/api/enquiries/{eid}")
+def delete_enquiry(eid: int, u=Depends(admin)):
+    e = _enq(eid)
+    if e["quote_stored"]:
+        crypto.delete(e["quote_stored"])
+    db.run("DELETE FROM enquiries WHERE id=?", eid)
+    db.audit(u["username"], "enquiry_deleted", None, e["name"])
+    return {"ok": True}
+
+
+@app.post("/api/enquiries/{eid}/quote")
+def make_quote(eid: int, body: dict, u=Depends(user)):
+    try:
+        return enquiries.save_quote(eid, body, u["username"])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/enquiries/{eid}/quote.pdf")
+def quote_file(eid: int, u=Depends(user)):
+    e = _enq(eid)
+    if not e["quote_stored"]:
+        raise HTTPException(404, "No quote yet")
+    return Response(crypto.load(e["quote_stored"]), media_type="application/pdf",
+                    headers={"Content-Disposition": f'inline; filename="Quote - {_safe_name(e["name"])}.pdf"'})
+
+
+@app.get("/api/enquiries/{eid}/quote.eml")
+def quote_eml(eid: int, u=Depends(user)):
+    try:
+        raw, name = enquiries.quote_email(eid)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    db.audit(u["username"], "quote_emailed", None, name)
+    return Response(raw, media_type="message/rfc822", headers={"Content-Disposition": f'attachment; filename="{_safe_name(name)}"'})
+
+
+@app.get("/api/enquiries-report")
+def enquiries_report(u=Depends(user)):
+    return enquiries.report()
+
+
+@app.get("/api/prices")
+def list_prices(u=Depends(user)):
+    return {"items": enquiries.prices(), "areas": {k: v["label"] for k, v in practice.MATTER_TYPES.items()}}
+
+
+PRICE_FIELDS = ("area", "matter_type", "service", "basis", "vat", "disbursements", "included", "excluded", "timescale", "publish", "position")
+
+
+def _price_vals(body):
+    vals = {k: body[k] for k in PRICE_FIELDS if k in body}
+    for k in ("fee", "fee_to"):
+        if k in body:
+            v = str(body[k] or "").replace("£", "").replace(",", "").strip()
+            try:
+                vals[k + "_pence"] = round(float(v) * 100) if v else None
+            except ValueError:
+                raise HTTPException(400, "Type the fee as a number, e.g. 1250")
+    for k in ("vat", "publish"):
+        if k in vals:
+            vals[k] = 1 if vals[k] in (1, True, "1", "on", "true") else 0
+    return vals
+
+
+@app.post("/api/prices")
+def add_price(body: dict, u=Depends(admin)):
+    _need(body, "service")
+    vals = _price_vals(body)
+    pid = db.run(f"INSERT INTO prices({','.join(vals)}) VALUES ({','.join('?' * len(vals))})", *vals.values())
+    db.audit(u["username"], "price_added", None, body["service"])
+    return {"id": pid}
+
+
+@app.patch("/api/prices/{pid}")
+def update_price(pid: int, body: dict, u=Depends(admin)):
+    vals = _price_vals(body)
+    if vals:
+        db.run(f"UPDATE prices SET {', '.join(k + '=?' for k in vals)} WHERE id=?", *vals.values(), pid)
+    db.audit(u["username"], "price_changed", None, str(pid))
+    return {"ok": True}
+
+
+@app.delete("/api/prices/{pid}")
+def delete_price(pid: int, u=Depends(admin)):
+    db.run("DELETE FROM prices WHERE id=?", pid)
+    db.audit(u["username"], "price_deleted", None, str(pid))
+    return {"ok": True}
+
+
+@app.post("/api/prices/usual")
+def usual_prices(u=Depends(admin)):
+    return {"added": enquiries.add_usual_services()}
+
+
+@app.get("/api/prices/page.html")
+def price_page(download: int = 0, u=Depends(user)):
+    headers = {"Content-Disposition": 'attachment; filename="our-fees.html"'} if download else {}
+    return Response(enquiries.price_page(), media_type="text/html", headers=headers)
+
+
+# ---------------- export everything ----------------
+
+@app.post("/api/admin/export")
+def export_start(u=Depends(admin)):
+    return exporter.start(u["username"])
+
+
+@app.get("/api/admin/export")
+def export_status(u=Depends(admin)):
+    return exporter.status()
+
+
+@app.get("/api/admin/export/download")
+def export_download(u=Depends(admin)):
+    f = exporter.ready_file()
+    if not f:
+        raise HTTPException(404, "Make the export first")
+    db.audit(u["username"], "export_downloaded", None, os.path.basename(f))
+    return FileResponse(f, media_type="application/zip", filename=os.path.basename(f))
+
+
+@app.get("/api/matters/{mid}/export.zip")
+def export_matter(mid: int, u=Depends(user)):
+    m = matter_or_404(mid)
+    db.audit(u["username"], "matter_exported", mid, m["ref"])
+    return Response(exporter.matter_zip(mid), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{_safe_name(m["ref"])} - whole file.zip"'})
 
 
 app.include_router(mcpserver.router)

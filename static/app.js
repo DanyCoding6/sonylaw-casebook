@@ -89,6 +89,25 @@ async function boot() {
   if (after) { sessionStorage.removeItem("afterLogin"); if (location.hash !== after) { location.hash = after; return; } }
   route();
 }
+// Page colour: each person picks vellum (cream paper, the default) or white. Saved on this computer.
+function setTheme(t) {
+  if (t === "white") document.documentElement.dataset.theme = "white"; else delete document.documentElement.dataset.theme;
+  localStorage.setItem("vellum-theme", t);
+  const mc = document.querySelector('meta[name="theme-color"]'); if (mc) mc.content = t === "white" ? "#f6f8fc" : "#e6dab8";
+}
+$("#themebtn").onclick = (e) => {
+  e.stopPropagation(); hideMenu();
+  const cur = document.documentElement.dataset.theme === "white" ? "white" : "vellum";
+  const m = document.createElement("div"); m.className = "ctxmenu";
+  m.innerHTML = `<div class="hdr">Page colour</div><div class="theme-pick">
+    <button data-t="vellum" class="${cur === "vellum" ? "on" : ""}"><i style="background:linear-gradient(135deg,#e6dab8 50%,#f6efdc 50%)"></i>Vellum</button>
+    <button data-t="white" class="${cur === "white" ? "on" : ""}"><i style="background:linear-gradient(135deg,#f6f8fc 50%,#fff 50%)"></i>White</button></div>`;
+  document.body.append(m);
+  const r = e.currentTarget.getBoundingClientRect();
+  m.style.left = Math.max(8, r.left - 60) + "px"; m.style.top = (r.top - m.offsetHeight - 8) + "px";
+  m.querySelectorAll("[data-t]").forEach((b) => (b.onclick = () => { setTheme(b.dataset.t); hideMenu(); }));
+  setTimeout(() => document.addEventListener("click", hideMenu, { once: true }));
+};
 $("#logout").onclick = async () => { await api("/api/logout", { method: "POST" }); showLogin(); };
 $("#search").onfocus = $("#search").onclick = () => { $("#search").blur(); openPalette(""); };
 window.onhashchange = () => { document.body.classList.remove("menu-open"); route(); };
@@ -133,6 +152,7 @@ function route() {
   window.scrollTo(0, 0);
   if (!parts.length) return viewToday();
   if (parts[0] === "matters") return viewMatters(q.get("q") || "");
+  if (parts[0] === "enquiries") return viewEnquiries(parts[1]);
   if (parts[0] === "new") return viewNew();
   if (parts[0] === "matter") return viewMatter(+parts[1], parts[2] || "overview");
   if (parts[0] === "bundle") return viewBundle(+parts[1]);
@@ -472,6 +492,7 @@ async function refreshMailCount() {
   try { const r = await api("/api/mail/count"); const b = $("#mailcount"); b.hidden = !r.unfiled; b.textContent = r.unfiled; } catch {}
   try { const r = await api("/api/tocheck/count"); const b = $("#checkcount"); b.hidden = !r.count; b.textContent = r.count; } catch {}
   try { const r = await api("/api/todo/count"); const b = $("#todocount"); b.hidden = !r.count; b.textContent = r.count; } catch {}
+  try { const r = await api("/api/enquiries?status=open"); const b = $("#enqcount"); b.hidden = !r.due; b.textContent = r.due; } catch {}
 }
 
 // ---------- To check: everything the AI made waits here until a person approves it ----------
@@ -649,7 +670,10 @@ async function viewLaw() {
 async function viewToday() {
   const iso = (d) => d.toISOString().slice(0, 10);
   const t0 = today(), in21 = iso(new Date(Date.now() + 21 * 864e5)), wk = iso(new Date(Date.now() + 7 * 864e5));
-  const [d, todo, evs] = await Promise.all([api("/api/dashboard"), api("/api/todo"), api(`/api/calendar?start=${t0}&end=${in21}`)]);
+  const [d, todo, evs, cc, enq] = await Promise.all([api("/api/dashboard"), api("/api/todo"), api(`/api/calendar?start=${t0}&end=${in21}`),
+    api("/api/clientcare/due").catch(() => ({ updates: [], chasers: [] })), api("/api/enquiries?status=open").catch(() => ({ items: [] }))]);
+  const enqDue = enq.items.filter((e) => e.follow_up && e.follow_up <= t0 && (!e.assigned_to || e.assigned_to === ME.name));
+  const loop = [...cc.chasers.map((x) => ({ ...x, kind: "chase" })), ...cc.updates.filter((u) => !cc.chasers.some((x) => x.id === u.id)).map((x) => ({ ...x, kind: "update" }))];
   const h = new Date().getHours();
   const key = evs.filter((e) => e.kind === "key date" && !e.done);
   const books = evs.filter((e) => e.kind === "booking" && e.date === t0);
@@ -685,6 +709,13 @@ async function viewToday() {
         <section class="tdcard"><header><h2>My to-do</h2><a href="#/todo">See all ${todo.tasks.length}</a></header>
           ${mine.length ? mine.map((t) => `<div class="mini-rem ${t.due_date && t.due_date < t0 ? "late" : ""}" data-id="${t.id}"><button class="rcheck" style="--c:#007aff" aria-label="Done"></button>
             <div><div>${esc(t.title)}</div><div class="muted">${t.due_date ? remDue(t.due_date) : ""}${t.client ? " · " + esc(t.client) : ""}${t.urgent ? ` · <span style="color:#ff9500">Urgent</span>` : ""}</div></div></div>`).join("") : `<p class="empty-note">Nothing due this week.</p>`}</section>
+        <section class="tdcard"><header><h2>Keep clients in the loop</h2>${loop.length > 6 ? `<span class="muted small">${loop.length} matters</span>` : ""}</header>
+          ${loop.length ? loop.slice(0, 6).map((x) => `<div class="loop-row"><a href="#/matter/${x.id}" class="grow"><div>${esc(x.client)}</div>
+              <div class="muted">${x.kind === "chase" ? `Still waiting for ${x.items} document${x.items === 1 ? "" : "s"} · asked ${daysAgo(x.days)}` : `No news for ${x.days} days${x.stage ? " · " + esc(x.stage) : ""}`}</div></a>
+              <button class="secondary small" data-loop="${x.kind}" data-mid="${x.id}" data-client="${esc(x.client)}">${x.kind === "chase" ? "Chase" : "Update"}</button></div>`).join("")
+            : `<p class="empty-note">Every client has heard from us in the last ${cc.update_every_days || 21} days.</p>`}</section>
+        ${enqDue.length ? `<section class="tdcard"><header><h2>Enquiries to follow up</h2><a href="#/enquiries">All enquiries</a></header>
+          ${enqDue.slice(0, 6).map((e) => `<a class="owe-row" data-enq="${e.id}"><div><div>${esc(e.name)}</div><div class="muted">${esc(e.matter_type || "Not sure yet")} · ${esc(e.status === "Quoted" ? "quoted " + (e.quote_total_pence ? money(e.quote_total_pence) : "") : "no quote yet")}</div></div><span class="muted small">${remDue(e.follow_up)}</span></a>`).join("")}</section>` : ""}
         <section class="tdcard"><header><h2>Who owes money</h2>${ME.role === "admin" ? `<a href="#/reports">Reports</a>` : ""}</header>
           ${d.unpaid.length ? d.unpaid.slice(0, 8).map((m) => `<a class="owe-row" href="#/matter/${m.id}/accounts"><div><div>${esc(m.client)}</div><div class="muted">${esc(m.ref)} · ${esc(m.matter_type || m.title)}</div></div><b>${money(m.owed)}</b></a>`).join("")
             + (d.unpaid.length > 8 ? `<p class="muted" style="margin:8px 0 0">and ${d.unpaid.length - 8} more</p>` : "") : `<p class="empty-note">Everyone has paid.</p>`}</section>
@@ -693,6 +724,9 @@ async function viewToday() {
   app.querySelectorAll(".mini-rem").forEach((el) => (el.querySelector(".rcheck").onclick = async () => {
     el.classList.add("ticked"); await api("/api/tasks/" + el.dataset.id, { method: "PATCH", body: { done: 1 } });
     setTimeout(() => { el.remove(); refreshMailCount(); }, 600); }));
+  app.querySelectorAll("[data-loop]").forEach((b) => (b.onclick = () => { const m = { id: +b.dataset.mid, client: { name: b.dataset.client } };
+    b.dataset.loop === "chase" ? chaseClient(m) : updateClient(m); }));
+  app.querySelectorAll("[data-enq]").forEach((a) => (a.onclick = async () => { TYPES = TYPES || await api("/api/matter-types"); openEnquiry(+a.dataset.enq); }));
 }
 
 // ---------- matters list ----------
@@ -953,7 +987,7 @@ async function viewTime(day) {
 // ---------- risk and compliance ----------
 const todayIso = () => new Date().toISOString().slice(0, 10);
 async function closeFile(m) {
-  const c = await api(`/api/matters/${m.id}/close-check`);
+  const [c, sug] = await Promise.all([api(`/api/matters/${m.id}/close-check`), api(`/api/matters/${m.id}/close-suggestions`).catch(() => ({ reminders: [] }))]);
   const b = openModal("Close this file", `<p class="muted" style="margin-top:0">Vellum checks the file is finished before it's closed.</p>
     <div>${c.items.map((i) => `<div class="kv"><span>${i.ok ? `<span class="pill good">Done</span>` : `<span class="pill ${i.must ? "bad" : ""}">${i.must ? "Must fix" : "Check"}</span>`}</span><div>${esc(i.text)}</div></div>`).join("")}</div>
     ${c.can_close ? `<form class="form" id="clf" data-nomic>
@@ -961,10 +995,22 @@ async function closeFile(m) {
       <p class="muted small" style="margin:4px 0 10px">The firm keeps closed files for ${c.keep_years} years, then destroys them (UK GDPR: don't keep personal data longer than needed). ${esc(c.child_note)}</p>
       <label>Closing note (optional)</label><textarea name="note" rows="2" placeholder="e.g. Leave to remain granted. Closing letter sent and original documents returned."></textarea>
       <div class="notebox small">Before closing: send the client a closing letter, return any original documents, and tell them how long we keep their file.</div>
+      <h4 class="cl-h">After it's closed</h4>
+      ${sug.reminders.map((r, i) => `<div class="cl-rem"><label class="tick"><input type="checkbox" name="rem${i}" checked> ${esc(r.title)}</label><input type="date" name="remdue${i}" value="${r.due}"></div>`).join("")}
+      <div class="cl-rem"><label class="tick"><input type="checkbox" name="remx"> Another reminder</label><input name="remxt" placeholder="What to remind us about"><input type="date" name="remxdue"></div>
+      <label class="tick" style="margin-top:8px"><input type="checkbox" name="review" ${sug.review_link ? "checked" : "disabled"}> Ask the client for a Google review${sug.review_link ? "" : ` <span class="muted small">(add the review link in Settings › Client updates first)</span>`}</label>
       <div class="modal-foot"><button>Close the file</button></div></form>`
       : `<div class="warnbox">Sort out the "Must fix" items first, then try again.</div>`}`);
   const f = b.querySelector("#clf");
-  if (f) f.onsubmit = async (e) => { e.preventDefault(); try { await api(`/api/matters/${m.id}/close`, { method: "POST", body: Object.fromEntries(new FormData(f)) }); closeModal(); toast("File closed"); route(); } catch (err) { toast(err.message, true); } };
+  if (f) f.onsubmit = async (e) => { e.preventDefault();
+    const items = sug.reminders.map((r, i) => f["rem" + i].checked && f["remdue" + i].value ? { title: r.title, due: f["remdue" + i].value } : null).filter(Boolean);
+    if (f.remx.checked && f.remxt.value.trim()) items.push({ title: f.remxt.value.trim(), due: f.remxdue.value || null });
+    const v = Object.fromEntries(new FormData(f)); const review = f.review.checked;
+    try { await api(`/api/matters/${m.id}/close`, { method: "POST", body: { destroy_after: v.destroy_after, note: v.note } });
+      if (items.length) await api(`/api/matters/${m.id}/reminders`, { method: "POST", body: { items } });
+      closeModal(); toast(`File closed${items.length ? `. ${items.length} reminder${items.length === 1 ? "" : "s"} added to the to-do list` : ""}`);
+      if (review) { const d = await api(`/api/matters/${m.id}/review-request`); sendToClient(m, d, { kind: "review", title: "Ask for a review" }); } else route();
+    } catch (err) { toast(err.message, true); } };
 }
 function idCheck(m) {
   const b = openModal("Client ID check", `<form class="form" id="idf">
@@ -1335,6 +1381,17 @@ async function viewNew() {
          <ul>${own.map((h) => `<li>${esc(h.detail)} <a href="#/matter/${h.matter_id}" target="_blank">open</a></li>`).join("")}</ul></div>`;
   }, 400); };
   ["name", "other_side", "more_names"].forEach((n) => f[n].addEventListener("input", runConflicts));
+  // Opened from an enquiry that instructed us: fill in what we already know.
+  const fromEnq = JSON.parse(sessionStorage.getItem("fromEnquiry") || "null");
+  if (fromEnq) {
+    sessionStorage.removeItem("fromEnquiry");
+    if (fromEnq.area && TYPES.areas[fromEnq.area]) { pickArea(fromEnq.area); if (fromEnq.matter_type) pickType(fromEnq.matter_type); else f.hidden = false; }
+    else { pickArea(Object.keys(TYPES.areas)[0]); f.hidden = false; }
+    const ref = { "Recommended by a client": "Recommendation", "Returning client": "Existing client", Website: "Website", Google: "Google", "Social media": "Social media" }[fromEnq.source] || "";
+    fillForm(f, { name: fromEnq.name, phone: fromEnq.phone, email: fromEnq.email, language: fromEnq.language, notes: fromEnq.summary, fee_estimate: fromEnq.fee ? String(fromEnq.fee) : "", referrer: ref });
+    $("#intakemsg").innerHTML = `<div class="intake-status ok"><b>Filled in from ${esc(fromEnq.name)}'s enquiry.</b> Check the details, add anything missing, then create the matter.</div>`;
+    runConflicts();
+  }
   f.onsubmit = async (e) => {
     e.preventDefault();
     const v = Object.fromEntries(new FormData(f));
@@ -1358,6 +1415,7 @@ async function viewNew() {
           try { await api(`/api/matters/${r.id}/documents`, { method: "POST", body: fd }); } catch (e2) { toast(e2.message, true); }
         }
       }
+      if (fromEnq) await api("/api/enquiries/" + fromEnq.id, { method: "PATCH", body: { status: "Instructed", matter_id: r.id } }).catch(() => {});
       toast(`Matter ${r.ref} opened`); location.hash = "#/matter/" + r.id;
     } catch (err) { toast(err.message, true); }
   };
@@ -1386,6 +1444,7 @@ async function viewMatter(id, tab) {
       { label: "Ask something else…", fn: () => askAssistant(m.id, "") }]); };
   $("#mmore").onclick = (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); showMenu(r.right - 230, r.bottom + 6, [
     { label: "Print cover sheet", fn: () => (location.hash = "#/cover/" + id) },
+    { label: "Download the whole file (zip)", fn: () => { location.href = `/api/matters/${id}/export.zip`; toast("Downloading every document and the matter details"); } },
     { label: "What's missing from the file?", fn: () => askAssistant(m.id, MISSING_PROMPT) },
     "-",
     m.status === "Closed" ? { label: "Reopen file", fn: async () => { if (!confirm("Reopen this file?")) return; await api(`/api/matters/${m.id}/reopen`, { method: "POST" }); toast("File reopened"); route(); } }
@@ -1521,7 +1580,7 @@ async function tabOverview(el, m) {
   const c = m.client;
   const byRole = {};
   m.cards.forEach((k) => (byRole[k.role] = byRole[k.role] || []).push(k));
-  el.innerHTML = `<div class="lp">
+  el.innerHTML = `${m.status === "Open" ? progressStrip(m) : ""}<div class="lp">
   <aside class="lp-details">
     ${moneyStrip(m)}
     <section class="dsec"><header><h4>Matter</h4><button class="link" id="editm">Edit</button></header>
@@ -1536,6 +1595,7 @@ async function tabOverview(el, m) {
         <button class="dots" data-client aria-label="More">⋯</button></div>
       ${kv("Date of birth", c.dob ? ukDate(c.dob) : "")}${kv("Nationality", c.nationality)}${kv("Language", c.language)}
       ${kv("Home Office ref", c.ho_ref)}${kv("Passport", c.passport_no)}${kv("Address", c.address)}</section>
+    ${m.status === "Open" || (m.progress && m.progress.needs.length) ? needsSection(m) : ""}
     <section class="dsec"><header><h4>People and organisations</h4><button class="link" id="addcard">+ Add</button></header>
       ${m.cards.length ? Object.entries(byRole).map(([role, ks]) => `<div class="role">${esc(role)}</div>${ks.map((k) => `
         <div class="cardrow"><div class="avatar sm">${esc(initials(k.organisation || k.name))}</div><div class="grow"><b>${esc(k.name)}</b>${k.organisation ? `<span class="muted"> · ${esc(k.organisation)}</span>` : ""}
@@ -1571,7 +1631,10 @@ async function tabOverview(el, m) {
   $("#addund").onclick = () => addUndertaking(m);
   $("#addcomp").onclick = () => addComplaint(m);
   if ($("#addrev")) $("#addrev").onclick = () => reviewFile(m);
+  if (m.status === "Open") wireProgress(el, m);
+  wireNeeds(el, m);
   el.querySelector("[data-client]").onclick = (e) => showMenu(e.clientX, e.clientY, [
+    { label: "Send the client an update", fn: () => updateClient(m) },
     { label: "Email the client", fn: () => newEmail(m, { to: [c.email].filter(Boolean) }) },
     { label: "Letter to the client (AI, in our style)", fn: () => newAIDocument(m, { kind: "Letter to client", to: "the client" }) },
     { label: "Letter to the client from a template", fn: () => letterFromTemplate(m, null) },
@@ -1920,7 +1983,7 @@ async function letterFromTemplate(m, linkId) {
   };
 }
 function newComment(m) {
-  const b = openModal("Comment or file note", `<form class="form" id="nf2"><label>Title</label><input name="title" placeholder="e.g. Phone call with client" required>
+  const b = openModal("Comment or file note", `<form class="form" id="nf2" data-nomic><label>Title</label><input name="title" placeholder="e.g. Phone call with client" required>
     <label>Note</label><textarea name="body" rows="6" required></textarea>
     <div class="row"><div><label>Time spent (minutes, optional)</label><input name="minutes" type="number" min="0"></div></div>
     <div class="modal-foot"><span id="nspk"></span><button>Save</button></div></form>`, { wide: true });
@@ -2514,7 +2577,7 @@ async function viewPhone() {
 }
 
 // ---------- staff & backups (admin only) ----------
-const SET_SECS = [["firm", "Firm details"], ["people", "Staff and rates"], ["templates", "Letter templates"], ["connections", "AI and connections"], ["backups", "Backups and updates"], ["moving", "Moving from another system"]];
+const SET_SECS = [["firm", "Firm details"], ["people", "Staff and rates"], ["templates", "Letter templates"], ["clientupdates", "Client updates"], ["connections", "AI and connections"], ["backups", "Backups and updates"], ["moving", "Moving from another system"]];
 let SET_SEC = "firm";
 async function viewStaff(sec) {
   if (sec) SET_SEC = sec;
@@ -2531,10 +2594,11 @@ async function viewStaff(sec) {
         <div class="row"><div><label>Standard hourly rate £ (for anyone without their own)</label><input name="hourly_rate" type="number" step="0.01" value="${esc(fs.hourly_rate)}"></div><div><label>Invoice numbers start after</label><input name="invoice_start" type="number" value="${esc(fs.invoice_start || "1000")}"></div><div><label>Keep closed files for (years)</label><input name="retention_years" type="number" min="1" max="100" value="${esc(fs.retention_years || "6")}"></div></div></div>
       ${save}</form>`,
     people: `<div class="set-card flush"><table><tr><th>Name</th><th>Job title</th><th>Username</th><th class="num">Hourly rate (+VAT)</th><th>Role</th><th>Phone code</th><th></th></tr>
-      ${st.map((x) => `<tr><td><b>${esc(x.name)}</b></td><td>${esc(x.job_title || "")}</td><td class="muted">${esc(x.username)}</td><td class="num">${x.hourly_rate_pence ? money(x.hourly_rate_pence) : `<span class="muted">firm rate</span>`}</td><td>${x.role === "admin" ? "Admin" : "Staff"}</td><td>${x.has_2fa ? `<span class="pill good">Set up</span>` : `<span class="pill">Not yet</span>`}</td>
+      ${st.map((x) => `<tr><td><b>${esc(x.name)}</b></td><td>${esc(x.job_title || "")}${x.experience ? `<div class="muted small">${esc(x.experience)}</div>` : ""}</td><td class="muted">${esc(x.username)}</td><td class="num">${x.hourly_rate_pence ? money(x.hourly_rate_pence) : `<span class="muted">firm rate</span>`}</td><td>${x.role === "admin" ? "Admin" : "Staff"}</td><td>${x.has_2fa ? `<span class="pill good">Set up</span>` : `<span class="pill">Not yet</span>`}</td>
         <td class="right"><button class="secondary small" data-staff="${x.id}" data-name="${esc(x.name)}">Change</button></td></tr>`).join("")}</table></div>
       <div class="set-card"><h3>Add a member of staff</h3><form id="af">
         <div class="row"><div><label>Name</label><input name="name" required></div><div><label>Job title</label><input name="job_title" placeholder="e.g. Solicitor, Caseworker"></div><div><label>Hourly rate £ (before VAT)</label><input name="hourly_rate" type="number" step="0.01" min="0"></div></div>
+        <label>Experience <span class="muted">(shown on the website price page, e.g. "Solicitor, qualified 2009")</span></label><input name="experience">
         <div class="row"><div><label>Username</label><input name="username" required></div><div><label>Starting password (10+ characters)</label><input name="password" required minlength="10"></div><div><label>Role</label><select name="role"><option value="staff">Staff</option><option value="admin">Admin</option></select></div></div>
         <p class="muted">Tell them their username and password in person. The first time they sign in, Vellum walks them through setting up the code on their phone.</p>
         <button>Add</button></form></div>`,
@@ -2554,6 +2618,7 @@ async function viewStaff(sec) {
         <ol class="muted" style="padding-left:18px"><li>On each office computer, download the installer below and double-click it.</li><li>Close Word completely and open it again.</li><li>Press <b>Save to Vellum</b> on the Home tab and sign in once.</li></ol>
         <a class="btn secondary" href="/office/install-word-addin.cmd">Download the Word add-in installer</a></div>`,
     backups: `<div class="set-card"><h3>Backups</h3><p>Last backup: <b>${esc(bk.last || "none yet")}</b></p><p class="muted">Saved to ${esc(bk.folder)}. A new backup is made every night.</p><button id="bk" class="secondary">Back up now</button></div>
+      <div class="set-card" id="exportcard"></div>
       ${bk.cloud ? `<div class="set-card"><h3>Updates</h3><p>This is version <b>${esc(bk.version)}</b>. Vellum runs in a UK data centre and updates itself at 3am when there's a new version.</p>${bk.update_last ? `<p class="muted">Last check: ${esc(bk.update_last)}</p>` : ""}</div>`
       : `<div class="set-card"><h3>Updates</h3><p>This is version <b>${esc(bk.version)}</b>. New versions install themselves at night (or just after this PC is switched on), never during office hours. Only this PC needs updating: the other computers and phones use it.</p>
         ${bk.update_last ? `<p class="muted">Last check: ${esc(bk.update_last)}</p>` : ""}
@@ -2562,6 +2627,7 @@ async function viewStaff(sec) {
       <div class="set-card"><h3>Phone access (Tailscale)</h3>
         <p>Once Tailscale is set up on this PC (see the guide), paste the private address it gives you here. Staff then scan a QR code on the <a href="#/phone">On your phone</a> page.</p>
         <form id="pf" class="row"><div><label>Phone address</label><input name="phone_url" placeholder="https://casebook-pc.tail1234.ts.net" value="${esc(fs.phone_url)}"></div><div style="flex:0"><button>Save</button></div></form></div>`}`,
+    clientupdates: `<div id="cubox"><p class="muted">Loading…</p></div>`,
     moving: `<div class="set-card"><h3>Bring everything across from your old system</h3><p>Matters, clients, balances and documents, from your old system's export. Nothing in the old system is changed.</p><a class="btn" href="#/import">Start bringing files across</a></div>`,
   };
   const title = SET_SECS.find(([k]) => k === SET_SEC)[1];
@@ -2578,12 +2644,14 @@ async function viewStaff(sec) {
   on("tplf", "onsubmit", async (e) => { e.preventDefault(); try { const r = await api("/api/templates", { method: "POST", body: new FormData(e.target) });
     toast(r.unknown.length ? `Added, but these fields aren't recognised: ${r.unknown.join(", ")}` : `Added (${r.fields.length} fields)`, !!r.unknown.length); viewStaff(); } catch (err) { toast(err.message, true); } });
   on("kf", "onsubmit", async (e) => { e.preventDefault(); try { const r = await api("/api/admin/ai-key", { method: "POST", body: { key: e.target.key.value } }); ME.ai = r.ai; toast(r.ai ? "AI switched on" : "AI switched off"); viewStaff(); } catch (err) { toast(err.message, true); } });
+  if ($("#cubox")) clientUpdateSettings($("#cubox"));
+  if ($("#exportcard")) exportCard($("#exportcard"));
   if ($("#mcpurl")) api("/api/claude-connector").then((r) => { if ($("#mcpurl")) $("#mcpurl").value = r.url; });
   on("bk", "onclick", async () => { $("#bk").disabled = true; try { const r = await api("/api/admin/backup", { method: "POST" }); toast("Backed up: " + r.file); viewStaff(); } catch (e) { toast(e.message, true); } });
   on("af", "onsubmit", async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(e.target)); v.hourly_rate = v.hourly_rate ? +v.hourly_rate : null; try { await api("/api/staff", { method: "POST", body: v }); toast("Added"); viewStaff(); } catch (err) { toast(err.message, true); } });
   app.querySelectorAll("[data-staff]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); const r = b.getBoundingClientRect(); const id = +b.dataset.staff, name = b.dataset.name;
     const act = (a) => () => staffAction({ value: a }, id, name);
-    showMenu(r.right - 220, r.bottom + 4, [{ label: "Change hourly rate", fn: act("rate") }, { label: "Change job title", fn: act("title") }, { label: "Set a new password", fn: act("pw") }, { label: "New phone (redo the code)", fn: act("2fa") }, "-", { label: "Remove", danger: true, fn: act("rm") }]); }));
+    showMenu(r.right - 220, r.bottom + 4, [{ label: "Change hourly rate", fn: act("rate") }, { label: "Change job title", fn: act("title") }, { label: "Change experience (price page)", fn: act("exp") }, { label: "Set a new password", fn: act("pw") }, { label: "New phone (redo the code)", fn: act("2fa") }, "-", { label: "Remove", danger: true, fn: act("rm") }]); }));
 }
 window.delTpl = async (id) => { if (confirm("Remove this template?")) { await api("/api/templates/" + id, { method: "DELETE" }); viewStaff(); } };
 window.staffAction = async (sel, id, name) => {
@@ -2591,11 +2659,369 @@ window.staffAction = async (sel, id, name) => {
   try {
     if (a === "rate") { const r = prompt(`${name}'s hourly rate in £, before VAT (leave empty to use the firm's standard rate):`); if (r !== null) await api(`/api/staff/${id}/reset`, { method: "POST", body: { hourly_rate: r.trim() ? +r.replace(/[£,]/g, "") : null } }); }
     if (a === "title") { const t = prompt(`${name}'s job title:`); if (t !== null) await api(`/api/staff/${id}/reset`, { method: "POST", body: { job_title: t } }); }
+    if (a === "exp") { const t = prompt(`${name}'s experience, as it should appear on the website price page (e.g. "Solicitor, qualified 2009. 15 years' immigration experience."):`); if (t !== null) await api(`/api/staff/${id}/reset`, { method: "POST", body: { experience: t } }); }
     if (a === "pw") { const pw = prompt(`New password for ${name} (10+ characters):`); if (pw) await api(`/api/staff/${id}/reset`, { method: "POST", body: { password: pw } }); }
     if (a === "2fa" && confirm(`${name} will set up the phone code again next time they sign in. Continue?`)) await api(`/api/staff/${id}/reset`, { method: "POST", body: { reset_2fa: true } });
     if (a === "rm" && confirm(`Remove ${name}? They won't be able to sign in.`)) await api(`/api/staff/${id}`, { method: "DELETE" });
     if (a) { toast("Done"); viewStaff(); }
   } catch (e) { toast(e.message, true); }
 };
+
+// ---------- keeping clients informed: stages, client updates and document chasers ----------
+// Vellum drafts every message; staff check it and send it themselves. Nothing is sent automatically.
+function waNumber(p) {
+  let d = String(p || "").replace(/[^\d+]/g, "");
+  if (d.startsWith("+")) d = d.slice(1); else if (d.startsWith("00")) d = d.slice(2); else if (d.startsWith("0")) d = "44" + d.slice(1);
+  return d.length >= 10 ? d : "";
+}
+const daysAgo = (n) => (n <= 0 ? "today" : n === 1 ? "yesterday" : `${n} days ago`);
+const timesWord = (n) => (n === 1 ? "once" : n === 2 ? "twice" : `${n} times`);
+
+function sendToClient(m, draft, { kind = "update", stage = "", needIds = [], title = "Tell the client" } = {}) {
+  const c = m.client || {};
+  const email = draft.email ?? c.email, phone = draft.phone ?? c.phone, lang = draft.language ?? c.language;
+  const wa = waNumber(phone);
+  const b = openModal(title, `<form class="form" id="sf" data-nomic>
+    <div class="row"><div><label>To</label><input name="to" value="${esc(email || "")}" placeholder="The client's email address"></div>
+      ${phone ? `<div style="flex:0 0 230px"><label>Mobile</label><input value="${esc(phone)}" readonly></div>` : ""}</div>
+    <label>Subject</label><input name="subject" value="${esc(draft.subject)}">
+    <label>Message <span class="muted">(change anything you like)</span></label><textarea name="body" rows="14">${esc(draft.body)}</textarea>
+    ${lang && !/^english/i.test(lang) ? `<div class="notebox small sf-lang"><span class="grow">${esc((c.name || "The client").split(" ")[0])} speaks ${esc(lang)}.</span><button type="button" class="secondary" id="sftr">Add a ${esc(lang)} version</button></div>` : ""}
+    <div class="modal-foot sf-foot"><button type="button" class="link" id="sfother">I told them another way</button><span class="grow"></span>
+      <button type="button" class="secondary" id="sfcopy">Copy</button>
+      ${wa ? `<button type="button" class="secondary" id="sfwa">WhatsApp</button>` : ""}
+      <button id="sfmail">Open in Outlook</button></div>
+    <p class="muted small" style="margin:10px 0 0">Nothing is sent automatically. Outlook or WhatsApp opens with the message ready for you to check and send.</p></form>`, { wide: true });
+  const f = b.querySelector("#sf");
+  const done = async (channel, msg) => {
+    try { await api(`/api/matters/${m.id}/client-update/sent`, { method: "POST", body: { kind, channel, stage, need_ids: needIds, summary: f.subject.value } }); } catch (e) { toast(e.message, true); }
+    closeModal(); toast(msg); route();
+  };
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const to = f.to.value.split(/[,;]/).map((x) => x.trim()).filter((x) => x.includes("@"));
+    if (!to.length) return toast("Add the client's email address, or use WhatsApp", true);
+    try { await downloadPost(`/api/matters/${m.id}/email.eml`, { to, subject: f.subject.value, body: f.body.value, document_ids: [] }, "Message to client.eml"); }
+    catch (err) { return toast(err.message, true); }
+    done("email", "Opening in Outlook. Once sent, it files itself to this matter.");
+  };
+  if (b.querySelector("#sfwa")) b.querySelector("#sfwa").onclick = () => {
+    window.open(`https://wa.me/${wa}?text=${encodeURIComponent(f.body.value)}`, "_blank", "noopener");
+    done("whatsapp", "WhatsApp opened with the message. Press send there.");
+  };
+  b.querySelector("#sfcopy").onclick = async () => { try { await navigator.clipboard.writeText(f.body.value); toast("Copied. Paste it into a text, letter or WhatsApp."); } catch { f.body.select(); document.execCommand("copy"); toast("Copied"); } };
+  b.querySelector("#sfother").onclick = () => done("phone", "Recorded. The client has been told.");
+  if (b.querySelector("#sftr")) b.querySelector("#sftr").onclick = async (e) => {
+    e.target.disabled = true; e.target.textContent = "Translating…";
+    try {
+      const r = await api(`/api/matters/${m.id}/email-ai`, { method: "POST", body: { to: ["the client"], subject: f.subject.value, body: "", document_ids: [],
+        brief: `Send the client exactly this message, written in ${lang} first and then in English underneath. Keep the meaning exactly the same and add nothing:\n\n${f.body.value}` } });
+      f.body.value = r.body; toast(`Translated (about £${r.cost_gbp.toFixed(2)}). Ask a ${lang} speaker to check anything important.`);
+    } catch (err) { toast(err.message, true); }
+    e.target.disabled = false; e.target.textContent = `Add a ${lang} version`;
+  };
+}
+
+async function updateClient(m, stage = "") {
+  try { const d = await api(`/api/matters/${m.id}/client-update${stage ? "?stage=" + encodeURIComponent(stage) : ""}`); sendToClient(m, d, { kind: "update", stage: d.stage, title: `Update ${(m.client.name || "the client").split(" ")[0]}` }); }
+  catch (e) { toast(e.message, true); }
+}
+async function chaseClient(m) {
+  try { const d = await api(`/api/matters/${m.id}/chaser`); sendToClient(m, d, { kind: "chaser", needIds: d.need_ids, title: "Chase the client for documents" }); }
+  catch (e) { toast(e.message, true); }
+}
+
+function progressStrip(m) {
+  const p = m.progress;
+  if (!p || !p.stages.length) return "";
+  const i = p.index;
+  return `<section class="prog">
+    <ol class="prog-steps">${p.stages.map((s, k) => `<li class="${k < i ? "done" : k === i ? "cur" : ""}"><button type="button" data-stage="${esc(s)}" title="${k === i ? "Current stage" : "Move to this stage"}">
+      <span class="dot">${k < i ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg>` : ""}</span><span class="lbl">${esc(s)}</span></button></li>`).join("")}</ol>
+    <div class="prog-side"><div class="small ${p.update_due ? "owed" : "muted"}">${p.last_update_at ? `Client last updated ${daysAgo(p.days_since_update)}` : "No update sent to the client yet"}</div>
+      <button class="secondary" id="sendupd">Update the client</button></div></section>`;
+}
+
+function needsSection(m) {
+  const p = m.progress || { needs: [] };
+  const open = p.needs.filter((n) => !n.received_at), got = p.needs.filter((n) => n.received_at);
+  const last = open.map((n) => n.last_chased_at || n.requested_at).sort().pop();
+  return `<section class="dsec"><header><h4>Still needed from the client</h4><button class="link" id="addneed">+ Add</button></header>
+    ${open.length ? open.map((n) => `<div class="need" data-need="${n.id}"><button class="ncheck" title="Mark as received" aria-label="Received"></button>
+        <div class="grow"><div>${esc(n.item)}</div><div class="muted small">Asked ${ukDate(n.requested_at)}${n.chase_count ? ` · chased ${timesWord(n.chase_count)}` : ""}</div></div>
+        <button class="dots" data-needmenu="${n.id}" aria-label="More">⋯</button></div>`).join("")
+      : `<p class="muted small" style="margin:2px 0 6px">${got.length ? "Everything asked for has arrived." : "Nothing asked for yet."}</p>`}
+    ${!p.needs.length ? `<button class="link" id="usualneeds">Add the usual list${m.matter_type ? ` for ${esc(m.matter_type.toLowerCase())}` : ""}</button>` : ""}
+    ${open.length ? `<div class="need-foot"><button class="secondary" id="chase">Chase the client (${open.length})</button><span class="muted small">${last ? "Last asked " + daysAgo(Math.round((Date.now() - new Date(last.slice(0, 10) + "T00:00")) / 864e5)) : ""}</span></div>` : ""}
+    ${got.length ? `<details class="need-got"><summary class="muted small">${got.length} received</summary>${got.map((n) => `<div class="need done" data-need="${n.id}"><button class="ncheck on" title="Mark as still needed" aria-label="Not received"></button><div class="grow"><div>${esc(n.item)}</div><div class="muted small">Received ${ukDate(n.received_at)}</div></div></div>`).join("")}</details>` : ""}
+  </section>`;
+}
+
+function wireProgress(el, m) {
+  el.querySelectorAll(".prog-steps button").forEach((b) => (b.onclick = async () => {
+    const stage = b.dataset.stage;
+    if (stage === m.progress.stage) return updateClient(m, stage);
+    try { const r = await api(`/api/matters/${m.id}/stage`, { method: "POST", body: { stage } });
+      m.progress.stage = stage; m.progress.index = m.progress.stages.indexOf(stage);
+      el.querySelector(".prog").outerHTML = progressStrip(m); wireProgress(el, m);
+      sendToClient(m, r.draft, { kind: "update", stage, title: `Moved to "${stage}". Tell ${(m.client.name || "the client").split(" ")[0]}?` });
+    } catch (e) { toast(e.message, true); }
+  }));
+  const su = el.querySelector("#sendupd"); if (su) su.onclick = () => updateClient(m);
+}
+
+function wireNeeds(el, m) {
+  const add = el.querySelector("#addneed");
+  if (add) add.onclick = async () => {
+    const have = new Set(m.progress.needs.map((n) => n.item.toLowerCase()));
+    const usual = ((await api(`/api/matters/${m.id}/progress`).catch(() => ({}))).usual || []).filter((x) => !have.has(x.toLowerCase()));
+    const b = openModal("Ask the client for something", `<form class="form" id="nf2" data-nomic>
+      <label>What do you need from them? <span class="muted">(one per line)</span></label><textarea name="items" rows="5" placeholder="e.g. Bank statements for the last 6 months&#10;Marriage certificate"></textarea>
+      ${usual.length ? `<label style="margin-top:12px">Or pick from the usual list${m.matter_type ? ` for ${esc(m.matter_type.toLowerCase())}` : ""}</label><div class="pick">${usual.map((x) => `<label class="tick"><input type="checkbox" name="u" value="${esc(x)}"> ${esc(x)}</label>`).join("")}</div>` : ""}
+      <div class="modal-foot"><button>Add</button></div></form>`);
+    const f = b.querySelector("#nf2"); dictateButton(f.items);
+    f.onsubmit = async (e) => { e.preventDefault();
+      const items = [...f.items.value.split("\n"), ...[...f.querySelectorAll("input[name=u]:checked")].map((x) => x.value)].map((x) => x.trim()).filter(Boolean);
+      if (!items.length) return toast("Add at least one thing", true);
+      await api(`/api/matters/${m.id}/needs`, { method: "POST", body: { items } }); closeModal(); route(); };
+  };
+  const usual = el.querySelector("#usualneeds");
+  if (usual) usual.onclick = async () => { const r = await api(`/api/matters/${m.id}/needs`, { method: "POST", body: { usual: true } }); toast(`Added ${r.added} item${r.added === 1 ? "" : "s"}. Untick anything you don't need.`); route(); };
+  el.querySelectorAll(".need .ncheck").forEach((b) => (b.onclick = async () => {
+    const row = b.closest(".need"); const on = !b.classList.contains("on");
+    row.classList.add("ticked"); await api(`/api/needs/${row.dataset.need}`, { method: "PATCH", body: { received: on } }); setTimeout(route, 350);
+  }));
+  el.querySelectorAll("[data-needmenu]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); const id = b.dataset.needmenu;
+    showMenu(e.clientX, e.clientY, [{ label: "Mark as received", fn: async () => { await api(`/api/needs/${id}`, { method: "PATCH", body: { received: true } }); route(); } },
+      { label: "Change the wording", fn: async () => { const cur = (m.progress.needs.find((n) => n.id === +id) || {}).item; const t = prompt("What do you need?", cur); if (t && t.trim()) { await api(`/api/needs/${id}`, { method: "PATCH", body: { item: t } }); route(); } } },
+      "-", { label: "Don't need this", danger: true, fn: async () => { await api(`/api/needs/${id}`, { method: "DELETE" }); route(); } }]); }));
+  const ch = el.querySelector("#chase"); if (ch) ch.onclick = () => chaseClient(m);
+}
+
+// ---------- enquiries, quotes and the firm's prices ----------
+let ENQ = { tab: "list", status: "open" };
+const ENQ_STATUS_PILL = { New: "", Quoted: "imm", Instructed: "good", Lost: "bad", "Not for us": "" };
+async function viewEnquiries(tab) {
+  ENQ.tab = tab || ENQ.tab;
+  TYPES = TYPES || await api("/api/matter-types");
+  app.innerHTML = `<div class="ml-head"><div class="grow"><h1>Enquiries</h1><p class="sub" style="margin:0">Every call, walk-in and web enquiry, quoted from your price list and followed up until they instruct you.</p></div>
+      <button id="newenq">New enquiry</button></div>
+    <div class="seg enq-tabs">${[["list", "Enquiries"], ["prices", "Our prices"], ["numbers", "How we're doing"]].map(([k, l]) => `<button class="${ENQ.tab === k ? "on" : ""}" data-tab="${k}">${l}</button>`).join("")}</div>
+    <div id="enqbody" style="margin-top:18px"></div>`;
+  app.querySelectorAll(".enq-tabs button").forEach((b) => (b.onclick = () => { location.hash = "#/enquiries/" + b.dataset.tab; }));
+  $("#newenq").onclick = () => newEnquiry();
+  const el = $("#enqbody");
+  if (ENQ.tab === "prices") return enqPrices(el);
+  if (ENQ.tab === "numbers") return enqNumbers(el);
+  return enqList(el);
+}
+
+async function enqList(el) {
+  const d = await api("/api/enquiries?status=" + encodeURIComponent(ENQ.status));
+  const c = d.counts, open = (c.New || 0) + (c.Quoted || 0);
+  const chips = [["open", `Open (${open})`], ["New", `New (${c.New || 0})`], ["Quoted", `Quoted (${c.Quoted || 0})`], ["Instructed", `Instructed (${c.Instructed || 0})`], ["Lost", `Lost (${c.Lost || 0})`], ["all", "All"]];
+  const t0 = today();
+  el.innerHTML = `<div class="ml-bar">${chips.map(([k, l]) => `<button class="fchip ${ENQ.status === k ? "on" : ""}" data-s="${k}">${l}</button>`).join("")}
+      ${d.due ? `<span class="owed small" style="margin-left:auto">${d.due} to follow up today</span>` : ""}</div>
+    ${d.items.length ? `<table class="enq-table"><thead><tr><th>Who</th><th>What they need</th><th>Found us</th><th>Came in</th><th>Follow up</th><th class="right">Quote</th><th>Status</th></tr></thead><tbody>
+      ${d.items.map((e) => `<tr class="click" data-id="${e.id}"><td><b>${esc(e.name)}</b>${e.conflict ? ` <span class="pill bad" title="${esc(e.conflict)}">Check conflict</span>` : ""}<div class="muted small">${esc([e.phone, e.email].filter(Boolean).join(" · "))}</div></td>
+        <td>${esc(e.matter_type || "")}<div class="muted small enq-sum">${esc((e.summary || "").slice(0, 120))}</div></td><td class="muted">${esc(e.source || "")}</td>
+        <td class="muted">${ukDate(e.created_at.slice(0, 10))}</td>
+        <td class="${["New", "Quoted"].includes(e.status) && e.follow_up && e.follow_up <= t0 ? "owed" : "muted"}">${["New", "Quoted"].includes(e.status) && e.follow_up ? remDue(e.follow_up) : ""}</td>
+        <td class="right">${e.quote_total_pence ? money(e.quote_total_pence) : ""}</td><td><span class="pill ${ENQ_STATUS_PILL[e.status] || ""}">${esc(e.status)}</span>${e.lost_reason ? `<div class="muted small">${esc(e.lost_reason)}</div>` : ""}</td></tr>`).join("")}</tbody></table>`
+      : `<div class="empty-state"><h3>No enquiries here</h3><p class="muted">When someone calls or emails, press <b>New enquiry</b>. It takes 20 seconds, and nobody gets forgotten.</p></div>`}`;
+  el.querySelectorAll("[data-s]").forEach((b) => (b.onclick = () => { ENQ.status = b.dataset.s; enqList(el); }));
+  el.querySelectorAll("tr[data-id]").forEach((r) => (r.onclick = () => openEnquiry(+r.dataset.id, d)));
+}
+
+function enqForm(e, d) {
+  const areas = TYPES.areas;
+  const typeOpts = (area) => `<option value="">Not sure yet</option>` + Object.entries(areas).filter(([k]) => !area || k === area).map(([k, a]) => `<optgroup label="${esc(a.label)}">${a.types.map(([t]) => `<option ${e.matter_type === t ? "selected" : ""}>${esc(t)}</option>`).join("")}</optgroup>`).join("");
+  return `<div class="row"><div style="flex:2"><label>Name</label><input name="name" required value="${esc(e.name || "")}"></div><div><label>Phone</label><input name="phone" value="${esc(e.phone || "")}"></div></div>
+    <div class="row"><div style="flex:2"><label>Email</label><input name="email" type="email" value="${esc(e.email || "")}"></div><div><label>Language</label><input name="language" value="${esc(e.language || "")}" placeholder="e.g. Urdu"></div></div>
+    <div class="row"><div style="flex:2"><label>What they need</label><select name="matter_type">${typeOpts("")}</select></div>
+      <div><label>How they found us</label><select name="source"><option value="">Choose…</option>${d.sources.map((s) => `<option ${e.source === s ? "selected" : ""}>${esc(s)}</option>`).join("")}</select></div></div>
+    <label>What they told us</label><textarea name="summary" rows="4" placeholder="e.g. Husband in Pakistan, married 2024, she earns £31k. Wants to apply by March.">${esc(e.summary || "")}</textarea>
+    <div class="row"><div><label>Who's dealing with it</label><select name="assigned_to">${d.people.map((p) => `<option ${(e.assigned_to || ME.name) === p ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></div>
+      <div><label>Follow up on</label><input type="date" name="follow_up" value="${esc(e.follow_up || new Date(Date.now() + 864e5).toISOString().slice(0, 10))}"></div></div>`;
+}
+const enqArea = (t) => Object.entries(TYPES.areas).find(([, a]) => a.types.some(([x]) => x === t))?.[0] || "";
+
+async function newEnquiry() {
+  const d = await api("/api/enquiries?status=New");
+  const b = openModal("New enquiry", `<form class="form" id="enf" data-nomic>${enqForm({}, d)}<div class="modal-foot"><span id="enspk"></span><span class="grow"></span><button>Save enquiry</button></div></form>`, { wide: true });
+  const f = b.querySelector("#enf"); b.querySelector("#enspk").append(speakButton(f, "Speak the details"));
+  f.onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(f)); v.area = enqArea(v.matter_type);
+    try { const r = await api("/api/enquiries", { method: "POST", body: v }); closeModal();
+      toast(r.conflicts.length ? `Saved. ${r.conflicts.length} name match${r.conflicts.length === 1 ? "" : "es"} found: check for a conflict before advising.` : "Saved. No conflicts found.", !!r.conflicts.length);
+      if (location.hash.startsWith("#/enquiries")) route(); else location.hash = "#/enquiries";
+    } catch (err) { toast(err.message, true); } };
+}
+
+async function openEnquiry(id, d) {
+  const e = await api("/api/enquiries/" + id);
+  d = d || await api("/api/enquiries?status=open");
+  const open = ["New", "Quoted"].includes(e.status);
+  const b = openModal(e.name, `<div class="enq-head"><span class="pill ${ENQ_STATUS_PILL[e.status] || ""}">${esc(e.status)}</span>
+      <span class="muted small">Came in ${ukDate(e.created_at.slice(0, 10))}${e.created_by ? " · logged by " + esc(e.created_by) : ""}${e.quoted_at ? " · quoted " + ukDate(e.quoted_at) : ""}</span></div>
+    ${e.conflict ? `<div class="warnbox small"><b>Name found elsewhere in Vellum.</b> Check for a conflict before advising: ${esc(e.conflict)}</div>` : ""}
+    <div class="enq-actions">
+      ${e.quote_stored ? `<a class="btn secondary" href="/api/enquiries/${e.id}/quote.pdf" target="_blank">See the quote (${money(e.quote_total_pence)})</a><button class="secondary" id="eqmail">Email the quote</button>` : ""}
+      <button class="secondary" id="eqmake">${e.quote_stored ? "Change the quote" : "Make a quote"}</button>
+      ${open ? `<button id="eqwin">They've instructed us</button><button class="secondary" id="eqlost">They didn't go ahead</button>` : e.matter_id ? `<a class="btn secondary" href="#/matter/${e.matter_id}">Open their matter</a>` : `<button class="secondary" id="eqreopen">Reopen</button>`}
+    </div>
+    <form class="form" id="eef" data-nomic>${enqForm(e, d)}<div class="modal-foot">${ME.role === "admin" ? `<button type="button" class="link danger-link" id="eqdel">Delete</button>` : ""}<span class="grow"></span><button>Save changes</button></div></form>`, { wide: true });
+  const f = b.querySelector("#eef");
+  const save = async (extra = {}) => { const v = { ...Object.fromEntries(new FormData(f)), ...extra }; v.area = enqArea(v.matter_type); await api("/api/enquiries/" + id, { method: "PATCH", body: v }); };
+  f.onsubmit = async (ev) => { ev.preventDefault(); try { await save(); closeModal(); toast("Saved"); route(); } catch (err) { toast(err.message, true); } };
+  const on = (sel, fn) => { const x = b.querySelector(sel); if (x) x.onclick = fn; };
+  on("#eqmake", async () => { await save(); makeQuote(e); });
+  on("#eqmail", async () => { if (!e.email && !f.email.value) toast("No email address saved, so add the address in Outlook.", true);
+    await save(); location.href = `/api/enquiries/${e.id}/quote.eml`; toast("Opening in Outlook with the quote attached."); });
+  on("#eqwin", async () => { await save();
+    const q = e.quote; const fee = q ? q.lines.reduce((s, l) => s + (l.fee_pence || 0), 0) / 100 : "";
+    sessionStorage.setItem("fromEnquiry", JSON.stringify({ id: e.id, name: f.name.value, phone: f.phone.value, email: f.email.value, language: f.language.value,
+      area: enqArea(f.matter_type.value), matter_type: f.matter_type.value, source: f.source.value, summary: f.summary.value, fee }));
+    closeModal(); location.hash = "#/new"; });
+  on("#eqlost", () => { const box = b.querySelector(".enq-actions");
+    box.innerHTML = `<span class="muted small">Why not?</span>${d.lost_reasons.map((r) => `<button class="fchip" data-r="${esc(r)}">${esc(r)}</button>`).join("")}<button class="fchip" data-r="__nfu">Not for us</button>`;
+    box.querySelectorAll("[data-r]").forEach((x) => (x.onclick = async () => { await save(x.dataset.r === "__nfu" ? { status: "Not for us" } : { status: "Lost", lost_reason: x.dataset.r }); closeModal(); toast("Saved"); route(); })); });
+  on("#eqreopen", async () => { await save({ status: e.quote_stored ? "Quoted" : "New", lost_reason: "" }); closeModal(); route(); });
+  on("#eqdel", async () => { if (!confirm("Delete this enquiry for good?")) return; await api("/api/enquiries/" + id, { method: "DELETE" }); closeModal(); route(); });
+}
+
+async function makeQuote(e) {
+  const { items } = await api("/api/prices");
+  const pre = (e.quote && e.quote.lines) || [];
+  const lineFor = (p) => pre.find((l) => l.service === p.service) || null;
+  const disbText = (ds) => (ds || []).map((x) => `${x.label} | ${x.pence != null ? (x.pence / 100).toFixed(2) : ""}`).join("\n");
+  const b = openModal(`Quote for ${e.name}`, `<form class="form" id="qf" data-nomic>
+    ${items.length ? `<p class="muted" style="margin-top:0">Tick what they need. Change any amount for this client. Fees paid to others go one per line, like <i>Home Office fee | 1938</i>. Leave an amount blank to show "to be confirmed".</p>`
+      : `<div class="notebox">Your price list is empty. ${ME.role === "admin" ? `<a href="#/enquiries/prices">Add your prices</a> first, or` : ""} add a one-off line below.</div>`}
+    <div class="qlines">${items.map((p) => { const l = lineFor(p); const on = !!l || (!pre.length && p.matter_type && p.matter_type === e.matter_type);
+      return `<div class="qline ${on ? "on" : ""}" data-pid="${p.id}"><label class="tick"><input type="checkbox" ${on ? "checked" : ""}> <b>${esc(p.service)}</b> <span class="muted small">${esc(p.basis || "Fixed fee")}</span></label>
+        <div class="qdet"><div class="row"><div style="flex:0 0 180px"><label>Our fee (£, before VAT)</label><input name="fee" inputmode="decimal" value="${l ? (l.fee_pence / 100).toFixed(2) : p.fee_pence != null ? (p.fee_pence / 100).toFixed(2) : ""}"></div>
+          <div style="flex:0 0 120px"><label>VAT</label><select name="vat"><option value="1" ${(l ? l.vat : p.vat) ? "selected" : ""}>Add 20%</option><option value="0" ${(l ? !l.vat : !p.vat) ? "selected" : ""}>No VAT</option></select></div>
+          <div><label>Fees paid to others</label><textarea name="disb" rows="2">${esc(l ? disbText(l.disb) : disbText(p.disb))}</textarea></div></div></div></div>`; }).join("")}
+      <div class="qline" data-pid="custom"><label class="tick"><input type="checkbox"> <b>Something else</b> <span class="muted small">a one-off line</span></label>
+        <div class="qdet"><div class="row"><div style="flex:2"><label>What it's for</label><input name="service" placeholder="e.g. Advice meeting"></div><div style="flex:0 0 180px"><label>Our fee (£, before VAT)</label><input name="fee" inputmode="decimal"></div>
+          <div style="flex:0 0 120px"><label>VAT</label><select name="vat"><option value="1">Add 20%</option><option value="0">No VAT</option></select></div></div></div></div></div>
+    <label>Anything to add for this client <span class="muted">(optional)</span></label><textarea name="note" rows="2" placeholder="e.g. We can start as soon as we receive the payment on account."></textarea>
+    <div class="modal-foot"><b id="qtot" class="grow"></b><button>Make the quote</button></div></form>`, { wide: true });
+  const f = b.querySelector("#qf");
+  const pounds = (v) => { const n = parseFloat(String(v || "").replace(/[£,]/g, "")); return isNaN(n) ? null : Math.round(n * 100); };
+  const lines = () => [...f.querySelectorAll(".qline")].filter((q) => q.querySelector("input[type=checkbox]").checked).map((q) => {
+    const p = items.find((x) => String(x.id) === q.dataset.pid) || {};
+    const disb = (q.querySelector("[name=disb]")?.value || "").split("\n").filter((x) => x.trim()).map((x) => { const [label, amt] = x.split("|"); return { label: label.trim(), pence: pounds(amt) }; });
+    return { service: q.dataset.pid === "custom" ? (q.querySelector("[name=service]").value || "Other work") : p.service, basis: p.basis, fee_pence: pounds(q.querySelector("[name=fee]").value) || 0,
+      vat: q.querySelector("[name=vat]").value === "1" ? 1 : 0, disb, included: p.included, excluded: p.excluded, timescale: p.timescale }; });
+  const total = () => { const ls = lines(); let t = 0, tbc = false; ls.forEach((l) => { t += l.fee_pence + (l.vat ? Math.round(l.fee_pence * 0.2) : 0); l.disb.forEach((x) => (x.pence == null ? (tbc = true) : (t += x.pence))); });
+    $("#qtot").textContent = ls.length ? `Total ${money(t)}${tbc ? " plus items to be confirmed" : ""}` : "Tick at least one line"; };
+  f.querySelectorAll(".qline").forEach((q) => { const cb = q.querySelector("input[type=checkbox]"); cb.onchange = () => { q.classList.toggle("on", cb.checked); total(); }; });
+  f.oninput = total; total();
+  f.onsubmit = async (ev) => { ev.preventDefault(); const ls = lines(); if (!ls.length) return toast("Tick at least one line", true);
+    try { await api(`/api/enquiries/${e.id}/quote`, { method: "POST", body: { lines: ls, note: f.note.value, valid_days: 30 } });
+      toast("Quote made. A follow-up is set for 3 days' time."); openEnquiry(e.id); window.open(`/api/enquiries/${e.id}/quote.pdf`, "_blank"); }
+    catch (err) { toast(err.message, true); } };
+}
+
+async function enqPrices(el) {
+  const { items, areas } = await api("/api/prices");
+  const admin = ME.role === "admin";
+  const fee = (p) => p.fee_pence == null ? `<span class="muted">Not set</span>` : `${money(p.fee_pence)}${p.fee_to_pence ? " to " + money(p.fee_to_pence) : ""}${p.vat ? ` <span class="muted small">+ VAT</span>` : ""}`;
+  const byArea = {}; items.forEach((p) => (byArea[p.area || "other"] = byArea[p.area || "other"] || []).push(p));
+  el.innerHTML = `<div class="notebox" style="margin:0 0 16px">The SRA requires firms to publish prices for some services, including immigration (not asylum), probate, conveyancing and employment tribunal claims. This list makes that page for your website, and every quote starts from it.</div>
+    <div class="ml-bar">${admin ? `<button id="padd">Add a service</button><button class="secondary" id="pusual">Add the usual services</button>` : ""}
+      <a class="btn secondary" href="/api/prices/page.html" target="_blank">See the website price page</a><a class="btn secondary" href="/api/prices/page.html?download=1">Download it</a></div>
+    ${items.length ? Object.entries(byArea).map(([a, ps]) => `<h2>${esc(areas[a] || "Other")}</h2><table class="enq-table"><thead><tr><th>Service</th><th>Our fee</th><th>Fees paid to others</th><th>How long</th><th>On website</th>${admin ? "<th></th>" : ""}</tr></thead><tbody>
+      ${ps.map((p) => `<tr><td><b>${esc(p.service)}</b><div class="muted small">${esc(p.basis || "Fixed fee")}${p.matter_type ? " · " + esc(p.matter_type) : ""}</div></td><td>${fee(p)}</td>
+        <td class="small">${p.disb.map((x) => `${esc(x.label)}${x.pence != null ? ": " + money(x.pence) : ""}`).join("<br>") || `<span class="muted">None</span>`}</td>
+        <td class="small muted">${esc(p.timescale || "")}</td><td>${p.publish ? `<span class="pill good">Yes</span>` : `<span class="pill">No</span>`}</td>
+        ${admin ? `<td class="right"><button class="link" data-edit="${p.id}">Edit</button></td>` : ""}</tr>`).join("")}</tbody></table>`).join("")
+      : `<div class="empty-state"><h3>No prices yet</h3><p class="muted">${admin ? "Start with <b>Add the usual services</b>: it adds the common services with what's included and timescales. Then type in your fees." : "Ask an administrator to add the firm's prices."}</p></div>`}`;
+  if (!admin) return;
+  $("#padd").onclick = () => editPrice({}, areas);
+  $("#pusual").onclick = async () => { const r = await api("/api/prices/usual", { method: "POST" }); toast(r.added ? `Added ${r.added} services. Now type in your fees.` : "They're all here already."); enqPrices(el); };
+  el.querySelectorAll("[data-edit]").forEach((b) => (b.onclick = () => editPrice(items.find((p) => p.id === +b.dataset.edit), areas)));
+}
+
+function editPrice(p, areas) {
+  const typeOpts = `<option value="">None</option>` + Object.entries(TYPES.areas).map(([k, a]) => `<optgroup label="${esc(a.label)}">${a.types.map(([t]) => `<option ${p.matter_type === t ? "selected" : ""}>${esc(t)}</option>`).join("")}</optgroup>`).join("");
+  const pd = (v) => (v == null ? "" : (v / 100).toFixed(2));
+  const b = openModal(p.id ? "Change a price" : "Add a service", `<form class="form" id="pf2" data-nomic>
+    <div class="row"><div style="flex:2"><label>Service, as clients will see it</label><input name="service" required value="${esc(p.service || "")}" placeholder="e.g. Spouse or partner visa application"></div>
+      <div><label>Area</label><select name="area">${Object.entries(areas).map(([k, l]) => `<option value="${k}" ${p.area === k ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></div></div>
+    <div class="row"><div><label>Matter type it's for</label><select name="matter_type">${typeOpts}</select></div>
+      <div><label>How it's charged</label><select name="basis">${["Fixed fee", "From", "Range", "Hourly rate"].map((x) => `<option ${(p.basis || "Fixed fee") === x ? "selected" : ""}>${x}</option>`).join("")}</select></div></div>
+    <div class="row"><div><label>Fee (£, before VAT)</label><input name="fee" inputmode="decimal" value="${pd(p.fee_pence)}"></div><div><label>Up to (£, for a range)</label><input name="fee_to" inputmode="decimal" value="${pd(p.fee_to_pence)}"></div>
+      <div><label>VAT</label><select name="vat"><option value="1" ${p.vat !== 0 ? "selected" : ""}>Add 20% VAT</option><option value="0" ${p.vat === 0 ? "selected" : ""}>No VAT</option></select></div></div>
+    <label>Fees paid to others <span class="muted">(one per line: what it is | amount, or leave the amount blank)</span></label><textarea name="disbursements" rows="3" placeholder="Home Office application fee | &#10;Immigration Health Surcharge | ">${esc(p.disbursements || "")}</textarea>
+    <label>What's included</label><textarea name="included" rows="2">${esc(p.included || "")}</textarea>
+    <label>What's not included</label><textarea name="excluded" rows="2">${esc(p.excluded || "")}</textarea>
+    <label>How long it usually takes</label><input name="timescale" value="${esc(p.timescale || "")}">
+    <label class="tick" style="margin-top:10px"><input type="checkbox" name="publish" ${p.publish !== 0 ? "checked" : ""}> Show on the website price page</label>
+    <div class="modal-foot">${p.id ? `<button type="button" class="link danger-link" id="pdel">Remove</button>` : ""}<span class="grow"></span><button>Save</button></div></form>`, { wide: true });
+  const f = b.querySelector("#pf2");
+  f.onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(f)); v.publish = f.publish.checked ? 1 : 0;
+    try { await api(p.id ? "/api/prices/" + p.id : "/api/prices", { method: p.id ? "PATCH" : "POST", body: v }); closeModal(); toast("Saved"); route(); } catch (err) { toast(err.message, true); } };
+  if (b.querySelector("#pdel")) b.querySelector("#pdel").onclick = async () => { if (!confirm("Remove this service from the price list?")) return; await api("/api/prices/" + p.id, { method: "DELETE" }); closeModal(); route(); };
+}
+
+async function enqNumbers(el) {
+  const r = await api("/api/enquiries-report");
+  const maxM = Math.max(1, ...r.months.map((m) => m.enquiries));
+  const mname = (k) => new Date(k + "-01T00:00").toLocaleDateString("en-GB", { month: "short" });
+  el.innerHTML = `<div class="stats tdstats">
+      <div><span>Enquiries (last 12 months)</span><b>${r.total}</b></div><div><span>Instructed us</span><b>${r.instructed}</b></div>
+      <div><span>Of those decided, instructed us</span><b>${r.conversion == null ? "–" : r.conversion + "%"}</b></div>
+      <div><span>Days to send a quote</span><b>${r.days_to_quote == null ? "–" : r.days_to_quote}</b></div></div>
+    <div class="tdcols" style="margin-top:18px"><section class="tdcard"><header><h2>Each month</h2></header>
+      ${r.months.length ? `<div class="mbars">${r.months.map((m) => `<div class="mbar"><div class="mb-col"><i style="height:${Math.round(m.enquiries / maxM * 100)}%"></i><i class="won" style="height:${Math.round(m.instructed / maxM * 100)}%"></i></div><span>${mname(m.month)}</span></div>`).join("")}</div>
+        <p class="muted small"><span class="mkey"></span> Enquiries <span class="mkey won"></span> Instructed</p>` : `<p class="empty-note">No enquiries logged yet.</p>`}</section>
+      <div class="tdright"><section class="tdcard"><header><h2>Where they come from</h2></header>
+        ${r.by_source.map((s) => `<div class="kv"><span>${esc(s.source)}</span><div>${s.enquiries} enquir${s.enquiries === 1 ? "y" : "ies"} · ${s.instructed} instructed</div></div>`).join("") || `<p class="empty-note">Nothing yet.</p>`}</section>
+      <section class="tdcard"><header><h2>Why people didn't go ahead</h2></header>
+        ${r.lost.map(([k, n]) => `<div class="kv"><span>${esc(k)}</span><div>${n}</div></div>`).join("") || `<p class="empty-note">Nobody lost yet.</p>`}</section></div></div>
+    <section class="tdcard" style="margin-top:16px"><header><h2>By type of work</h2></header><table class="enq-table"><thead><tr><th>Type</th><th>Enquiries</th><th>Instructed</th><th class="right">Quoted in total</th></tr></thead><tbody>
+      ${r.by_area.map((a) => `<tr><td>${esc(a.area)}</td><td>${a.enquiries}</td><td>${a.instructed}</td><td class="right">${a.quoted_pence ? money(a.quoted_pence) : ""}</td></tr>`).join("")}</tbody></table></section>`;
+}
+
+// ---------- settings: client updates ----------
+async function clientUpdateSettings(box) {
+  const s = await api("/api/clientcare/settings");
+  box.innerHTML = `<div class="set-card"><h3>Reminders</h3><form class="form" id="cuf1" data-nomic>
+      <div class="row"><div><label>Remind us to update a client after (days without news)</label><input name="update_every_days" type="number" min="3" value="${s.update_every_days}"></div>
+        <div><label>Chase clients for documents every (days)</label><input name="chase_every_days" type="number" min="2" value="${s.chase_every_days}"></div></div>
+      <label>Google review link <span class="muted">(offered when a file is closed)</span></label><input name="review_link" value="${esc(s.review_link || "")}" placeholder="https://g.page/r/…/review">
+      <p><button>Save</button></p></form></div>
+    <div class="set-card"><h3>Stages and what the client is told</h3><p class="muted" style="margin-top:0">One stage per line: the stage name, a | sign, then the message the client gets when the matter reaches it. {fee_earner} becomes the name of the person dealing.</p>
+      <form class="form" id="cuf2" data-nomic><select name="key">${s.sets.map((x) => `<option value="${x.key}">${esc(x.label)}${x.custom ? " (changed)" : ""}</option>`).join("")}</select>
+      <textarea name="text" rows="12" style="margin-top:8px;font-size:13.5px"></textarea><p><button>Save stages</button> <button type="button" class="link" id="cureset">Go back to the standard stages</button></p></form></div>
+    <div class="set-card"><h3>Documents clients usually need to send</h3><p class="muted" style="margin-top:0">Used by "Add the usual list" on a matter. One item per line.</p>
+      <form class="form" id="cuf3" data-nomic><select name="type">${s.needs.map((x) => `<option>${esc(x.type)}</option>`).join("")}</select>
+      <textarea name="text" rows="10" style="margin-top:8px;font-size:13.5px"></textarea><p><button>Save list</button></p></form></div>`;
+  const f1 = $("#cuf1", box), f2 = $("#cuf2", box), f3 = $("#cuf3", box);
+  const saveKey = (key, text) => api("/api/clientcare/settings", { method: "POST", body: { key, text } });
+  f1.onsubmit = async (e) => { e.preventDefault(); for (const k of ["update_every_days", "chase_every_days", "review_link"]) await saveKey(k, f1[k].value); toast("Saved"); };
+  const showSet = () => { f2.text.value = s.sets.find((x) => x.key === f2.key.value).text; };
+  const showNeeds = () => { f3.text.value = s.needs.find((x) => x.type === f3.type.value).text; };
+  f2.key.onchange = showSet; f3.type.onchange = showNeeds; showSet(); showNeeds();
+  f2.onsubmit = async (e) => { e.preventDefault(); await saveKey("stages_" + f2.key.value, f2.text.value); toast("Stages saved"); clientUpdateSettings(box); };
+  $("#cureset", box).onclick = async () => { await saveKey("stages_" + f2.key.value, ""); toast("Back to the standard stages"); clientUpdateSettings(box); };
+  f3.onsubmit = async (e) => { e.preventDefault(); await saveKey("needs_" + f3.type.value, f3.text.value); toast("List saved"); };
+}
+
+async function exportCard(box) {
+  const draw = (s) => {
+    box.innerHTML = `<h3>Export everything</h3><p>Every matter, document, client and account as ordinary folders and spreadsheets that open without Vellum. Yours to keep, at any time.</p>
+      ${s.state === "running" ? `<p><span class="spin"></span> Making the export… ${s.total ? `${s.done} of ${s.total}` : ""}</p>`
+        : s.state === "ready" ? `<p class="paid"><b>Ready:</b> ${esc(s.name)} (${(s.size / 1048576).toFixed(1)} MB). It's deleted from Vellum after 24 hours.</p><a class="btn" href="/api/admin/export/download">Download</a> <button class="secondary" id="exgo">Make a new one</button>`
+        : s.state === "failed" ? `<p class="owed">It didn't work: ${esc(s.error || "")}</p><button id="exgo">Try again</button>` : `<button id="exgo">Make the export</button>`}
+      <p class="muted small">The export is not encrypted: it holds every client's details. Keep it somewhere safe, never email it, and delete it when you're done.</p>`;
+    const g = $("#exgo", box); if (g) g.onclick = async () => { draw(await api("/api/admin/export", { method: "POST" })); poll(); };
+  };
+  const poll = async () => { const s = await api("/api/admin/export"); if (!box.isConnected) return; draw(s); if (s.state === "running") setTimeout(poll, 1500); };
+  draw(await api("/api/admin/export")); poll();
+}
 
 boot();
