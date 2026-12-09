@@ -170,3 +170,84 @@ def ensure_starter_letters():
         n += 1
     db.run("INSERT INTO settings(key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value='1'", STARTER_FLAG)
     return n
+
+
+# ---------- which letter is probably needed now ----------
+
+DECISION_WORDS = ("refus", "decision", "grant", "determination", "outcome", "approved", "evisa", "brp")
+
+
+def _made(mid: int, name: str, since: str = "") -> bool:
+    return bool(db.one("SELECT 1 FROM documents WHERE matter_id=? AND filename LIKE ? AND uploaded_at>=? AND deleted_at IS NULL",
+                       mid, name.replace("%", "") + "%", since or "0"))
+
+
+def _named_date(filename: str):
+    """A date in a file's name ("Refusal 2026-10-03.pdf", "Grant letter 2021.pdf"): old papers filed today aren't news."""
+    import datetime
+    import re
+    m = re.search(r"(20\d\d)-(\d\d)-(\d\d)", filename) or re.search(r"\b(\d{1,2})[./-](\d{1,2})[./-](20\d\d)\b", filename)
+    try:
+        if m and len(m.group(1)) == 4:
+            return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if m:
+            return datetime.date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+    except ValueError:
+        return None
+    y = re.search(r"\b(20\d\d)\b", filename)
+    return datetime.date(int(y.group(1)), 12, 31) if y else None
+
+
+def _uk(iso: str) -> str:
+    import datetime
+    d = datetime.date.fromisoformat(iso[:10])
+    return f"{d.day} {d:%b %Y}"
+
+
+def suggest(mid: int, today=None) -> list[dict]:
+    """The letters the file says are due, most pressing first, each with the reason in plain words.
+    Only the firm's templates that exist are suggested."""
+    import datetime
+    today = today or datetime.date.today()
+    ago = lambda n: (today - datetime.timedelta(days=n)).isoformat()
+    have = {t["name"]: t["id"] for t in db.rows("SELECT id, name FROM templates")}
+    m = db.one("SELECT * FROM matters WHERE id=?", mid)
+    if not m:
+        return []
+    out = []
+
+    def add(name, why):
+        if name in have and not any(x["id"] == have[name] for x in out):
+            out.append({"id": have[name], "name": name, "why": why})
+    dec = "Letter to the client: decision received"
+    for d in db.rows("""SELECT filename, uploaded_at FROM documents WHERE matter_id=? AND uploaded_at>=? AND deleted_at IS NULL
+                        ORDER BY uploaded_at DESC""", mid, ago(21)):
+        low = d["filename"].lower()
+        named = _named_date(d["filename"])
+        if named and named < today - datetime.timedelta(days=30):
+            continue
+        if any(w in low for w in DECISION_WORDS) and not low.startswith(dec.lower()) and not _made(mid, dec, d["uploaded_at"]):
+            add(dec, f"A decision came in on {_uk(d['uploaded_at'])} ({d['filename']})")
+            break
+    if m.get("status") == "Closed" and not _made(mid, "Closing your file"):
+        add("Closing your file", "The file is closed and the client hasn't had a closing letter")
+    from . import accounts
+    for b in db.rows("""SELECT id, number, issue_date FROM invoices WHERE matter_id=? AND status='issued' AND COALESCE(kind,'bill')='bill'
+                        AND issue_date<=? ORDER BY issue_date""", mid, ago(30)):
+        if accounts.invoice_unpaid(b["id"]) > 0 and not _made(mid, "Our bill is still unpaid", ago(21)):
+            add("Our bill is still unpaid", f"Bill {b['number']} has been unpaid since {_uk(b['issue_date'])}")
+            break
+    n = db.one("""SELECT COUNT(*) AS n FROM client_needs WHERE matter_id=? AND received_at IS NULL AND requested_at<=?
+                  AND (last_chased_at IS NULL OR last_chased_at<=?)""", mid, ago(7), ago(7))["n"]
+    if n and not _made(mid, "Documents we need from you", ago(7)):
+        add("Documents we need from you", f"{n} document{'s' if n > 1 else ''} asked for {'are' if n > 1 else 'is'} still missing")
+    if (m.get("created_at") or "") >= ago(21) and not _made(mid, "Confirming your instructions"):
+        add("Confirming your instructions", "A new matter with no letter confirming instructions yet")
+    # otherwise: what the firm most often sends on this kind of matter
+    if m.get("matter_type"):
+        for r in db.rows("""SELECT t.id, t.name, COUNT(*) AS n FROM documents d JOIN matters x ON x.id=d.matter_id
+                            JOIN templates t ON d.filename LIKE t.name || '%' WHERE x.matter_type=? AND d.uploaded_at>=?
+                            GROUP BY t.id ORDER BY n DESC LIMIT 2""", m["matter_type"], ago(180)):
+            if not _made(mid, r["name"], ago(30)):
+                add(r["name"], f"Often sent on {m['matter_type'].lower()} matters")
+    return out

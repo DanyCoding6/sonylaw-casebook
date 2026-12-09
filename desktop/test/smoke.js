@@ -96,6 +96,21 @@ const tidy = () => { for (const d of temp) fs.rmSync(d, { recursive: true, force
   const refused = await pg.evaluate((p) => window.vellumDesktop.readFile(p).then(() => "read", (e) => e.message), path.join(home, "Documents", "Shopping list.txt"));
   ok(refused !== "read", "won't read a file it hasn't just shown");
 
+  // 3b. time in Word: counted only while Office has the matter's document open and the person is at the computer
+  const docx = path.join(home, "Downloads", "Vellum", "Statement of Ahmed.docx");
+  fs.mkdirSync(path.dirname(docx), { recursive: true }); fs.writeFileSync(docx, "x");
+  await pg.evaluate(() => { window.__work = []; window.vellumDesktop.onWork((w) => window.__work.push(w)); });
+  const tick = (idle, inVellum) => main(({}, a) => global.__vellumWord.wordTick(a[0], a[1]), [idle, inVellum]);
+  await main(({}, f) => global.__vellumWord.WORD.set(f, { doc: 7, secs: 0, seen: Date.now() }), docx);
+  await tick(0, false); await tick(0, false);
+  await wait(300);
+  ok((await pg.evaluate(() => window.__work.length)) === 0, "no Word time while the document isn't open in Word");
+  fs.writeFileSync(path.join(path.dirname(docx), "~$atement of Ahmed.docx"), "owner");
+  await tick(0, true); await tick(900, false); await tick(0, false); await tick(0, false);
+  await wait(300);
+  const work = await pg.evaluate(() => window.__work);
+  ok(work.length === 1 && work[0].doc_id === 7 && work[0].seconds === 60, "tells Vellum about a minute in Word on the matter's document, not while away or in Vellum");
+
   // 4. other websites open in the normal browser
   // (clicked from inside the page: the test tool would otherwise wait for a page change that never comes)
   await pg.evaluate(() => setTimeout(() => document.querySelector("#ext").click(), 0));

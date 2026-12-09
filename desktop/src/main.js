@@ -1,7 +1,7 @@
 // Vellum for Windows: the firm's Vellum in its own window, with a proper title bar, taskbar shortcuts, notifications,
 // search of this computer, and quiet updates. It shows the firm's own Vellum (on the office PC or the web address);
 // nothing about the firm is built in.
-const { app, BrowserWindow, Menu, Notification, clipboard, ipcMain, nativeImage, net, screen, session, shell } = require("electron");
+const { app, BrowserWindow, Menu, Notification, clipboard, ipcMain, nativeImage, net, powerMonitor, screen, session, shell } = require("electron");
 const fs = require("fs");
 const path = require("path");
 const { pathToFileURL } = require("url");
@@ -244,14 +244,37 @@ function download(item) {
   let target = path.join(dir, name);
   for (let i = 2; fs.existsSync(target) && i < 1000; i++) target = path.join(dir, `${stem} (${i})${ext}`);
   item.setSavePath(target);
+  const doc = (from.match(/\/api\/documents\/(\d+)\/file/) || [])[1];
   item.once("done", async (_e, st) => {
     if (st !== "completed") { log(`download ${st}`); return; }
+    if (doc && OFFICE_EXT.has(ext.toLowerCase())) WORD.set(target, { doc: +doc, secs: 0, seen: Date.now() });
     if (OPEN_EXT.has(ext.toLowerCase())) {
       const err = await shell.openPath(target);
       if (err) shell.showItemInFolder(target);
     } else shell.showItemInFolder(target);
   });
 }
+
+// Time in Word: while a matter's document that Vellum opened is still open in Word or Excel (Office keeps a "~$"
+// owner file beside it), and the person has used the computer in the last 5 minutes and isn't in Vellum itself,
+// the app tells Vellum. Vellum only suggests time from it; nothing is recorded until the person saves it.
+const OFFICE_EXT = new Set([".doc", ".docx", ".rtf", ".odt", ".xls", ".xlsx"]);
+const WORD = new Map();        // file -> { doc, secs, seen }
+const WORD_TICK = 30;
+function openInOffice(f) {
+  const base = path.basename(f);
+  try { return fs.readdirSync(path.dirname(f)).some((n) => n.startsWith("~$") && [base, base.slice(1), base.slice(2)].includes(n.slice(2))); }
+  catch { return false; }
+}
+function wordTick(idle = powerMonitor.getSystemIdleTime(), inVellum = !!BrowserWindow.getFocusedWindow()) {
+  for (const [f, w] of WORD) {
+    if (!openInOffice(f)) { if (Date.now() - w.seen > 15 * 60e3) WORD.delete(f); continue; }
+    w.seen = Date.now();
+    if (idle < 300 && !inVellum) w.secs += WORD_TICK;
+    if (w.secs >= 60 && win && !win.isDestroyed()) { win.webContents.send("vellum:work", { doc_id: w.doc, seconds: w.secs }); w.secs = 0; }
+  }
+}
+setInterval(() => { try { wordTick(); } catch (e) { log("word time: " + e.message); } }, WORD_TICK * 1000).unref?.();
 
 function openOutside(url) {
   try {
@@ -480,3 +503,4 @@ async function start() {
 app.on("window-all-closed", () => app.quit());
 
 module.exports = { requestFrom };
+global.__vellumWord = { WORD, wordTick, openInOffice };   // for the smoke test

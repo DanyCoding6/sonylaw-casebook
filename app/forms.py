@@ -38,33 +38,146 @@ class FormError(ValueError):
 def init():
     with db.tx() as c:
         c.executescript(SCHEMA)
+        have = {r[1] for r in c.execute("PRAGMA table_info(form_templates)")}
+        for col in ("code", "gov_updated"):
+            if col not in have:
+                c.execute(f"ALTER TABLE form_templates ADD COLUMN {col} TEXT")
 
 
 # ---------- where to get the blank forms ----------
 
-FORM_LINKS = [
+# The forms the firm uses most, each with its official gov.uk page. The first time someone fills one, the office
+# server fetches the latest blank PDF from that page itself (gov.uk's own content service), so nobody downloads
+# anything. Anything else can still be added by hand.
+GOVUK = "https://www.gov.uk"
+LIBRARY = [
     # (code, what it is, area, gov.uk page)
     ("C100", "Child arrangements, prohibited steps or specific issue order", "family",
-     "https://www.gov.uk/government/publications/form-c100-application-under-the-children-act-1989-for-a-child-arrangements-prohibited-steps-specific-issue-section-8-order-or-to-vary-or-discharge"),
+     "/government/publications/form-c100-application-under-the-children-act-1989-for-a-child-arrangements-prohibited-steps-specific-issue-section-8-order-or-to-vary-or-discharge"),
     ("C1A", "Allegations of harm and domestic abuse (goes with a C100)", "family",
-     "https://www.gov.uk/government/publications/form-c1a-provide-supplemental-information-when-making-or-responding-to-allegations-of-harm-and-domestic-violence"),
-    ("C2", "Application in existing family proceedings", "family", "https://www.gov.uk/search/all?keywords=form+C2"),
-    ("C8", "Keeping an address or phone number private", "family", "https://www.gov.uk/search/all?keywords=form+C8"),
+     "/government/publications/form-c1a-provide-supplemental-information-when-making-or-responding-to-allegations-of-harm-and-domestic-violence"),
+    ("C2", "Application in existing proceedings about children", "family",
+     "/government/publications/make-an-application-in-existing-court-proceedings-relating-to-children-form-c2"),
+    ("C8", "Keeping an address or phone number private", "family",
+     "/government/publications/apply-to-keep-your-contact-details-confidential-form-c8"),
+    ("FM1", "Mediation meeting (MIAM) attended or exempt", "family",
+     "/government/publications/give-information-for-a-family-mediation-assessment-form-fm1"),
     ("FL401", "Non-molestation or occupation order", "family",
-     "https://www.gov.uk/government/publications/apply-for-a-non-molestation-or-occupation-order-fl401"),
+     "/government/publications/apply-for-a-non-molestation-or-occupation-order-fl401"),
     ("Form A", "Starting a financial order application", "family",
-     "https://www.gov.uk/government/publications/give-notice-of-your-intention-to-proceed-with-an-application-for-a-financial-order-form-a"),
+     "/government/publications/give-notice-of-your-intention-to-proceed-with-an-application-for-a-financial-order-form-a"),
     ("Form E", "Financial statement", "family",
-     "https://www.gov.uk/government/publications/form-e-financial-statement-for-a-financial-order-matrimonial-causes-act-1973-civil-partnership-act-2004-for-financial-relief-after-an-overseas"),
-    ("D81", "Statement of information for a consent order", "family", "https://www.gov.uk/search/all?keywords=form+D81"),
+     "/government/publications/form-e-financial-statement-for-a-financial-order-matrimonial-causes-act-1973-civil-partnership-act-2004-for-financial-relief-after-an-overseas"),
+    ("D81", "Statement of information for a consent order", "family",
+     "/government/publications/form-d81-statement-of-information-for-a-consent-order-in-relation-to-a-financial-remedy"),
     ("D11", "Application notice in divorce or financial proceedings (e.g. an interim order)", "family",
-     "https://www.gov.uk/government/publications/form-d11-application-notice"),
-    ("IAUT-1", "Permission to appeal to the Upper Tribunal", "immigration",
-     "https://www.gov.uk/government/publications/form-iaut1-application-for-permission-to-appeal-from-first-tier-tribunal"),
-    ("UTIAC forms", "Other Upper Tribunal (Immigration and Asylum) forms", "immigration",
-     "https://www.gov.uk/government/collections/immigration-and-asylum-chamber-upper-tribunal-forms"),
-    ("Family forms", "Every family court form", "family", "https://www.gov.uk/government/collections/family-law-forms"),
+     "/government/publications/form-d11-application-notice"),
+    ("FP1", "Application under Part 19 of the Family Procedure Rules", "family",
+     "/government/publications/form-fp1-application-under-part-19-of-the-family-procedure-rules-2010"),
+    ("EX160", "Help with court and tribunal fees", "",
+     "/government/publications/apply-for-help-with-court-and-tribunal-fees-form-ex160"),
+    ("IAFT-5", "Permission to appeal to the Upper Tribunal (asked of the First-tier Tribunal)", "immigration",
+     "/government/publications/ask-for-permission-to-appeal-to-the-upper-tribunal-immigration-and-asylum-chamber-form-iaft-5"),
+    ("IAUT-1", "Permission to appeal, asked of the Upper Tribunal", "immigration",
+     "/government/publications/form-iaut1-application-for-permission-to-appeal-from-first-tier-tribunal"),
 ]
+# Lists of forms, for anything not above (opened in the browser)
+MORE_FORMS = [("Family forms", "Every family court form", "family", GOVUK + "/government/collections/family-law-forms"),
+              ("Upper Tribunal forms", "Upper Tribunal (Immigration and Asylum) forms, including judicial review", "immigration",
+               GOVUK + "/government/collections/immigration-and-asylum-chamber-upper-tribunal-forms")]
+FORM_LINKS = [(c, w, a, GOVUK + p) for c, w, a, p in LIBRARY] + MORE_FORMS
+FETCH_HOSTS = {"www.gov.uk", "assets.publishing.service.gov.uk"}
+
+
+def _fetch(url: str, limit: int = MAX_FORM_BYTES) -> bytes:
+    """GET from gov.uk only (tests replace this)."""
+    import urllib.parse
+    import urllib.request
+    if urllib.parse.urlparse(url).hostname not in FETCH_HOSTS or not url.startswith("https://"):
+        raise FormError("Vellum only fetches forms from gov.uk.")
+    req = urllib.request.Request(url, headers={"User-Agent": "Vellum case management (forms library)"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = r.read(limit + 1)
+    if len(data) > limit:
+        raise FormError("That form is too big (over 25 MB).")
+    return data
+
+
+def _pick_pdf(code: str, attachments: list) -> dict | None:
+    """The form itself from a gov.uk page's attachments: a PDF, in English, not the notes or a guide."""
+    best = None
+    for a in attachments or []:
+        url, title = a.get("url") or "", (a.get("title") or "")
+        if a.get("content_type") != "application/pdf" and not url.lower().endswith(".pdf"):
+            continue
+        if re.search(r"welsh|cymraeg|\bnotes?\b|guid(e|ance)|leaflet|easy read", title, re.I) or re.search(r"cym|welsh", url.rsplit("/", 1)[-1], re.I):
+            continue
+        score = (2 if re.search(r"save|fillable", url, re.I) else 0) + (1 if code.replace(" ", "").lower() in title.replace(" ", "").lower() else 0)
+        if not best or score > best[0]:
+            best = (score, a)
+    return best[1] if best else None
+
+
+def official(code: str) -> tuple:
+    for c, w, a, p in LIBRARY:
+        if c.lower() == (code or "").strip().lower():
+            return c, w, a, p
+    raise FormError("That form isn't on the list.")
+
+
+def fetch_official(code: str, who: str, use_ai: bool) -> dict:
+    """Get the latest blank form from gov.uk and put it in the library (once; later calls return the one held)."""
+    c, what, area, page = official(code)
+    have = db.one("SELECT id FROM form_templates WHERE code=? ORDER BY id DESC LIMIT 1", c)
+    if have:
+        return {"id": have["id"], "name": template(have["id"])["name"], "fetched": False}
+    try:
+        info = json.loads(_fetch(GOVUK + "/api/content" + page, 2_000_000))
+        att = _pick_pdf(c, (info.get("details") or {}).get("attachments"))
+        if not att:
+            raise FormError(f"gov.uk has no PDF of {c} at the moment. It may only be made online now: check {GOVUK + page}")
+        data = _fetch(att["url"])
+    except FormError:
+        raise
+    except Exception:
+        raise FormError(f"Vellum couldn't reach gov.uk just now. Try again later, or download {c} from {GOVUK + page} and add it below.")
+    r = add_template(att["url"].rsplit("/", 1)[-1] or f"{c}.pdf", data, who, use_ai, name=f"{c} {what}"[:80],
+                     source_url=GOVUK + page, area=area)
+    db.run("UPDATE form_templates SET code=?, gov_updated=? WHERE id=?", c, info.get("public_updated_at") or "", r["id"])
+    return {**r, "fetched": True}
+
+
+def refresh_official(tid: int, use_ai: bool) -> dict:
+    """Swap in gov.uk's newest version of a form, keeping every box staff taught Vellum (where the box is still there)."""
+    t = template(tid)
+    if not t.get("code"):
+        raise FormError("Vellum didn't get this form from gov.uk, so it can't check for a newer one.")
+    c, what, area, page = official(t["code"])
+    try:
+        info = json.loads(_fetch(GOVUK + "/api/content" + page, 2_000_000))
+        if (info.get("public_updated_at") or "") <= (t.get("gov_updated") or ""):
+            return {"newer": False}
+        att = _pick_pdf(c, (info.get("details") or {}).get("attachments"))
+        data = _fetch(att["url"]) if att else None
+    except FormError:
+        raise
+    except Exception:
+        raise FormError("Vellum couldn't reach gov.uk just now. Try again later.")
+    if not data or not data.startswith(b"%PDF"):
+        raise FormError("gov.uk's page changed and has no PDF of the form now.")
+    fields = read_fields(data)
+    mapping, by, cost = work_out(t["name"], fields, use_ai)
+    names = {f["name"] for f in fields}
+    mapping.update({n: m for n, m in t["mapping"].items() if m.get("by") == "staff" and n in names})
+    old = t["stored_name"]
+    db.run("""UPDATE form_templates SET stored_name=?, size=?, fields_json=?, mapping_json=?, mapped_by=?, ai_cost=ai_cost+?,
+              filename=?, gov_updated=? WHERE id=?""", crypto.save(data), len(data), json.dumps(fields), json.dumps(mapping), by, cost,
+           att["url"].rsplit("/", 1)[-1], info.get("public_updated_at") or "", tid)
+    try:
+        crypto.delete(old)
+    except Exception:
+        pass
+    return {"newer": True, "boxes": len(fields), "matched": sum(1 for m in mapping.values() if m.get("key"))}
 
 
 # ---------- the details Vellum can put in a form ----------
@@ -627,7 +740,7 @@ def templates() -> list[dict]:
     for t in db.rows("SELECT * FROM form_templates ORDER BY name COLLATE NOCASE"):
         mp = json.loads(t["mapping_json"] or "{}")
         used = db.one("SELECT COUNT(*) AS n, MAX(filled_at) AS last FROM form_fills WHERE template_id=?", t["id"])
-        out.append({"id": t["id"], "name": t["name"], "filename": t["filename"], "area": t["area"], "source_url": t["source_url"],
+        out.append({"id": t["id"], "name": t["name"], "filename": t["filename"], "area": t["area"], "source_url": t["source_url"], "code": t["code"],
                     "boxes": len(json.loads(t["fields_json"])), "matched": sum(1 for m in mp.values() if m.get("key")),
                     "mapped_by": t["mapped_by"], "uploaded_by": t["uploaded_by"], "uploaded_at": t["uploaded_at"],
                     "used": used["n"], "last_used": used["last"]})

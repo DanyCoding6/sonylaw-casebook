@@ -3,6 +3,7 @@ the firm calendar (with an Outlook feed), suggested time entries, and reports.""
 import datetime
 import re
 import secrets
+import time
 
 from . import db
 
@@ -210,6 +211,42 @@ def ics(user):
 # ---------- suggested time ----------
 
 UNIT = 6   # minutes: the usual 0.1 hour unit
+
+# Time measured in the background: seconds a matter's page was in front of someone who was using the computer
+# ("screen"), and seconds a matter's document was open in Word while they worked (the Windows app, "word").
+# It's only ever used to suggest time; nothing is recorded until the person saves it.
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS focus_time (
+  user_id INTEGER NOT NULL, matter_id INTEGER NOT NULL, day TEXT NOT NULL, source TEXT NOT NULL,
+  seconds INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, matter_id, day, source));
+"""
+FOCUS_SOURCES = ("screen", "word")
+_LAST_BEAT: dict[int, float] = {}     # user id -> when their last measured second ended (one clock per person)
+
+
+def init():
+    with db.tx() as c:
+        c.executescript(SCHEMA)
+
+
+def add_focus(user, matter_id: int, seconds: int, source: str, now: float | None = None) -> int:
+    """Count up to `seconds` of work on a matter. One person can't do two things at once: two tabs, or Word
+    and Vellum together, never add up to more than the time that has actually passed."""
+    now = time.time() if now is None else now
+    if source not in FOCUS_SOURCES:
+        source = "screen"
+    secs = max(0, min(int(seconds or 0), 120))
+    last = _LAST_BEAT.get(user["id"])
+    if last is not None:
+        secs = min(secs, max(0, int(now - last)))
+    if not secs:
+        return 0
+    _LAST_BEAT[user["id"]] = now
+    day = datetime.date.today().isoformat()
+    db.run("""INSERT INTO focus_time(user_id, matter_id, day, source, seconds) VALUES (?,?,?,?,?)
+              ON CONFLICT(user_id, matter_id, day, source) DO UPDATE SET seconds=seconds+excluded.seconds""",
+           user["id"], matter_id, day, source, secs)
+    return secs
 WEIGHTS = {"document_uploaded": 3, "document_new_version": 12, "document_viewed": 2, "sensitive_document_viewed": 2,
            "ai_request": 6, "assistant_asked": 12, "invoice_created": 6, "bundle_generated": 18, "bundle_command": 3,
            "task_added": 2, "deadlines_added": 3, "matter_updated": 2, "whatsapp_imported": 6, "letter_created": 12,
@@ -235,34 +272,49 @@ def suggest_time(user, day: str):
                         WHERE b.user_id=? AND i.status='filed' AND date(i.sent_on)=?""", user["id"], day):
         per.setdefault(e["matter_id"], []).append("email_" + e["direction"])
     weights = {**WEIGHTS, "email_out": 6, "email_in": 3}
+    focus = {}
+    for f in db.rows("SELECT matter_id, source, seconds FROM focus_time WHERE user_id=? AND day=?", user["id"], day):
+        focus.setdefault(f["matter_id"], {})[f["source"]] = f["seconds"]
+        per.setdefault(f["matter_id"], [])
     out = []
     for mid, keys in per.items():
         caps = {}
-        mins = 0
+        inside = outside = 0          # estimated from what was done in Vellum / outside it (emails)
         for k in keys:
             w = weights.get(k, 0)
             if k in ("document_viewed", "sensitive_document_viewed"):
                 if caps.get("view", 0) >= 12:
                     continue
                 caps["view"] = caps.get("view", 0) + w
-            mins += w
+            if k.startswith("email_"):
+                outside += w
+            else:
+                inside += w
+        fs = focus.get(mid, {})
+        screen, word = fs.get("screen", 0) / 60, fs.get("word", 0) / 60
+        # measured time replaces the estimate when it's longer (reading a long statement takes more than 2 minutes)
+        mins = max(inside, screen + word) + outside
         done = db.one("SELECT COALESCE(SUM(minutes),0) AS m FROM time_entries WHERE matter_id=? AND user_name=? AND entry_date=?",
                       mid, user["name"], day)["m"]
         mins = max(0, mins - done)
         if mins < 3:
             continue
-        mins = max(UNIT, round(mins / UNIT) * UNIT)
+        mins = -(-int(mins + 0.999) // UNIT) * UNIT          # whole 6-minute units, always rounded up
         m = db.one("SELECT m.id, m.ref, m.title, m.area, c.name AS client FROM matters m JOIN clients c ON c.id=m.client_id WHERE m.id=?", mid)
         if not m:
             continue
-        what = []
+        what = ["drafting in Word"] if word >= 1 else []
         for k in keys:
             lab = LABELS.get(k)
             if lab and lab not in what:
                 what.append(lab)
+        if not what:
+            what = ["working on the file"]
         desc = ", ".join(what[:4])
+        seen = [f"{round(word)} min in Word" if word >= 1 else "", f"{round(screen)} min on the file" if screen >= 1 else ""]
         out.append({"matter_id": mid, "ref": m["ref"], "client": m["client"], "title": m["title"], "area": m["area"],
-                    "minutes": mins, "description": desc[:1].upper() + desc[1:], "already": done})
+                    "minutes": mins, "description": desc[:1].upper() + desc[1:], "already": done,
+                    "measured": " and ".join(x for x in seen if x)})
     return sorted(out, key=lambda r: -r["minutes"])
 
 

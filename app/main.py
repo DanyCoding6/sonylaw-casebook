@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 from . import db, crypto, bundles, ai, commands, ocr, backup, search, emails, migrate, practice, accounts, voice, lawupdates, mailsync, assistant, playbook, whatsapp, officeaddin, workspace, currency, deadlines, clientcare, enquiries, today, meetings
 from . import ask as askv
+from . import digests
 from . import export as exporter
 from . import currency as currency_mod
 from . import mcpserver, xero, compliance, address, calwatch, meetbot, agents, review, workflows, access, portal, billing, bankimport, forms
@@ -141,6 +142,8 @@ def _startup():
     clientcare.init()
     enquiries.init()
     today.init()
+    workspace.init()
+    digests.init()
     askv.init()
     review.init()
     agents.init()
@@ -185,6 +188,8 @@ def _startup():
         mailsync.start(_file_email)
     if os.environ.get("CASEBOOK_NO_XERO") != "1":
         xero.start()
+    digests.H["reports"] = lambda start, end: reports(start, end)
+    digests.start()
 
 
 # Only Vellum's own files may run as script, nothing may be loaded from other websites, and no other
@@ -1061,6 +1066,7 @@ def get_bill(iid: int, u=Depends(user)):
     if inv["status"] == "draft":
         inv["unbilled_time"] = [billing.time_line(t, user_rate) for t in
                                 db.rows("SELECT * FROM time_entries WHERE matter_id=? AND invoice_id IS NULL ORDER BY entry_date", inv["matter_id"])]
+        inv["checks"] = billing.checks(inv, accounts.client_balance(inv["matter_id"]))
     return inv
 
 
@@ -1156,6 +1162,30 @@ def save_settings(body: dict, u=Depends(admin)):
     return {"ok": True}
 
 
+@app.get("/api/phone/home")
+def phone_home(u=Depends(user)):
+    """The phone's start screen: the files this person worked on lately (newest first), then their own open files,
+    each with the client's phone number for one-tap calls."""
+    hid = access.hidden(u)
+    since = (date.today() - timedelta(days=30)).isoformat()
+    ids = [r["matter_id"] for r in db.rows("""SELECT matter_id, MAX(at) AS last FROM audit WHERE username=? AND at>=?
+                                             AND matter_id IS NOT NULL GROUP BY matter_id ORDER BY last DESC LIMIT 40""", u["username"], since)]
+    ids += [r["id"] for r in db.rows("""SELECT id FROM matters WHERE status!='Closed' AND (person_acting=? OR fee_earner=?)
+                                        ORDER BY id DESC LIMIT 40""", u["name"], u["name"])]
+    seen, out = set(), []
+    for mid in ids:
+        if mid in seen or mid in hid:
+            continue
+        seen.add(mid)
+        m = db.one("""SELECT m.id, m.ref, m.title, m.matter_type, m.area, m.status, c.name AS client, c.phone FROM matters m
+                      JOIN clients c ON c.id=m.client_id WHERE m.id=?""", mid)
+        if m and m["status"] != "Closed":
+            out.append(m)
+        if len(out) >= 12:
+            break
+    return {"matters": out}
+
+
 @app.get("/api/phone")
 def phone_link(request: Request, u=Depends(user)):
     """The address for phones (the cloud web address, or the office's private Tailscale address), and a QR code."""
@@ -1180,6 +1210,13 @@ def list_templates(u=Depends(user)):
     for t in out:
         t["goes_to"] = letters.GOES_TO.get(t["name"], [])
     return out
+
+
+@app.get("/api/matters/{mid}/letter-suggestions")
+def letter_suggestions(mid: int, u=Depends(user)):
+    """The letters this file says are due now, most pressing first, with the reason."""
+    matter_or_404(mid)
+    return letters.suggest(mid)
 
 
 @app.get("/api/templates/{tid}/file")
@@ -2761,6 +2798,26 @@ def calendar_feed(token: str):
 
 # ---------------- timesheet ----------------
 
+class FocusIn(BaseModel):
+    matter_id: int | None = None
+    doc_id: int | None = None
+    seconds: int = 0
+    source: str = "screen"
+
+
+@app.post("/api/activity")
+def activity(body: FocusIn, u=Depends(user)):
+    """Seconds spent on a matter, sent by the page (while it's in front and in use) or by the Windows app (while
+    one of the matter's documents is open in Word). Only used to suggest time."""
+    mid = body.matter_id
+    if body.doc_id:
+        d = db.one("SELECT matter_id FROM documents WHERE id=?", body.doc_id)
+        mid = d["matter_id"] if d else None
+    if not mid or not db.one("SELECT 1 FROM matters WHERE id=?", mid) or not access.allowed(mid, u):
+        return {"counted": 0}
+    return {"counted": workspace.add_focus(u, mid, body.seconds, body.source)}
+
+
 @app.get("/api/timesheet")
 def timesheet(day: str = "", u=Depends(user)):
     day = day or date.today().isoformat()
@@ -2860,6 +2917,30 @@ REPORT_CSV = {
 _MONEY_COLS = {"Fees", "VAT", "Disbursements", "Total", "Unpaid now", "Amount", "Unpaid", "Value", "Held", "Estimate"}
 
 
+@app.get("/api/report-subs")
+def report_sub(u=Depends(admin)):
+    s = digests.sub(u["id"])
+    return {"every": s["every"], "email": bool(s["email"]), "choices": digests.EVERY, "can_email": bool(mailsync.mailbox_for(u["id"]))}
+
+
+@app.post("/api/report-subs")
+def save_report_sub(body: dict, u=Depends(admin)):
+    digests.save(u["id"], str(body.get("every") or ""), bool(body.get("email")))
+    db.audit(u["username"], "report_schedule", None, f"{body.get('every') or 'off'}{' + email to self' if body.get('email') else ''}")
+    return report_sub(u)
+
+
+@app.get("/api/digest")
+def digest_due(u=Depends(user)):
+    return {"due": digests.due(u)}
+
+
+@app.post("/api/digest/seen")
+def digest_seen(body: dict, u=Depends(user)):
+    digests.put_away(u["id"], str(body.get("start") or ""))
+    return {"ok": True}
+
+
 @app.get("/api/reports/export")
 def report_csv(what: str, start: str = "", end: str = "", u=Depends(admin)):
     """One report as a spreadsheet (CSV opens in Excel). Money in pounds."""
@@ -2895,6 +2976,7 @@ class MoneyIn(BaseModel):
     method: str = ""
     bank_id: int | None = None
     to_matter_id: int | None = None
+    cleared: bool = False        # the person checked with the bank that a recent cheque has cleared
 
 
 @app.post("/api/matters/{mid}/money")
@@ -2906,14 +2988,17 @@ def record_money(mid: int, body: MoneyIn, u=Depends(user)):
             if body.to_matter_id:
                 matter_or_404(body.to_matter_id)
             accounts.record(body.kind, mid, pence, body.tx_date, body.description, u["name"], body.payee, body.reference,
-                            body.invoice_id, body.method, body.bank_id, body.to_matter_id, dry_run=True)
+                            body.invoice_id, body.method, body.bank_id, body.to_matter_id, dry_run=True, cleared=body.cleared)
             rid = accounts.request_payment(body.kind, mid, pence, {k: getattr(body, k) for k in (
-                "tx_date", "description", "payee", "reference", "method", "bank_id", "to_matter_id")}, u)
+                "tx_date", "description", "payee", "reference", "method", "bank_id", "to_matter_id", "cleared")}, u)
             return {"ids": [], "pending": True, "request_id": rid, "over": accounts.approval_over()}
         ids = accounts.record(body.kind, mid, pence, body.tx_date, body.description, u["name"],
-                              body.payee, body.reference, body.invoice_id, body.method, body.bank_id, body.to_matter_id)
+                              body.payee, body.reference, body.invoice_id, body.method, body.bank_id, body.to_matter_id,
+                              cleared=body.cleared)
     except accounts.RuleError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(409 if str(e).startswith(accounts.UNCLEARED) else 400, str(e))
+    if body.cleared and accounts.uncleared(mid):
+        db.audit(u["username"], "cheque_cleared_confirmed", mid, f"said the bank confirmed the cheque cleared before paying out £{pence / 100:,.2f}")
     return {"ids": ids}
 
 
@@ -3097,7 +3182,8 @@ def accounts_overview(all_bills: int = 0, u=Depends(user)):
     return fast_json({"banks": banks, "ledgers": _mask_hidden(accounts.client_ledgers(), u, "id"), "bills": _mask_hidden(bills, u),
             "reconciliations": db.rows("""SELECT r.*, a.name AS bank FROM reconciliations r JOIN bank_accounts a ON a.id=r.bank_account_id
                                           ORDER BY r.id DESC LIMIT 20"""),
-            "due": accounts.reconciliation_due(), "bills_need_approval": billing.approval_needed(), "bills_count": bills_count})
+            "due": accounts.reconciliation_due(), "bills_need_approval": billing.approval_needed(), "bills_count": bills_count,
+            "to_office": _mask_hidden(accounts.billed_still_held(), u)})
 
 
 class RecIn(BaseModel):
@@ -3182,7 +3268,15 @@ def _form_call(fn, *a, **kw):
 
 @app.get("/api/forms")
 def form_library(u=Depends(user)):
-    return {"templates": forms.templates(), "ai": ai.available(),
+    tpls = forms.templates()
+    held = {t["code"]: t["id"] for t in tpls if t.get("code")}
+    for c, *_ in forms.LIBRARY:          # a copy the firm added by hand counts too ("C100 child arrangements")
+        if c not in held:
+            hit = next((t["id"] for t in tpls if re.match(re.escape(c) + r"(?![\w-])", t["name"] or "", re.I)), None)
+            if hit:
+                held[c] = hit
+    return {"templates": tpls, "ai": ai.available(),
+            "library": [{"code": c, "what": w, "area": a, "url": forms.GOVUK + p, "template_id": held.get(c)} for c, w, a, p in forms.LIBRARY],
             "links": [{"code": c, "what": w, "area": a, "url": url} for c, w, a, url in forms.FORM_LINKS],
             "online": [{"id": o["id"], "name": o["name"], "area": o["area"]} for o in forms.ONLINE]}
 
@@ -3193,6 +3287,23 @@ async def add_form(file: UploadFile = File(...), name: str = Form(""), source_ur
     data = await file.read(forms.MAX_FORM_BYTES + 1)
     r = _form_call(forms.add_template, file.filename or "form.pdf", data, u["name"], ai.available(), name, source_url, area)
     db.audit(u["username"], "form_added", None, f"{r['name']}: {r['boxes']} boxes, {r['matched']} matched ({r['mapped_by']})")
+    return r
+
+
+@app.post("/api/forms/official")
+def add_official_form(body: dict, u=Depends(user)):
+    """One of the usual forms: the server fetches the latest blank from gov.uk the first time anyone needs it."""
+    r = _form_call(forms.fetch_official, str(body.get("code") or ""), u["name"], ai.available())
+    if r.get("fetched"):
+        db.audit(u["username"], "form_added", None, f"{r['name']} from gov.uk: {r['boxes']} boxes, {r['matched']} matched ({r['mapped_by']})")
+    return r
+
+
+@app.post("/api/forms/{tid}/latest")
+def latest_form(tid: int, u=Depends(user)):
+    r = _form_call(forms.refresh_official, tid, ai.available())
+    if r.get("newer"):
+        db.audit(u["username"], "form_updated", None, f"form {tid}: newer version from gov.uk")
     return r
 
 

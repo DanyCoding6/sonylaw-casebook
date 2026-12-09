@@ -17,6 +17,8 @@ if (me.origin && here === me.origin && window === window.top) {
     menu: (x, y) => ipcRenderer.invoke("vellum:menu", { x, y }),
     changeAddress: () => ipcRenderer.invoke("vellum:change-address"),
     checkUpdates: () => ipcRenderer.invoke("vellum:check-updates"),
+    // time a matter's document is open in Word (see main.js); the page turns it into a time suggestion
+    onWork: (cb) => { ipcRenderer.on("vellum:work", (_e, w) => cb({ doc_id: +w.doc_id, seconds: +w.seconds })); },
   });
 
   // jump list, vellum:// links and notices: do what was asked in the page

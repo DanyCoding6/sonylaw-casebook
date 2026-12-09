@@ -969,14 +969,14 @@ async function viewTime(day) {
   day = day || new Date().toISOString().slice(0, 10);
   const t = await api("/api/timesheet?day=" + day);
   const total = t.entries.reduce((s, e) => s + e.minutes, 0);
-  app.innerHTML = `<div class="mhead"><div class="grow"><h1>My time</h1><p class="sub">Vellum watches what you open, write and send, and suggests time for you to tick. Nothing is recorded until you save it.</p></div></div>
+  app.innerHTML = `<div class="mhead"><div class="grow"><h1>My time</h1><p class="sub">Vellum counts the time you spend on each file (in Word too, on the Windows app) and what you open, write and send. Tick what to keep. Nothing is recorded until you save it.</p></div></div>
   <div class="row" style="align-items:center;margin-bottom:12px"><div style="flex:0 0 auto"><input type="date" id="tday" value="${day}"></div>
     <div class="muted" style="flex:1">${ukDate(day)} · ${Math.floor(total / 60)}h ${total % 60}m recorded</div></div>
   <h2>Suggested from your day</h2>
   <div class="card flush">${t.suggestions.length ? `<table class="sugg"><tr><th></th><th>Matter</th><th>What you did</th><th>Minutes</th></tr>
     ${t.suggestions.map((s, i) => `<tr data-i="${i}"><td style="width:28px"><input type="checkbox" checked style="width:auto"></td>
       <td>${esc(s.client)}<div class="muted">${esc(s.ref)} · ${esc(s.title)}</div></td>
-      <td><input class="desc" value="${esc(s.description)}"></td><td><input type="number" min="1" step="6" value="${s.minutes}"></td></tr>`).join("")}</table>
+      <td><input class="desc" value="${esc(s.description)}">${s.measured ? `<div class="muted small">Measured: ${esc(s.measured)}</div>` : ""}</td><td><input type="number" min="1" step="6" value="${s.minutes}"></td></tr>`).join("")}</table>
     <div style="padding:12px 16px;display:flex;justify-content:flex-end"><button id="tsave">Save the ticked entries</button></div>`
     : `<p class="muted" style="padding:16px 20px;margin:0">Nothing to suggest${t.entries.length ? ", your time looks recorded" : " for this day yet"}.</p>`}</div>
   <h2>Recorded</h2>
@@ -1132,6 +1132,26 @@ function reportPresets() {
     ["This quarter", iso(new Date(y, q, 1)), today()], ["Last quarter", iso(new Date(y, q - 3, 1)), iso(new Date(y, q, 0))],
     ["This year", iso(new Date(y, 0, 1)), today()], ["Last year", iso(new Date(y - 1, 0, 1)), iso(new Date(y - 1, 11, 31))]];
 }
+// Reports that come to you: these figures on Today every Monday or on the 1st (and by email to yourself, if ticked)
+async function reportSub(box) {
+  let r; try { r = await api("/api/report-subs", { bg: true }); } catch { return; }
+  box.innerHTML = `<label class="small muted" for="rsev">Bring these figures to Today</label>
+    <select id="rsev"><option value="">No</option>${Object.entries(r.choices).map(([k, l]) => `<option value="${k}" ${r.every === k ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
+    ${r.can_email ? `<label class="small rs-mail"><input type="checkbox" id="rsmail" ${r.email ? "checked" : ""} ${r.every ? "" : "disabled"}> Email them to me too (your own mailbox only, no client names)</label>` : ""}`;
+  const save = async () => { const every = box.querySelector("#rsev").value, m = box.querySelector("#rsmail");
+    try { await api("/api/report-subs", { method: "POST", body: { every, email: !!(m && m.checked && every) } }); toast(every ? "They'll be on Today" : "Stopped"); reportSub(box); } catch (e) { toast(e.message, true); } };
+  box.querySelector("#rsev").onchange = save; if (box.querySelector("#rsmail")) box.querySelector("#rsmail").onchange = save;
+}
+function digestCard(d) {
+  const f = (l, v, cls = "") => `<div><span>${l}</span><b class="${cls}">${v}</b></div>`;
+  return `<section class="tdcard" id="tddigest"><header><h2>${d.every === "week" ? "Last week's figures" : "Last month's figures"}</h2><span class="muted small">${esc(d.label)}</span></header>
+    <div class="dg-figs">${f("Billed", money(d.billed))}${f("Paid to us", money(d.paid))}${f("Owed now", money(d.owed), d.owed ? "owed" : "")}${f("Unbilled time", money(d.unbilled))}${f("Client money held", money(d.client_money))}</div>
+    ${d.owed_90 ? `<p class="small" style="margin:8px 0 0"><b class="owed">${money(d.owed_90)}</b> has been owed for over 90 days.</p>` : ""}
+    ${d.quiet || d.over_estimate ? `<p class="small muted" style="margin:6px 0 0">${[d.quiet ? `${d.quiet} file${d.quiet === 1 ? "" : "s"} with no work for 30 days` : "", d.over_estimate ? `${d.over_estimate} near or over the fee estimate` : ""].filter(Boolean).join(" · ")}</p>` : ""}
+    ${d.time.length ? `<p class="small muted" style="margin:6px 0 0">Time recorded: ${d.time.map((t) => `${esc(t.name.split(" ")[0])} ${Math.floor(t.minutes / 60)}h ${String(t.minutes % 60).padStart(2, "0")}m`).join(" · ")}</p>` : ""}
+    <div class="row" style="gap:8px;margin-top:10px"><button class="small" id="dgopen">Open the report</button><button class="secondary small" id="dgdone">Done</button></div></section>`;
+}
+
 async function viewReports() {
   const P = reportPresets();
   REPORT_RANGE = REPORT_RANGE || { start: P[4][1], end: P[4][2] };
@@ -1148,6 +1168,7 @@ async function viewReports() {
   const label = P.find((p) => p[1] === R.start && p[2] === R.end);
   const people = [...new Set([...r.time_people, ...r.wip_people, ...r.billed_people].map((p) => p.name))];
   app.innerHTML = `<div class="mhead"><div class="grow"><h1>Reports</h1><p class="sub">${label ? label[0] : `${ukDate(R.start)} to ${ukDate(R.end)}`}. Unbilled time, money owed and client money are as at today. Only partners and admins see this page.</p></div></div>
+  <div class="repsub" id="repsub"></div>
   <div class="daterange"><div class="seg">${P.map(([n, a, b]) => `<button data-a="${a}" data-b="${b}" class="${a === R.start && b === R.end ? "on" : ""}">${n}</button>`).join("")}</div>
     <div><label class="small muted">From</label><input type="date" id="rs" value="${R.start}" max="${today()}"></div><div><label class="small muted">To</label><input type="date" id="re" value="${R.end}"></div></div>
   <div class="stats"><div><span>Billed in the period (before VAT)</span><b>${money(r.vat.sales_net)}</b></div>
@@ -1177,6 +1198,7 @@ async function viewReports() {
     <div><h2>Open files with no work for 30 days ${dl("quiet")}</h2><div class="card flush">${tbl(["Matter", "Person acting", "#Days", "Next key date"], (r.quiet || []).map((q) => `<tr><td>${mlink(q)}<div class="muted small">${esc(q.title)}</div></td><td>${esc(q.person || "")}</td><td class="num">${q.days}</td><td>${q.next_date ? ukDate(q.next_date) : `<span class="muted">None set</span>`}</td></tr>`), N.quiet, "Every open file has been worked on in the last 30 days.")}</div></div>
     <div><h2>Near or over the fee estimate ${dl("over_estimate")}</h2><p class="muted small" style="margin:-4px 0 8px">Time recorded is worth 80% or more of the estimate the client was given. Tell the client and revise the estimate before it is passed.</p><div class="card flush">${tbl(["Matter", "Person acting", "#Estimate", "#Time so far", "#Used"], (r.over_estimate || []).map((o) => `<tr><td>${mlink(o)}</td><td>${esc(o.person || "")}</td><td class="num">${money(o.estimate)}</td><td class="num">${money(o.value)}</td><td class="num ${o.used >= 100 ? "owed" : ""}">${o.used}%</td></tr>`), N.over_estimate, "No open matter is near its fee estimate.")}</div></div></div>
   <h2>Conflict checks</h2><div class="card flush">${tbl(["When", "Names checked", "Result", "By"], r.conflicts.map((c) => `<tr><td class="muted">${esc((c.checked_at || "").slice(0, 16))}</td><td>${esc(c.names)}</td><td class="${c.hits ? "owed" : "paid"}">${esc(c.result || (c.hits ? c.hits + " found" : "Clear"))}</td><td class="muted">${esc(c.checked_by || "")}</td></tr>`))}</div>`;
+  reportSub($("#repsub"));
   app.querySelectorAll(".daterange [data-a]").forEach((b) => (b.onclick = () => { REPORT_RANGE = { start: b.dataset.a, end: b.dataset.b }; viewReports(); }));
   const pick = () => { const a = $("#rs").value, b = $("#re").value; if (a && b && a <= b) { REPORT_RANGE = { start: a, end: b }; viewReports(); } };
   $("#rs").onchange = pick; $("#re").onchange = pick;
@@ -1598,6 +1620,22 @@ async function finderFetch(path) {
 }
 // ---- desktop app: the Vellum app for Windows searches this computer itself; in a browser, the small helper does ----
 const DESK = window.vellumDesktop;
+
+// Time on a matter, measured in the background: a matter's page counts while it's in front and the person has used
+// the mouse or keyboard in the last 5 minutes. The Windows app adds time a matter's document is open in Word.
+// It only feeds the suggestions on Today and My time: nothing is recorded until the person saves it.
+const FOCUS = { mid: 0, secs: 0, input: Date.now() };
+["pointermove", "keydown", "wheel", "pointerdown", "touchstart"].forEach((ev) => addEventListener(ev, () => (FOCUS.input = Date.now()), { passive: true, capture: true }));
+const focusSend = (body) => { if (ME) fetch("/api/activity", { method: "POST", headers: { "Content-Type": "application/json", "X-Background": "1" }, body: JSON.stringify(body) }).catch(() => {}); };
+function focusFlush() { if (FOCUS.mid && FOCUS.secs >= 5) focusSend({ matter_id: FOCUS.mid, seconds: FOCUS.secs, source: "screen" }); FOCUS.secs = 0; }
+setInterval(() => {
+  const mid = +((location.hash.match(/^#\/matter\/(\d+)/) || [])[1] || 0);
+  if (mid !== FOCUS.mid) { focusFlush(); FOCUS.mid = mid; }
+  if (mid && document.visibilityState === "visible" && document.hasFocus() && Date.now() - FOCUS.input < 5 * 60e3) FOCUS.secs += 5;
+  if (FOCUS.secs >= 60) focusFlush();
+}, 5000);
+addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") focusFlush(); });
+if (DESK && DESK.onWork) DESK.onWork((w) => focusSend({ doc_id: w.doc_id, seconds: w.seconds, source: "word" }));
 const deskErr = (e) => new Error(String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, ""));
 const PC = DESK ? {
   search: (plan) => DESK.search(plan).catch((e) => { throw deskErr(e); }),
@@ -2409,12 +2447,14 @@ function newAIDocument(m, { kind = "", to = "" } = {}) {
   };
 }
 async function letterFromTemplate(m, linkId) {
-  const tpls = await api("/api/templates");
+  const [tpls, sug] = await Promise.all([api("/api/templates"), api(`/api/matters/${m.id}/letter-suggestions`).catch(() => [])]);
   if (!tpls.length) return toast("No letter templates yet. The admin adds them in Settings.", true);
   const opt = (t) => `<option value="${t.id}">${esc(t.name)}</option>`;
   const mine = tpls.filter((t) => t.area === m.area), any = tpls.filter((t) => !t.area), rest = tpls.filter((t) => t.area && t.area !== m.area);
   const grp = (label, ts) => ts.length ? `<optgroup label="${label}">${ts.map(opt).join("")}</optgroup>` : "";
-  const b = openModal("Letter from a template", `<form class="form" id="lf"><label>Template</label><select name="t">${grp(m.area === "family" ? "Family" : m.area === "immigration" ? "Immigration and asylum" : "This kind of matter", mine)}${grp("Any matter", any)}${grp("Other areas", rest)}</select>
+  const b = openModal("Letter from a template", `<form class="form" id="lf">
+    ${sug.length ? `<div class="lsug"><div class="muted small">Due on this file</div>${sug.slice(0, 3).map((x, i) => `<button type="button" class="lsug-b ${i ? "" : "on"}" data-sug="${x.id}"><b>${esc(x.name)}</b><span class="muted small">${esc(x.why)}</span></button>`).join("")}</div>` : ""}
+    <label>Template</label><select name="t">${grp(m.area === "family" ? "Family" : m.area === "immigration" ? "Immigration and asylum" : "This kind of matter", mine)}${grp("Any matter", any)}${grp("Other areas", rest)}</select>
     <p class="muted small" style="margin:4px 0 0">The client's details, our reference and the people on the file go in by themselves. Finish anything in [square brackets] in Word.</p>
     <label>To</label><select name="to"><option value="">${esc(m.client.name)} (client)</option>${m.cards.map((k) => `<option value="${k.link_id}" ${k.link_id === linkId ? "selected" : ""}>${esc(k.name)} (${esc(k.role)})</option>`).join("")}</select>
     <div id="lfto" class="small muted"></div>
@@ -2425,7 +2465,10 @@ async function letterFromTemplate(m, linkId) {
     const k = roles.map((r) => m.cards.find((c) => c.role === r)).find(Boolean);
     lf.to.value = k ? k.link_id : "";
     b.querySelector("#lfto").textContent = roles.length && !k ? `This letter is addressed to the client until you add ${{ "Home Office": "the Home Office", "Court or tribunal": "the court or tribunal" }[roles[0]] || "the other side or their solicitor"} under People and organisations on the File tab.` : ""; };
-  lf.t.onchange = pickTo; pickTo();
+  const mark = () => b.querySelectorAll("[data-sug]").forEach((x) => x.classList.toggle("on", +x.dataset.sug === +lf.t.value));
+  if (sug.length) lf.t.value = sug[0].id;
+  b.querySelectorAll("[data-sug]").forEach((x) => (x.onclick = () => { lf.t.value = x.dataset.sug; pickTo(); mark(); }));
+  lf.t.onchange = () => { pickTo(); mark(); }; pickTo();
   lf.onsubmit = async (e) => {
     e.preventDefault(); const v = Object.fromEntries(new FormData(e.target));
     try { const d = await api(`/api/matters/${m.id}/letter`, { method: "POST", body: { template_id: +v.t, card_link_id: v.to ? +v.to : null } });
@@ -2628,8 +2671,8 @@ function tabAccounts(el, m) {
       e.preventDefault();
       const v = Object.fromEntries(new FormData(e.target)); v.kind = k; v.amount = +v.amount;
       ["invoice_id", "bank_id", "to_matter_id"].forEach((x) => (v[x] = v[x] ? +v[x] : null));
-      try { const r = await api(`/api/matters/${m.id}/money`, { method: "POST", body: v });
-        toast(r.pending ? `Payments of ${money(r.over)} or more need a second person to approve them. Nothing has been paid yet: it's waiting for approval.` : "Saved"); route(); } catch (err) { toast(err.message, true); }
+      try { const r = await moneyPost(m.id, v);
+        if (r) { toast(r.pending ? `Payments of ${money(r.over)} or more need a second person to approve them. Nothing has been paid yet: it's waiting for approval.` : "Saved"); route(); } } catch (err) { toast(err.message, true); }
     };
   }));
   const inf = $("#if");
@@ -2687,6 +2730,7 @@ async function billEditor(m, iid) {
   const pounds = (p) => (p / 100).toFixed(2);
   const b = openModal("Check the bill", `<div class="billed">
     <p class="muted small" style="margin-top:0">Nothing goes to ${esc(firstName(m))} until it's issued. Change any wording or amount, take a line out, or add one. A discount is a fee line with a minus amount.</p>
+    <div id="bchecks"></div>
     <table class="billlines"><thead><tr><th>Type</th><th>Description</th><th class="num">Amount £</th><th>VAT</th><th></th></tr></thead><tbody id="bl"></tbody></table>
     <div class="row" style="margin:10px 0"><button type="button" class="secondary small" id="addfee">+ Fee</button><button type="button" class="secondary small" id="adddisb">+ Disbursement</button>
       ${inv.unbilled_time && inv.unbilled_time.length ? `<button type="button" class="secondary small" id="addtime">+ Unbilled time (${inv.unbilled_time.length})</button>` : ""}<span class="grow"></span>
@@ -2705,9 +2749,10 @@ async function billEditor(m, iid) {
       if (f === "amount") l.amount = Math.round((+x.value || 0) * 100); else if (f === "vat") l.vat = x.checked; else l.description = x.value;
       totals();
     }));
-    b.querySelectorAll("[data-rm]").forEach((x) => (x.onclick = () => { lines.splice(+x.dataset.rm, 1); draw(); }));
+    b.querySelectorAll("[data-rm]").forEach((x) => (x.onclick = () => { lines.splice(+x.dataset.rm, 1); draw(); onLines(); }));
     totals();
   };
+  let onLines = () => {};
   const totals = () => {
     const fees = lines.filter((l) => l.type !== "disb").reduce((a, l) => a + l.amount, 0);
     const disb = lines.filter((l) => l.type === "disb").reduce((a, l) => a + l.amount, 0);
@@ -2718,6 +2763,20 @@ async function billEditor(m, iid) {
   };
   const save = async () => { const r = await api(`/api/invoices/${iid}`, { method: "PATCH", body: { lines, vat: b.querySelector("#feevat").checked } }); lines = r.lines.map((l) => ({ ...l })); return r; };
   b.querySelector("#feevat").onchange = draw;
+  // Before it goes out: what a careful partner would look at
+  const C = inv.checks || {}, cl = [];
+  const disbLeft = () => (C.disbursements || []).filter((d) => !lines.some((l) => l.tx_id === d.id));
+  const drawChecks = () => {
+    const dl = disbLeft(); cl.length = 0;
+    if (dl.length) cl.push(`<div class="bc-row"><div class="grow"><b>Paid out but not billed:</b> ${dl.map((d) => `${esc(d.description)} ${money(d.amount)} (${ukDate(d.tx_date)})`).join("; ")}</div><button type="button" class="small" id="bcdisb">Add ${dl.length === 1 ? "it" : "them"}</button></div>`);
+    if (C.over_estimate) cl.push(`<div class="bc-row warn-t"><div class="grow"><b>Over the estimate.</b> The client was told ${money(C.over_estimate.estimate)}; with this bill the fees come to ${money(C.over_estimate.billed_before + C.over_estimate.this_bill)}. Tell the client before issuing it.</div></div>`);
+    if (C.vague && C.vague.length) cl.push(`<div class="bc-row"><div class="grow"><b>${C.vague.length} line${C.vague.length === 1 ? " says" : "s say"} little about the work</b> (${C.vague.slice(0, 3).map((x) => `“${esc(x)}”`).join(", ")}). Clients query bills they can't follow.</div></div>`);
+    if (C.client_held) cl.push(`<div class="bc-row"><div class="grow">${money(C.client_held)} of the client's money is held. Once the bill is sent, Accounts moves what it pays to office account in one click.</div></div>`);
+    b.querySelector("#bchecks").innerHTML = cl.length ? `<div class="billchecks"><h4>Before it goes out</h4>${cl.join("")}</div>` : "";
+    const bd = b.querySelector("#bcdisb");
+    if (bd) bd.onclick = () => { disbLeft().forEach((d) => lines.push({ type: "disb", description: d.description, amount: d.amount, vat: false, date: d.tx_date, tx_id: d.id })); draw(); drawChecks(); };
+  };
+  onLines = drawChecks; drawChecks();
   b.querySelector("#addfee").onclick = () => { lines.push({ type: "fee", description: "", amount: 0 }); draw(); b.querySelector(`#bl tr:last-child input[data-f=description]`).focus(); };
   b.querySelector("#adddisb").onclick = () => { lines.push({ type: "disb", description: "", amount: 0, vat: false }); draw(); b.querySelector(`#bl tr:last-child input[data-f=description]`).focus(); };
   const at = b.querySelector("#addtime");
@@ -2798,6 +2857,40 @@ async function xeroCard(box) {
 window.xeroRetry = async (k, id) => { try { await api(`/api/xero/retry/${k}/${id}`, { method: "POST" }); viewAccounts(); } catch (e) { toast(e.message, true); } };
 
 let ACC_ALL_BILLS = false, ACC_ALL_LEDGERS = false, READY_MINE = false;
+// Record money; if a recent cheque may not have cleared, ask whether the bank has confirmed it before going ahead.
+async function moneyPost(mid, body) {
+  try { return await api(`/api/matters/${mid}/money`, { method: "POST", body }); }
+  catch (e) {
+    if (!/^Cheque may not have cleared/.test(e.message)) throw e;
+    if (!await askConfirm(e.message + " Has the bank confirmed the cheque has cleared?", { ok: "It has cleared", no: "Wait" })) return null;
+    return api(`/api/matters/${mid}/money`, { method: "POST", body: { ...body, cleared: true } });
+  }
+}
+// Bills already given to the client that client money held could pay: move each to office account in one click.
+function toOfficeCard(rows) {
+  if (!rows || !rows.length) return "";
+  return `<div class="card" id="tooffice"><h3>Billed money still in client account</h3>
+    <p class="muted small" style="margin-top:-4px">These bills have been given to the client and client money is held to pay them. Once billed, that money is the firm's and shouldn't stay in client account.</p>
+    <table><tr><th>Client</th><th>Bill</th><th class="num">Unpaid</th><th class="num">Held</th><th></th></tr>
+    ${rows.slice(0, 25).map((r, i) => `<tr><td><a href="#/matter/${r.matter_id}/accounts">${esc(r.client)}</a> <span class="muted">${esc(r.ref)}</span></td>
+      <td>${esc(r.number || "")} <span class="muted">${r.sent_at ? "sent " + ukDate(r.sent_at.slice(0, 10)) : "not marked as sent"}</span></td><td class="num">${money(r.unpaid)}</td><td class="num">${money(r.held)}</td>
+      <td class="right"><button class="small ${r.sent_at ? "" : "secondary"}" data-tooff="${i}">${r.sent_at ? "" : "Mark sent and "}${r.sent_at ? "Move" : "move"} ${money(r.amount)} to office</button></td></tr>`).join("")}</table></div>`;
+}
+function wireToOffice(rows) {
+  app.querySelectorAll("[data-tooff]").forEach((b) => (b.onclick = async () => {
+    const r = rows[+b.dataset.tooff];
+    if (!r.sent_at) {
+      if (!await askConfirm(`Has bill ${r.number} been given to ${r.client}? Client money can only pay it once it has. Vellum records it as sent today, then moves ${money(r.amount)} to office account.`, { ok: "It has been sent", no: "Not yet" })) return;
+      try { await api(`/api/invoices/${r.id}/sent`, { method: "POST", body: { date: today() } }); } catch (e) { return toast(e.message, true); }
+    }
+    b.disabled = true;
+    try { const x = await moneyPost(r.matter_id, { kind: "transfer", amount: r.amount / 100, tx_date: today(), invoice_id: r.id, description: `Transfer for bill ${r.number || ""}`.trim() });
+      if (!x) { b.disabled = false; return; }
+      toast(x.pending ? "Waiting for a second person to approve it" : `Moved ${money(r.amount)} to office account`); viewAccounts(); }
+    catch (e) { b.disabled = false; toast(e.message, true); }
+  }));
+}
+
 async function viewAccounts() {
   const [a, R2B] = await Promise.all([api("/api/accounts" + (ACC_ALL_BILLS ? "?all_bills=1" : "")), api("/api/ready-to-bill" + (READY_MINE ? "?mine=1" : "")).catch(() => ({ items: [], count: 0 }))]);
   const ready = R2B.items;
@@ -2805,6 +2898,7 @@ async function viewAccounts() {
   const preqs = await api("/api/payment-requests");
   app.innerHTML = `<h1>Accounts</h1><p class="sub">Client and office bank accounts, following the SRA Accounts Rules. Your accountant should check the set-up and the first reconciliations.</p>
   ${payRequests(preqs, true)}
+  ${toOfficeCard(a.to_office)}
   ${a.due.length ? `<div class="warn"><b>Reconciliation due.</b> ${a.due.map((d) => `${esc(d.bank)}: ${d.last ? "last signed off " + ukDate(d.last) : "never reconciled"}`).join("; ")}. Client accounts must be reconciled at least every 5 weeks and signed off (rule 8.3).</div>` : ""}
   <div class="grid">${a.banks.map((b) => `<div class="card"><div class="muted">${b.kind === "client" ? "Client account" : "Office account"}${b.account_no ? " · ending " + esc(b.account_no) : ""}</div><h3>${esc(b.name)}</h3><div class="stat">${money(b.balance)}</div>
     <div class="muted">Cash book balance. ${b.last_rec ? `Last reconciled to ${ukDate(b.last_rec.statement_date)}${b.last_rec.signed_off_by ? ", signed off by " + esc(b.last_rec.signed_off_by) : " (not signed off)"}` : "Not reconciled yet."}</div>
@@ -2842,6 +2936,7 @@ async function viewAccounts() {
   ${a.banks.map((b) => `<details class="card"><summary><b>Cash book: ${esc(b.name)}</b></summary><table><tr><th>Date</th><th>Client</th><th>Details</th><th class="num">Amount</th></tr>
     ${b.transactions.map((t) => `<tr><td>${ukDate(t.tx_date)}</td><td>${esc(t.client || "")} <span class="muted">${esc(t.ref || "")}</span></td><td>${esc(t.description)}</td><td class="num">${money(t.amount_pence)}</td></tr>`).join("")}</table></details>`).join("")}
   ${admin ? `<div class="card" id="xerocard"></div><p><a class="btn secondary" href="/api/accounts/export">Download cash book for the accountant (CSV)</a></p>` : ""}`;
+  wireToOffice(a.to_office || []);
   if ($("#xerocard")) xeroCard($("#xerocard"));
   app.querySelectorAll("[data-stmt]").forEach((inp) => (inp.onchange = async () => {
     const f = inp.files[0]; if (!f) return;
@@ -3466,6 +3561,79 @@ async function viewPhone() {
     <li>Sign in to Vellum with your usual username, password and 6-digit code.</li>
     <li>Add it to your home screen: on iPhone tap <b>Share › Add to Home Screen</b>, on Android tap <b>⋮ › Add to Home screen</b>.</li></ol>
     <p class="muted">${p.cloud ? "Only people with a Vellum username, password and 6-digit code can get in." : "Only phones signed in to the office Tailscale account can open this link."} Nothing is saved on the phone, and you're signed out after 12 hours. If a phone is lost, tell the admin straight away so they can remove it in Tailscale.</p></div></div>`;
+}
+
+// ---------- quick actions on a phone (Today, narrow screens only) ----------
+const onPhone = () => matchMedia("(max-width: 700px)").matches;
+const QUICK = [["note", "File note", "mic"], ["time", "Record time", "clock"], ["call", "Call a client", "phone"], ["scan", "Scan a document", "camera"]];
+function phoneQuick() {
+  return `<div class="qa">${QUICK.map(([k, l, i]) => `<button class="qa-b" data-qa="${k}">${ICON[i]}<span>${l}</span></button>`).join("")}</div>`;
+}
+// Which file? The ones you worked on lately first, or type to find any other.
+async function pickMatter(title, then) {
+  let r; try { r = await api("/api/phone/home"); } catch (e) { return toast(e.message, true); }
+  const row = (m) => `<button class="pm-row" data-id="${m.id}"><b>${esc(m.client)}</b><span class="muted">${esc(m.ref)} · ${esc(m.matter_type || m.title || "")}</span></button>`;
+  const b = openModal(title, `<input id="pmq" placeholder="Find a client or reference" autocomplete="off"><div class="pm-list" id="pml">${r.matters.map(row).join("") || `<p class="empty-note">Type a name to find the file.</p>`}</div>`);
+  let all = r.matters, tt;
+  const wire = () => b.querySelectorAll(".pm-row").forEach((x) => (x.onclick = () => { const m = all.find((y) => y.id === +x.dataset.id); closeModal(); then(m); }));
+  wire();
+  b.querySelector("#pmq").oninput = (e) => { clearTimeout(tt); tt = setTimeout(async () => {
+    const q = e.target.value.trim();
+    all = q ? (await api("/api/matters?q=" + encodeURIComponent(q))).slice(0, 12).map((x) => ({ ...x, matter_type: x.matter_type || x.title })) : r.matters;
+    b.querySelector("#pml").innerHTML = all.map(row).join("") || `<p class="empty-note">No file matches.</p>`; wire();
+  }, 200); };
+}
+// kind: "note" (a file note, time optional), "time" (time only) or "call" (back from a call: note and time)
+function phoneNote(m, pre = {}) {
+  const kind = pre.kind || "note";
+  const b = openModal(`${kind === "time" ? "Record time" : kind === "call" ? "Note the call" : "File note"} · ${m.client}`, `<form id="pnf" data-nomic>
+    ${pre.what ? `<p class="muted" style="margin-top:0">${esc(pre.what)}</p>` : ""}
+    <div class="qa-lab"><label>${kind === "time" ? "What you did" : "What happened"}</label><button type="button" class="icon qa-mic" id="pnmic" aria-label="Say it">${ICON.mic}</button></div>
+    <textarea name="body" rows="6" placeholder="Press the microphone and say it, or type"></textarea>
+    <label>Time to record</label><div class="chips" id="pnmins">${[...new Set([...(kind === "time" ? [] : [0]), 6, 12, 18, 30, 60, pre.minutes || 0])].sort((x, y) => x - y).map((n) => `<button type="button" class="chip-btn ${n === (pre.minutes || 0) ? "on" : ""}" data-min="${n}">${n ? n + " min" : "None"}</button>`).join("")}</div>
+    <p class="right"><button>Save</button></p></form>`);
+  const f = b.querySelector("#pnf"); let mins = pre.minutes || 0;
+  b.querySelectorAll("[data-min]").forEach((x) => (x.onclick = () => { mins = +x.dataset.min; b.querySelectorAll("[data-min]").forEach((y) => y.classList.toggle("on", y === x)); }));
+  voiceInto(b.querySelector("#pnmic"), (t) => { f.body.value = (f.body.value ? f.body.value + " " : "") + t; });
+  f.onsubmit = async (e) => { e.preventDefault(); const text = f.body.value.trim();
+    if (!text && !mins) return toast("Say or type the note first", true);
+    if (kind === "time" && !text) return toast("Say or type what you did", true);
+    const note = kind !== "time" && text;
+    try {
+      if (note) await api(`/api/matters/${m.id}/notes`, { method: "POST", body: { title: kind === "call" ? "Telephone call with client" : "File note", body: text, kind: "note" } });
+      if (mins) await api(`/api/matters/${m.id}/time`, { method: "POST", body: { minutes: mins, description: kind === "call" ? "Telephone call with client" : kind === "time" ? text : "File note: " + text.slice(0, 80) } });
+      closeModal(); toast(note && mins ? "Note and time saved" : note ? "Note saved" : "Time saved");
+    } catch (err) { toast(err.message, true); } };
+}
+function phoneScan(m) {
+  const inp = document.createElement("input"); inp.type = "file"; inp.accept = "image/*,application/pdf"; inp.capture = "environment"; inp.multiple = true;
+  inp.onchange = async () => { if (!inp.files.length) return; const fd = new FormData(); [...inp.files].forEach((f) => fd.append("files", f));
+    toast("Uploading…"); try { await api(`/api/matters/${m.id}/documents`, { method: "POST", body: fd }); toast(`Saved to ${m.client}'s file`); } catch (e) { toast(e.message, true); } };
+  inp.click();
+}
+function phoneCall(m) {
+  if (!m.phone) return toast(`There's no phone number on ${m.client}'s file`, true);
+  sessionStorage.setItem("vCall", JSON.stringify({ id: m.id, client: m.client, at: Date.now() }));
+  location.href = "tel:" + m.phone.replace(/[^\d+]/g, "");
+}
+// Back from a call made from Vellum: offer to note it, with the time it took.
+function afterCall() {
+  let c; try { c = JSON.parse(sessionStorage.getItem("vCall") || "null"); } catch {}
+  if (!c || !ME) return;
+  const secs = (Date.now() - c.at) / 1000;
+  if (secs < 20) return;
+  sessionStorage.removeItem("vCall");
+  if (secs > 3 * 3600) return;
+  const mins = Math.max(6, Math.ceil(secs / 60 / 6) * 6);
+  phoneNote({ id: c.id, client: c.client }, { kind: "call", minutes: mins, what: `You were away about ${Math.round(secs / 60) || 1} minute${Math.round(secs / 60) === 1 ? "" : "s"}. Note what was said, and check the time.` });
+}
+addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") setTimeout(afterCall, 300); });
+function wireQuick(box) {
+  box.querySelectorAll("[data-qa]").forEach((x) => (x.onclick = () => {
+    const k = x.dataset.qa;
+    pickMatter(k === "call" ? "Call which client?" : k === "scan" ? "Scan to which file?" : k === "time" ? "Time on which file?" : "Note on which file?",
+      (m) => (k === "call" ? phoneCall(m) : k === "scan" ? phoneScan(m) : phoneNote(m, k === "time" ? { kind: "time", minutes: 6 } : {})));
+  }));
 }
 
 // ---------- staff & backups (admin only) ----------
@@ -4492,6 +4660,7 @@ async function viewToday() {
     api("/api/clientcare/due").catch(() => ({ updates: [], chasers: [] })), api("/api/enquiries?status=open").catch(() => ({ items: [] })), api("/api/alerts").catch(() => ({ items: [], unread: 0 })),
     api("/api/agent-jobs/mine").catch(() => [])]);
   const ts = await tsLoad;
+  const dg = ME.role === "admin" ? (await api("/api/digest", { bg: true }).catch(() => ({ due: null }))).due : null;
   TODAY.at = Date.now();
   const h = new Date().getHours();
   const enqDue = enq.items.filter((e) => e.follow_up && e.follow_up <= t0 && (!e.assigned_to || e.assigned_to === ME.name));
@@ -4502,7 +4671,8 @@ async function viewToday() {
       <h1>Good ${h < 12 ? "morning" : h < 18 ? "afternoon" : "evening"}, ${esc(ME.name.split(" ")[0])}</h1></div>
       <div class="td-figs"><a href="#/" data-figtab="priorities"><span>Need attention</span><b>${pr.top.length}</b></a><a href="#/calendar"><span>This week</span><b>${pr.upcoming.length}</b></a>
         <a href="#/todo"><span>Your to-dos</span><b>${mineOpen}</b></a><a href="${ME.role === "admin" ? "#/reports" : "#/matters"}"><span>Owed to us</span><b class="${d.total_owed > 0 ? "owed" : ""}">${money(d.total_owed || 0)}</b></a></div></div>
-    ${ME.role === "admin" ? `<div id="setupcard"></div>` : ""}
+    ${onPhone() ? phoneQuick() : ""}
+    ${ME.role === "admin" && !onPhone() ? `<div id="setupcard"></div>` : ""}
     <form class="askbar" id="askbar" data-nomic><span class="ask-mark">${ICON.spark}</span><input id="askbarq" autocomplete="off" placeholder="Ask Vellum about a client or matter, or say what to do">
       <button type="button" class="icon" id="askbarmic" title="Say it" aria-label="Say it">${ICON.mic}</button><button class="ask-send" aria-label="Ask">${ICON.send}</button></form>
     ${d.reconciliation_due && d.reconciliation_due.length ? `<div class="warnbox tdwarn"><b>Client account reconciliation is due.</b> The accounts rules need one at least every 5 weeks. <a href="#/accounts">Do it now</a></div>` : ""}
@@ -4512,10 +4682,11 @@ async function viewToday() {
       <aside class="td-side">
         <section class="tdcard side-tabs"><header><div class="seg mini">${[["alerts", `Alerts${al.unread ? ` <b class="navcount">${al.unread}</b>` : ""}`], ...(ME.role === "admin" ? [["feed", "Firm feed"]] : [])].map(([k, l]) => `<button data-st="${k}" class="${TODAY.side === k ? "on" : ""}">${l}</button>`).join("")}</div></header>
           <div id="tdside" class="alert-list"></div></section>
+        ${dg ? digestCard(dg) : ""}
         ${jobs.length ? `<section class="tdcard"><header><h2>Jobs Vellum is doing for you</h2></header>
           ${jobs.map((j) => `<a class="loop-row" href="#/agent/${j.id}"><div class="grow"><div>${esc(j.title)}</div><div class="muted">${esc(j.ref)} · ${esc(j.client)}</div></div>${jobPill(j.status)}</a>`).join("")}</section>` : ""}
         ${ts.suggestions.length ? `<section class="tdcard" id="tdtime"><header><h2>Time not recorded yet</h2><span class="muted small">${(() => { const n = ts.suggestions.reduce((a, x) => a + x.minutes, 0); return n < 60 ? `${n} min` : `${Math.floor(n / 60)}h ${String(n % 60).padStart(2, "0")}m`; })()}</span></header>
-          ${ts.suggestions.slice(0, 5).map((x) => `<div class="loop-row"><a href="#/matter/${x.matter_id}/work" class="grow"><div>${esc(x.client || x.ref || "")}</div><div class="muted">${esc(x.description)}</div></a><span class="small">${x.minutes} min</span></div>`).join("")}
+          ${ts.suggestions.slice(0, 5).map((x) => `<div class="loop-row"><a href="#/matter/${x.matter_id}/work" class="grow"><div>${esc(x.client || x.ref || "")}</div><div class="muted">${esc(x.description)}${x.measured ? ` · ${esc(x.measured)}` : ""}</div></a><span class="small">${x.minutes} min</span></div>`).join("")}
           <div class="row" style="gap:8px;margin-top:8px"><button class="small" id="tdtsave">Save ${ts.suggestions.length === 1 ? "it" : `all ${ts.suggestions.length}`}</button><a class="btn secondary small" href="#/time">Check first</a></div></section>` : ""}
         <section class="tdcard"><header><h2>Keep clients in the loop</h2>${loop.length > 6 ? `<span class="muted small">${loop.length} matters</span>` : ""}</header>
           ${loop.length ? loop.slice(0, 6).map((x) => `<div class="loop-row"><a href="#/matter/${x.id}" class="grow"><div>${esc(x.client)}</div>
@@ -4529,6 +4700,11 @@ async function viewToday() {
             + (d.unpaid.length > 6 ? `<a class="muted small" href="${ME.role === "admin" ? "#/reports" : "#/matters"}" style="display:block;margin:8px 0 0">and ${d.unpaid.length - 6} more</a>` : "") : `<p class="empty-note">Everyone has paid.</p>`}</section>
       </aside></div></div>`;
   if ($("#setupcard")) setupCard($("#setupcard"));
+  if (app.querySelector(".qa")) wireQuick(app.querySelector(".qa"));
+  if (dg) {
+    $("#dgopen").onclick = () => { REPORT_RANGE = { start: dg.start, end: dg.end }; location.hash = "#/reports"; };
+    $("#dgdone").onclick = async () => { await api("/api/digest/seen", { method: "POST", body: { start: dg.start } }).catch(() => {}); $("#tddigest").remove(); };
+  }
   if ($("#tdtsave")) $("#tdtsave").onclick = async (e) => { e.target.disabled = true; let n = 0;
     for (const x of ts.suggestions) { try { await api(`/api/matters/${x.matter_id}/time`, { method: "POST", body: { minutes: x.minutes, description: x.description, entry_date: t0 } }); n++; } catch (err) { toast(err.message, true); } }
     toast(`Saved ${n} time entr${n === 1 ? "y" : "ies"}`); $("#tdtime").remove(); };
@@ -4599,6 +4775,8 @@ async function viewToday() {
 // ---------- Meeting and call notes ----------
 // Record in the room, a call on speaker, or an online meeting on this computer. The sound goes to Vellum's own
 // server in short parts as the meeting goes on and is typed out there; the AI then writes the attendance note.
+ICON.phone = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h3.5l1.8 4.5-2.3 1.4a11 11 0 0 0 5.1 5.1l1.4-2.3L19 14.5V18a2 2 0 0 1-2 2A15 15 0 0 1 3 6a2 2 0 0 1 2-2z"/></svg>`;
+ICON.camera = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/></svg>`;
 ICON.rec = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="13" height="12" rx="2.5"/><path d="M16 10.5 21 8v8l-5-2.5"/></svg>`;
 ICON.note = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/></svg>`;
 const MEET_KINDS = [
@@ -5003,7 +5181,8 @@ async function formsPicker(m, tab) {
   const area = m.area === "family" ? "family" : "immigration";
   tab = tab || "pdf";
   const tpls = L.templates.slice().sort((a, b) => (b.area === area) - (a.area === area) || a.name.localeCompare(b.name));
-  const links = L.links.filter((x) => x.area === area || !x.area);
+  const lib = (L.library || []).filter((x) => !x.template_id && (x.area === area || !x.area));
+  const links = L.links.filter((x) => (x.area === area || !x.area) && !(L.library || []).some((y) => y.code === x.code));
   const online = L.online.filter((o) => o.area === area);
   const b = openModal("Fill a form", `<div class="formspick">
     <div class="seg" style="margin-bottom:12px"><button data-tab="pdf" class="${tab === "pdf" ? "on" : ""}">PDF forms</button><button data-tab="online" class="${tab === "online" ? "on" : ""}">Online forms</button></div>
@@ -5012,15 +5191,17 @@ async function formsPicker(m, tab) {
       ${tpls.length ? `<div class="formlist">${tpls.map((t) => `<div class="formrow">
           <div class="grow"><b>${esc(t.name)}</b> ${t.area ? `<span class="pill ${t.area === "family" ? "fam" : "imm"}">${t.area === "family" ? "Family" : "Immigration"}</span>` : ""}
             <div class="muted small">${t.boxes} boxes · Vellum knows what goes in ${t.matched}${t.used ? ` · used ${t.used} time${t.used === 1 ? "" : "s"}` : ""}</div></div>
-          <button class="small" data-fill="${t.id}">Fill for this matter</button><button class="secondary small" data-more="${t.id}" aria-label="More">${ICON.more}</button></div>`).join("")}</div>`
-        : `<div class="notebox">No forms in the library yet. Download a blank form from gov.uk and add it below: Vellum keeps it for every matter after.</div>`}
+          <button class="small" data-fill="${t.id}">Fill for this matter</button><button class="secondary small" data-more="${t.id}" aria-label="More">${ICON.more}</button></div>`).join("")}</div>` : ""}
+      ${lib.length ? `<h4 class="formhead">${tpls.length ? "More official forms" : "Official forms"} <span class="muted small">Vellum gets the blank from gov.uk the first time</span></h4>
+        <div class="formlist">${lib.map((x) => `<div class="formrow"><div class="grow"><b>${esc(x.code)}</b> <span>${esc(x.what)}</span></div>
+          <button class="small" data-official="${esc(x.code)}">Fill for this matter</button></div>`).join("")}</div>` : ""}
       <details class="formadd" ${tpls.length ? "" : "open"}><summary>Add a blank form</summary>
         <div class="row" style="margin-top:8px"><div><label>The blank PDF</label><input type="file" id="fpdf" accept="application/pdf,.pdf"></div>
           <div><label>Name <span class="muted">(optional)</span></label><input id="fname" placeholder="e.g. C100 child arrangements"></div>
           <div style="max-width:170px"><label>Area</label><select id="farea"><option value="family" ${area === "family" ? "selected" : ""}>Family</option><option value="immigration" ${area === "immigration" ? "selected" : ""}>Immigration</option></select></div></div>
         <p class="muted small">${L.ai ? "Vellum reads the boxes and the AI works out which detail goes in each. The AI sees only the blank form's box labels, never any client's details. It's done once per form." : "Vellum matches the boxes by their labels. With AI switched on it matches more of them."}</p>
         <button id="fadd">Add to the library</button></details>
-      <details class="formadd"><summary>Where to get the blank forms</summary>
+      <details class="formadd"><summary>Where to get other blank forms</summary>
         <ul class="formlinks">${links.map((x) => `<li><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.code)}</a> <span class="muted">${esc(x.what)}</span></li>`).join("")}</ul>
         <p class="muted small">Take the fillable version (on gov.uk it often ends in "save.pdf"). Check gov.uk for whether the court or tribunal wants it made online instead.</p></details>`
     : `<p class="muted small" style="margin-top:0">For applications made online: everything on file, ready to copy into the form, and a list of what the form will ask that the file doesn't have yet.</p>
@@ -5028,13 +5209,19 @@ async function formsPicker(m, tab) {
   </div>`, { wide: true });
   b.querySelectorAll("[data-tab]").forEach((x) => (x.onclick = () => formsPicker(m, x.dataset.tab)));
   b.querySelectorAll("[data-fill]").forEach((x) => (x.onclick = () => formFill(m, +x.dataset.fill, "applicant")));
+  b.querySelectorAll("[data-official]").forEach((x) => (x.onclick = async () => {
+    x.disabled = true; x.textContent = "Getting it from gov.uk…";
+    try { const r = await api("/api/forms/official", { method: "POST", body: { code: x.dataset.official } }); formFill(m, r.id, "applicant"); }
+    catch (e) { x.disabled = false; x.textContent = "Fill for this matter"; toast(e.message, true); }
+  }));
   b.querySelectorAll("[data-sheet]").forEach((x) => (x.onclick = () => answerSheet(m, x.dataset.sheet)));
   b.querySelectorAll("[data-more]").forEach((x) => (x.onclick = (e) => {
     e.stopPropagation();
     const t = tpls.find((y) => y.id === +x.dataset.more), r = x.getBoundingClientRect();
     const items = [{ label: "Open the blank form", fn: () => window.open(`/api/forms/${t.id}/blank`, "_blank", "noopener") },
       { label: "Rename…", fn: async () => { const n = await askText("Name for this form", t.name); if (!n) return; try { await api(`/api/forms/${t.id}`, { method: "PATCH", body: { name: n } }); formsPicker(m); } catch (er) { toast(er.message, true); } } }];
-    if (t.source_url) items.push({ label: "Check gov.uk for a newer version", fn: () => window.open(t.source_url, "_blank", "noopener") });
+    if (t.code) items.push({ label: "Get the newest version from gov.uk", fn: async () => { toast("Checking gov.uk…"); try { const r2 = await api(`/api/forms/${t.id}/latest`, { method: "POST" }); toast(r2.newer ? `Updated to gov.uk's newest version. Vellum knows what goes in ${r2.matched} boxes` : "You have the newest version"); formsPicker(m); } catch (er) { toast(er.message, true); } } });
+    else if (t.source_url) items.push({ label: "Check gov.uk for a newer version", fn: () => window.open(t.source_url, "_blank", "noopener") });
     if (ME && ME.role === "admin") items.push("-",
       { label: L.ai ? "Work out the boxes again with AI" : "Work out the boxes again", fn: async () => { toast("Working it out…"); try { const r2 = await api(`/api/forms/${t.id}/rework`, { method: "POST" }); toast(`Vellum knows what goes in ${r2.matched} boxes`); formsPicker(m); } catch (er) { toast(er.message, true); } } },
       { label: "Remove from the library", fn: async () => { if (!await askConfirm(`Remove ${t.name} from the form library? Forms already filled stay on their matters.`)) return; try { await api(`/api/forms/${t.id}`, { method: "DELETE" }); formsPicker(m); } catch (er) { toast(er.message, true); } } });

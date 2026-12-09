@@ -12,6 +12,7 @@
   bill records when it was sent.
 """
 import json
+import re
 import secrets
 from datetime import date
 
@@ -70,7 +71,36 @@ def _clean_lines(lines: list) -> list[dict]:
             raise BillError(f"Disbursements must be more than £0 (“{desc[:40]}”).")
         out.append({"type": t, "description": desc, "amount": amt, "vat": bool(l.get("vat")) if t == "disb" else None,
                     "date": str(l.get("date") or "")[:10], "time": str(l.get("time") or "")[:12],
-                    "time_entry_id": int(l["time_entry_id"]) if t == "time" and l.get("time_entry_id") else None})
+                    "time_entry_id": int(l["time_entry_id"]) if t == "time" and l.get("time_entry_id") else None,
+                    "tx_id": int(l["tx_id"]) if t == "disb" and l.get("tx_id") else None})
+    return out
+
+
+VAGUE = re.compile(r"^(work( done)?|x+|misc\w*|admin\w*|call|email|emails|letter|file|file note|attendance|research|-+|\.+)$", re.I)
+
+
+def checks(inv: dict, client_held: int) -> dict:
+    """What a careful partner looks at before a bill goes out: money we paid out for the client that isn't on any
+    bill yet, a total that goes past the estimate the client was given, lines that say little about the work, and
+    client money that could pay it."""
+    mid = inv["matter_id"]
+    on_bills = set()
+    for r in db.rows("SELECT lines_json FROM invoices WHERE matter_id=? AND status IN ('draft','issued') AND lines_json LIKE '%tx_id%'", mid):
+        on_bills |= {l.get("tx_id") for l in json.loads(r["lines_json"]) if l.get("tx_id")}
+    on_bills |= {l.get("tx_id") for l in inv.get("lines", []) if l.get("tx_id")}
+    disb = [dict(r) for r in db.rows("""SELECT t.id, t.tx_date, -t.amount_pence AS amount, COALESCE(NULLIF(t.description,''), t.payee, 'Payment') AS description, t.payee
+                                       FROM transactions t JOIN bank_accounts a ON a.id=t.bank_account_id
+                                       WHERE a.kind='office' AND t.kind='office_payment' AND t.matter_id=?
+                                       AND NOT EXISTS (SELECT 1 FROM transactions r WHERE r.reverses_id=t.id) ORDER BY t.tx_date""", mid)
+            if r["id"] not in on_bills and r["amount"] > 0]
+    m = db.one("SELECT fee_estimate_pence FROM matters WHERE id=?", mid) or {}
+    est = m.get("fee_estimate_pence") or 0
+    fees_now = sum(l["amount"] for l in inv.get("lines", []) if l["type"] in ("time", "fee"))
+    billed = db.one("""SELECT COALESCE(SUM(net_pence),0) AS n FROM invoices WHERE matter_id=? AND status='issued' AND id!=?""", mid, inv["id"])["n"]
+    vague = [l["description"] for l in inv.get("lines", []) if l["type"] == "time" and (VAGUE.match(l["description"].strip()) or len(l["description"].strip()) < 5)]
+    out = {"disbursements": disb, "vague": vague, "client_held": max(0, client_held)}
+    if est and billed + fees_now > est:
+        out["over_estimate"] = {"estimate": est, "billed_before": billed, "this_bill": fees_now, "over_by": billed + fees_now - est}
     return out
 
 
@@ -108,6 +138,10 @@ def draft(mid: int, u: dict, rate_for, include_time=True, fixed_fee_pence=0, fix
         lines += [time_line(t, rate_for) for t in time_rows]
         if fixed_fee_pence:
             lines.append({"type": "fee", "description": fixed_description or "Agreed fixed fee", "amount": int(fixed_fee_pence)})
+        # money the firm paid out for this client (court and Home Office fees, translations) that isn't on a bill yet
+        for d in checks({"id": 0, "matter_id": mid, "lines": []}, 0)["disbursements"]:
+            lines.append({"type": "disb", "description": d["description"], "amount": d["amount"], "vat": False,
+                          "date": d["tx_date"], "tx_id": d["id"]})
         for d in disbursements:
             lines.append({"type": "disb", "description": d.get("description") or "Disbursement", "amount": int(d["amount"]),
                           "vat": bool(d.get("vat"))})

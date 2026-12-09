@@ -186,16 +186,47 @@ def all_unpaid() -> dict[int, int]:
 
 def record(kind: str, matter_id: int | None, amount_pence: int, tx_date: str, description: str, user_name: str,
            payee: str = "", reference: str = "", invoice_id: int | None = None, method: str = "",
-           bank_id: int | None = None, to_matter_id: int | None = None, dry_run: bool = False) -> list[int]:
+           bank_id: int | None = None, to_matter_id: int | None = None, dry_run: bool = False, cleared: bool = False) -> list[int]:
     """Record money in or out, after checking the SRA Accounts Rules. dry_run only checks.
     The checks and the entry happen under one write lock."""
     with db.write_lock():
         return _record(kind, matter_id, amount_pence, tx_date, description, user_name, payee, reference, invoice_id,
-                       method, bank_id, to_matter_id, dry_run)
+                       method, bank_id, to_matter_id, dry_run, cleared)
+
+
+CLEARING_DAYS = 6       # a cheque paid in takes about 5 working days to clear
+UNCLEARED = "Cheque may not have cleared"
+
+
+def uncleared(matter_id: int, today: date | None = None) -> list[dict]:
+    """Cheques paid in for this client recently enough that the bank may not have cleared them."""
+    since = ((today or date.today()) - timedelta(days=CLEARING_DAYS)).isoformat()
+    return db.rows("""SELECT t.id, t.tx_date, t.amount_pence FROM transactions t JOIN bank_accounts a ON a.id=t.bank_account_id
+                      WHERE a.kind='client' AND t.matter_id=? AND t.kind='client_receipt' AND t.method='Cheque' AND t.tx_date>=?
+                      AND NOT EXISTS (SELECT 1 FROM transactions r WHERE r.reverses_id=t.id)""", matter_id, since)
+
+
+def billed_still_held() -> list[dict]:
+    """Issued bills that client money held for them could pay. Once a bill has been given to the client, that money
+    is the firm's and shouldn't stay in client account: each row can be moved with one click. Bills not yet marked as
+    sent are listed too (sent_at empty), as staff often forget to mark them: they must be marked sent first."""
+    unpaid = all_unpaid()
+    out = []
+    for i in db.rows(f"""SELECT i.id, i.number, i.matter_id, i.sent_at, m.ref, c.name AS client FROM invoices i
+                         JOIN matters m ON m.id=i.matter_id JOIN clients c ON c.id=m.client_id
+                         WHERE i.{ISSUED} AND COALESCE(i.kind,'bill')='bill' ORDER BY i.sent_at IS NULL, i.sent_at, i.id"""):
+        if unpaid.get(i["id"], 0) <= 0:
+            continue
+        held = client_balance(i["matter_id"]) - sum(x["amount_pence"] for x in uncleared(i["matter_id"]))
+        held -= sum(x["amount"] for x in out if x["matter_id"] == i["matter_id"])
+        if held <= 0:
+            continue
+        out.append({**i, "unpaid": unpaid[i["id"]], "held": held, "amount": min(held, unpaid[i["id"]])})
+    return out
 
 
 def _record(kind, matter_id, amount_pence, tx_date, description, user_name, payee="", reference="", invoice_id=None,
-            method="", bank_id=None, to_matter_id=None, dry_run=False) -> list[int]:
+            method="", bank_id=None, to_matter_id=None, dry_run=False, cleared=False) -> list[int]:
     if kind not in ("client_receipt", "client_payment", "transfer", "office_receipt", "office_payment", "client_to_client"):
         raise RuleError("Unknown kind of entry")
     if amount_pence <= 0:
@@ -222,6 +253,11 @@ def _record(kind, matter_id, amount_pence, tx_date, description, user_name, paye
             raise RuleError(f"Not allowed on that date: from {tx_date} this client's ledger only ever has £{low / 100:,.2f} in it, "
                             "so a payment dated then would overdraw it (SRA Accounts Rules 5.3). Use the date the money "
                             "actually left, after the money came in.")
+        waiting = uncleared(matter_id)
+        if waiting and not cleared and amount_pence > held - sum(x["amount_pence"] for x in waiting):
+            w = waiting[-1]
+            raise RuleError(f"{UNCLEARED}: £{w['amount_pence'] / 100:,.2f} was paid in by cheque on {w['tx_date']}. Paying out "
+                            "money that hasn't cleared could use other clients' money if it bounces. Check with the bank first.")
     if kind == "transfer" and not invoice_id:
         raise RuleError("Choose the bill this transfer pays. Client money can only be taken for costs after a bill "
                         "has been given to the client (SRA Accounts Rules 4.3).")
@@ -424,7 +460,7 @@ def _decide(rid: int, approve: bool, u: dict, reason: str) -> dict:
     if approve:
         ids = record(req["kind"], req["matter_id"], req["amount_pence"], d["tx_date"], d.get("description") or "",
                      req["requested_by"], d.get("payee") or "", d.get("reference") or "", None, d.get("method") or "",
-                     d.get("bank_id"), d.get("to_matter_id"))
+                     d.get("bank_id"), d.get("to_matter_id"), cleared=bool(d.get("cleared")))
         db.run("UPDATE payment_requests SET status='approved', decided_by=?, decided_at=CURRENT_TIMESTAMP, tx_ids=? WHERE id=?",
                u["name"], json.dumps(ids), rid)
         db.audit(u["username"], "payment_approved", req["matter_id"], f"£{req['amount_pence'] / 100:,.2f} asked for by {req['requested_by']}")
