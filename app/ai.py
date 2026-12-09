@@ -61,14 +61,17 @@ def prepare_image(data: bytes, mime: str | None) -> tuple[bytes, str] | None:
         return (data, mime) if mime in AI_IMAGE_TYPES and len(data) < 4_500_000 else None
 
 def cost_gbp(model: str, usage, searches: int = 0, batch: bool = False) -> float:
-    """Rough cost in pounds (US$ list price x 0.8). Cache writes are 1.25x the input price (5-minute cache),
+    """Rough cost in pounds (US$ list price x 0.8). Cache writes are 1.25x the input price (5-minute cache; 2x for an hour),
     web searches $10 per 1,000, and work sent as a batch (results within a day) half price."""
     pin, pout, pcache = next((v for k, v in PRICES.items() if model and model.startswith(k)), PRICES["claude-opus-5-5"])
     cr = getattr(usage, "cache_read_input_tokens", 0) or 0
     cw = getattr(usage, "cache_creation_input_tokens", 0) or 0
     if model and model.startswith("claude-haiku") and (usage.input_tokens or 0) + cr + cw > 100_000:
         pin, pout, pcache = 0.5, 2.5, 0.05          # Haiku's price for prompts over 100,000 tokens
-    usd = ((usage.input_tokens or 0) * pin + cw * pin * 1.25 + cr * pcache + (usage.output_tokens or 0) * pout) / 1e6
+    cw_1h = getattr(getattr(usage, "cache_creation", None), "ephemeral_1h_input_tokens", 0) or 0
+    cw_1h = cw_1h if isinstance(cw_1h, (int, float)) else 0
+    usd = ((usage.input_tokens or 0) * pin + (cw - cw_1h) * pin * 1.25 + cw_1h * pin * 2 + cr * pcache
+           + (usage.output_tokens or 0) * pout) / 1e6
     if getattr(usage, "speed", None) == "fast":
         usd *= next((v for k, v in FAST_PRICE.items() if model and model.startswith(k)), 2.0)
     usd = usd * (0.5 if batch else 1) + searches * 0.01

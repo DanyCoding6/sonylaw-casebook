@@ -30,16 +30,18 @@ PROGRESS = {}     # chat id -> step labels while working
 LIVE = {}         # chat id -> {"text": the reply so far, "doing": what is happening now}, while working
 MAX_ROUNDS = 24
 
+# The instructions in two parts: the rules (the same for every chat at the firm, so the AI's cache serves them to everyone
+# at a fraction of the time and price) and who is asking, today's date and the matter (which differ).
 SYSTEM = """You are Ask Vellum, the assistant built into Vellum, the case management system of {firm}, a high-street law firm
-in England. You are helping {name} ({role}). Today is {today}. Staff: {staff}.
+in England. Who you are helping, today's date and the staff are given at the end.
 
 Answer questions and do everyday jobs using the tools. Work like a capable, careful colleague:
 - Look things up with the tools; never guess what is on a file. Matters, to-dos, deadlines, money and time all live in Vellum.
 - To change anything (add, move or tick off a to-do, record time, add a note, change a matter's stage or key date, ask the
-  client for documents, log an enquiry), call the tool straight away. Vellum shows {first} an Approve button before anything
+  client for documents, log an enquiry), call the tool straight away. Vellum shows them an Approve button before anything
   changes, so don't ask "shall I?" in text first. If something essential is missing (which matter, which date), ask briefly.
 - Dates: work out real dates from words like "Friday" or "next week" (YYYY-MM-DD). Time is recorded in 6-minute units.
-- When someone says "me" or "my", they mean {name}.
+- When someone says "me" or "my", they mean the person you are helping.
 - You cannot send emails, letters or messages, file anything with a court or the Home Office, or delete anything. To tell a
   client something, use draft_client_update: it prepares the message for staff to check and send themselves.
 - Longer written work (letters, statements, forms, advice) goes through write_document and waits in To check.
@@ -52,8 +54,17 @@ Answer questions and do everyday jobs using the tools. Work like a capable, care
   earlier document where it is. Never copy the earlier document onto this matter or paste its text into write_document.
 - UK law, plain British English. Never invent a case or citation: write [authority needed].
 - Reply briefly and plainly. Link matters like [IMM-260001](#/matter/12) and to-do lists like [To-do](#/todo).
-  Use short bullet lists, not long paragraphs. Don't repeat what an Approve card already shows.
-{matter}"""
+  Use short bullet lists, not long paragraphs. Don't repeat what an Approve card already shows."""
+PERSON = """You are helping {name} ({role}). Today is {today}. Staff: {staff}.{matter}"""
+
+# Two speeds. Everyday questions and jobs (look-ups, to-dos, time, finding things) go to the fast model, which answers
+# in seconds; writing and legal thinking go to the standard model. A chat moves up once and stays there (never down,
+# so nothing it worked out is lost), including when the fast model sets out to write a document itself.
+WRITING = re.compile(r"\b(draft|redraft|write|rewrite|reword|letter|statement|grounds|skeleton|submissions?|representations|"
+                     r"advi[cs]e|prospects|merits|argu|analy[sz]|assess|reuse|adapt|cover letter|witness|chronology|"
+                     r"translate|summari[sz]e (the|this) (file|matter|case|bundle))", re.I)
+WRITING_TOOLS = {"write_document"}
+EFFORT = {ai.FAST_MODEL: "low"}           # anything else: medium
 
 # Every change waits for the person to approve it.
 ACTIONS = {"add_todo", "complete_todo", "move_todo", "record_time", "add_note", "set_stage", "ask_client_for",
@@ -141,9 +152,12 @@ H = {}   # hooks from main: enquiry_add(body, user) -> dict, conflicts(names) ->
 def init():
     with db.tx() as c:
         c.executescript(SCHEMA)
-        if "context" not in [r[1] for r in c.execute("PRAGMA table_info(ask_chats)")]:
+        cols = [r[1] for r in c.execute("PRAGMA table_info(ask_chats)")]
+        if "context" not in cols:
             # the matter's record, read once when a chat about a matter starts, so the first answer needs one step less
             c.execute("ALTER TABLE ask_chats ADD COLUMN context TEXT")
+        if "model" not in cols:     # set once the chat has moved up to the standard model (see WRITING)
+            c.execute("ALTER TABLE ask_chats ADD COLUMN model TEXT")
         c.execute("UPDATE ask_chats SET status='idle', error='Vellum restarted while working. Ask again.' WHERE status='working'")
 
 
@@ -561,6 +575,7 @@ def start(cid, text, u):
     db.run("UPDATE ask_chats SET status='working', error=NULL, updated_at=?, title=COALESCE(title, ?) WHERE id=?",
            datetime.datetime.now().isoformat(timespec="seconds"), text[:80], cid)
     PROGRESS[cid] = []
+    _model(cid, text)
     threading.Thread(target=_work, args=(cid, u), daemon=True).start()
 
 
@@ -593,15 +608,63 @@ def decide(cid, decision, u):
     threading.Thread(target=_work, args=(cid, u), daemon=True).start()
 
 
+def _rules() -> list[dict]:
+    """The rules, marked for the AI's cache for an hour: the same words for everyone at the firm, so after the first
+    question each hour every chat starts from the cache (tools included)."""
+    return [{"type": "text", "text": SYSTEM.format(firm=db.setting("firm_name", "the firm")),
+             "cache_control": {"type": "ephemeral", "ttl": "1h"}}]
+
+
 def _system(u, cid):
     c = db.one("SELECT matter_id FROM ask_chats WHERE id=?", cid)
     mt = ""
     if c and c["matter_id"]:
         m = _matter(c["matter_id"])
         mt = f"\nThis conversation started on matter id={m['id']} {m['ref']}: {m['client']} · {m['title']}. \"This matter\" or \"the client\" means this one."
-    return SYSTEM.format(firm=db.setting("firm_name", "the firm"), name=u["name"], first=u["name"].split()[0],
-                         role="administrator" if u["role"] == "admin" else "staff",
-                         today=datetime.date.today().strftime("%A %d %B %Y"), staff=", ".join(_people()), matter=mt)
+    return _rules() + [{"type": "text", "text": PERSON.format(name=u["name"], role="administrator" if u["role"] == "admin" else "staff",
+                                                              today=datetime.date.today().strftime("%A %d %B %Y"),
+                                                              staff=", ".join(_people()), matter=mt)}]
+
+
+def _model(cid, text: str | None = None) -> str:
+    """Which model answers this turn (see WRITING)."""
+    c = db.one("SELECT model FROM ask_chats WHERE id=?", cid)
+    if c and c["model"]:
+        return c["model"]
+    if text and (WRITING.search(text) or len(text) > 500):
+        return _move_up(cid)
+    return ai.FAST_MODEL
+
+
+def _move_up(cid) -> str:
+    db.run("UPDATE ask_chats SET model=? WHERE id=?", ai.STANDARD_MODEL, cid)
+    return ai.STANDARD_MODEL
+
+
+_warmed = {"at": 0.0}
+
+
+def warm():
+    """When someone opens Ask Vellum: have the AI read the tools and rules into its cache while they type, so the first
+    answer starts sooner. At most once every 50 minutes (the cache keeps them for an hour); costs a fraction of a penny."""
+    import time
+    if not ai.available() or time.time() - _warmed["at"] < 50 * 60:
+        return False
+    _warmed["at"] = time.time()
+
+    def go():
+        try:
+            import anthropic
+            model = ai.FAST_MODEL
+            msg = anthropic.Anthropic().beta.messages.create(
+                model=model, max_tokens=0, system=_rules(), tools=TOOLS, thinking={"type": "adaptive"},
+                output_config={"effort": EFFORT.get(model, "medium")}, messages=[{"role": "user", "content": "."}])
+            ai.cost_gbp(model, msg.usage)
+        except Exception:
+            _warmed["at"] = 0.0
+            traceback.print_exc()
+    threading.Thread(target=go, daemon=True).start()
+    return True
 
 
 def _context(cid, u) -> str:
@@ -641,12 +704,32 @@ def _live(cid):
     return on_event
 
 
+def _read_together(reads, u, chat, steps) -> dict:
+    """Several look-ups asked for in one step run at the same time, not one after another.
+    Returns {call id: (worked, text)}; a single look-up is left to run in the usual way."""
+    if len(reads) < 2:
+        return {}
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(c):
+        try:
+            return True, _read(c["name"], c["input"], u, chat)
+        except Exception as e:
+            return False, str(e)[:300]
+    for c in reads:
+        lab = _label(c["name"], c["input"])
+        if lab:
+            steps.append(lab)
+    with ThreadPoolExecutor(max_workers=min(6, len(reads))) as ex:
+        return {c["id"]: r for c, r in zip(reads, ex.map(one, reads))}
+
+
 def _work(cid, u):
     import anthropic
     steps = PROGRESS.setdefault(cid, [])
     chat = {"made": [], "ui": []}
     cost = 0.0
-    model = ai.STANDARD_MODEL
+    model = _model(cid)
     try:
         client = anthropic.Anthropic()
         messages = history(cid)
@@ -659,9 +742,12 @@ def _work(cid, u):
         on_event = _live(cid)
         for _ in range(MAX_ROUNDS):
             msg = ai.stream(client, on_event, model=model, max_tokens=16000, system=system, tools=TOOLS,
-                            thinking={"type": "adaptive"}, output_config={"effort": "medium"},
+                            thinking={"type": "adaptive"}, output_config={"effort": EFFORT.get(model, "medium")},
                             messages=assistant._with_cache(messages), **ai._extra(model))
             cost += ai.cost_gbp(model, msg.usage)
+            if model == ai.FAST_MODEL and any(b.type == "tool_use" and b.name in WRITING_TOOLS for b in msg.content):
+                model = _move_up(cid)      # writing a document: the standard model does that round again, from the same point
+                continue
             content = assistant._dump(msg.content)
             messages.append({"role": "assistant", "content": content})
             db.run("INSERT INTO ask_msgs(chat_id, role, content) VALUES (?,?,?)", cid, "assistant", json.dumps(content))
@@ -693,8 +779,14 @@ def _work(cid, u):
                     cost = 0.0
                     return
                 results = []
+                early = _read_together([c for c in calls if c["id"] not in bad and c["name"] not in ACTIONS], u, chat, steps)
                 for c in calls:
                     if c["id"] in bad:
+                        continue
+                    if c["id"] in early:
+                        ok_, out = early[c["id"]]
+                        results.append({"type": "tool_result", "tool_use_id": c["id"], "content": hide_ids(out, c["input"])} if ok_ else
+                                       {"type": "tool_result", "tool_use_id": c["id"], "is_error": True, "content": out})
                         continue
                     lab = _label(c["name"], c["input"])
                     if lab:

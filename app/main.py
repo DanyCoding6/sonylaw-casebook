@@ -4982,6 +4982,12 @@ def ask_start(body: AskIn, u=Depends(user)):
     return {"chat_id": cid}
 
 
+@app.post("/api/ask/warm")
+def ask_warm(u=Depends(user)):
+    """Ask Vellum was opened: get the AI ready while the person types."""
+    return {"warming": askv.warm()}
+
+
 @app.get("/api/ask/{cid}")
 def ask_get(cid: int, u=Depends(user)):
     _ask_chat(cid, u)

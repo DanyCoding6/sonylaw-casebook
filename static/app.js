@@ -4583,7 +4583,11 @@ const ASK_IDEAS = ["What needs doing today?", "Which clients haven't heard from 
   "Record 30 minutes on Rahul's file: call about his English test", "Who owes us money?", "What's still needed from the client on this matter?"];
 let ASK = { id: null, matter: null, timer: null, last: "" };
 
+// opening Ask Vellum gets the AI ready while the person types (the server does this at most once every 50 minutes)
+let ASKWARM = 0;
+function warmAsk() { if (Date.now() - ASKWARM > 10 * 60e3) { ASKWARM = Date.now(); api("/api/ask/warm", { method: "POST" }).catch(() => {}); } }
 function askPanel() {
+  warmAsk();
   let p = $("#askpanel");
   if (p) return p;
   p = document.createElement("aside"); p.id = "askpanel"; p.hidden = true; p.setAttribute("aria-label", "Ask Vellum");
