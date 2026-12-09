@@ -104,8 +104,9 @@ def find(text: str, name: str, area: str, client: dict) -> tuple[list[dict], flo
     return items, ai.cost_gbp(ai.FAST_MODEL, msg.usage)
 
 
-def scan(doc_id: int, text: str | None = None) -> list[int]:
-    """Look for dates in one document; returns the ids of tasks added."""
+def scan(doc_id: int, text: str | None = None, auto: bool = True) -> list[int]:
+    """Look for dates in one document; returns the ids of tasks added.
+    auto: run by itself when the document arrived (waits while the monthly AI budget is used up), not by a person."""
     if not ai.available():
         return []
     d = db.one("SELECT * FROM documents WHERE id=?", doc_id)
@@ -120,6 +121,15 @@ def scan(doc_id: int, text: str | None = None) -> list[int]:
         return []
     text = text if text is not None else search.extract_text(d)
     if len((text or "").strip()) < 40:
+        return []
+    if auto and not ai.automatic_ok("Finding dates in a new document"):
+        # nothing may be missed: the document stays unchecked (Find dates on it still works) and its owner is told
+        db.run("UPDATE documents SET dates_checked=0 WHERE id=?", doc_id)
+        if not db.one("SELECT 1 FROM tasks WHERE source_doc_id=? AND created_by='Vellum (budget used up)' AND done=0", doc_id):
+            db.run("""INSERT INTO tasks(matter_id, title, due_date, assigned_to, created_by, source_doc_id, auto, urgent)
+                      VALUES (?,?,?,?,?,?,1,0)""", m["id"],
+                   f"Check “{d['filename']}” for deadlines yourself: the firm's AI budget for this month is used up, so Vellum didn't read it for dates",
+                   datetime.date.today().isoformat(), owner(m), "Vellum (budget used up)", doc_id)
         return []
     client = db.one("SELECT * FROM clients WHERE id=?", m["client_id"]) or {}
     try:

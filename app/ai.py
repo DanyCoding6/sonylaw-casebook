@@ -58,14 +58,16 @@ def prepare_image(data: bytes, mime: str | None) -> tuple[bytes, str] | None:
     except Exception:
         return (data, mime) if mime in AI_IMAGE_TYPES and len(data) < 4_500_000 else None
 
-def cost_gbp(model: str, usage, searches: int = 0) -> float:
-    """Rough cost in pounds (US$ list price x 0.8)."""
+def cost_gbp(model: str, usage, searches: int = 0, batch: bool = False) -> float:
+    """Rough cost in pounds (US$ list price x 0.8). Cache writes are 1.25x the input price (5-minute cache),
+    web searches $10 per 1,000, and work sent as a batch (results within a day) half price."""
     pin, pout, pcache = next((v for k, v in PRICES.items() if model and model.startswith(k)), PRICES["claude-opus-5-5"])
-    if model and model.startswith("claude-haiku") and (usage.input_tokens or 0) > 100_000:
-        pin, pout = 0.5, 2.5
     cr = getattr(usage, "cache_read_input_tokens", 0) or 0
     cw = getattr(usage, "cache_creation_input_tokens", 0) or 0
-    usd = ((usage.input_tokens or 0) * pin + cw * pin * 1.25 + cr * pcache + (usage.output_tokens or 0) * pout) / 1e6 + searches * 0.01
+    if model and model.startswith("claude-haiku") and (usage.input_tokens or 0) + cr + cw > 100_000:
+        pin, pout, pcache = 0.5, 2.5, 0.05          # Haiku's price for prompts over 100,000 tokens
+    usd = ((usage.input_tokens or 0) * pin + cw * pin * 1.25 + cr * pcache + (usage.output_tokens or 0) * pout) / 1e6
+    usd = usd * (0.5 if batch else 1) + searches * 0.01
     gbp = round(usd * 0.8, 4)
     _note_spend(gbp)
     return gbp
@@ -102,6 +104,67 @@ def spend() -> dict:
     t, l = got.get(this.strftime("%Y-%m")), got.get(last.strftime("%Y-%m"))
     return {"this_month": round(t["gbp"], 2) if t else 0.0, "this_month_calls": t["calls"] if t else 0,
             "last_month": round(l["gbp"], 2) if l else 0.0}
+
+
+# --- the firm's monthly AI budget (Settings › AI) ---
+
+DEFAULT_BUDGET_GBP = 150
+
+
+def budget_gbp() -> float:
+    """The monthly budget in pounds an admin set (0 means no budget)."""
+    from . import db
+    try:
+        return max(0.0, float(db.setting("ai_budget_gbp", str(DEFAULT_BUDGET_GBP)) or 0))
+    except ValueError:
+        return float(DEFAULT_BUDGET_GBP)
+
+
+def budget_used_up() -> bool:
+    b = budget_gbp()
+    if not b:
+        return False
+    try:
+        return spend()["this_month"] >= b
+    except Exception:
+        return False
+
+
+def _paused_key() -> str:
+    import datetime
+    return "ai_paused_" + datetime.date.today().strftime("%Y-%m")
+
+
+def budget() -> dict:
+    """Spend this month against the budget, for Settings › AI."""
+    from . import db
+    s = spend()
+    b = budget_gbp()
+    try:
+        paused = int(db.setting(_paused_key(), "0") or 0)
+    except ValueError:
+        paused = 0
+    return {**s, "budget": b, "used_up": bool(b) and s["this_month"] >= b, "paused": paused}
+
+
+def automatic_ok(job: str) -> bool:
+    """May an automatic AI job (one nobody asked for just now) run? Not once the monthly budget is used up:
+    it waits, and the first time this happens in a month the admin is told on the problems list.
+    Work a person starts themselves is never stopped by the budget."""
+    if not budget_used_up():
+        return True
+    from . import db, problems
+    key = _paused_key()
+    try:
+        n = int(db.setting(key, "0") or 0)
+    except ValueError:
+        n = 0
+    db.run("INSERT INTO settings(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, str(n + 1))
+    if n == 0:
+        problems.record("budget", "Monthly AI budget",
+                        f"The monthly AI budget of £{budget_gbp():.0f} is used up, so automatic AI jobs are paused until next month "
+                        f"(first one paused: {job}). People's own AI requests still run. An admin can raise the budget in Settings › AI.")
+    return False
 
 
 def _extra(model: str) -> dict:
@@ -285,13 +348,47 @@ def doc_blocks(docs: list[dict], client: dict) -> list[dict]:
     return content
 
 
+def fit_texts(docs: list[dict], budget: int) -> tuple[list[dict], list[str]]:
+    """Keep a whole-file read to a budget of characters: the short documents go in whole, and the budget left is
+    shared between the long ones, each cut with a note saying so. Returns the documents and the names of those cut."""
+    lens = sorted(len(d.get("text") or "") for d in docs)
+    if sum(lens) <= budget:
+        return docs, []
+    left, cap = budget, 0
+    for i, n in enumerate(lens):
+        share = left // (len(lens) - i)
+        if n > share:
+            cap = max(6000, share)
+            break
+        left -= n
+    out, cut = [], []
+    for d in docs:
+        t = d.get("text") or ""
+        if len(t) > cap:
+            d = {**d, "text": t[:cap] + "\n[... the rest of this long document was not read]"}
+            cut.append(d["filename"])
+        out.append(d)
+    return out, cut
+
+
+def _cache_last(content: list[dict]):
+    """Mark the end of the request (documents and instruction) for the prompt cache. Only where it is read again
+    within minutes (each web search re-reads it), so the re-reads cost a twentieth of the normal price; a request
+    read once is left unmarked, as marking adds a quarter to the price of its first read."""
+    content[-1] = {**content[-1], "cache_control": {"type": "ephemeral"}}
+
+
 def run(task: str, docs: list[dict], client: dict, extra: str = "", research: bool = False, house: str = "",
-        model: str | None = None, area: str = "") -> dict:
-    """docs: [{filename, text, image: (bytes, mime) | None, pdf: bytes | None}]"""
+        model: str | None = None, area: str = "", budget: int = 0) -> dict:
+    """docs: [{filename, text, image: (bytes, mime) | None, pdf: bytes | None}]
+    budget: for a read of the whole file, the most characters of document text to send (0: everything chosen)."""
     if not available():
         raise RuntimeError("AI is switched off: no ANTHROPIC_API_KEY set on the server.")
     import anthropic
 
+    cut = []
+    if budget:
+        docs, cut = fit_texts(docs, budget)
     content = doc_blocks(docs, client)
     instruction = TASKS[task] if task in TASKS else task
     if extra:
@@ -317,12 +414,15 @@ def run(task: str, docs: list[dict], client: dict, extra: str = "", research: bo
                   messages=[{"role": "user", "content": content}], **_extra(model))
     if tools:
         kwargs["tools"] = tools
+        _cache_last(content)
     with client_api.beta.messages.stream(**kwargs) as stream:
         msg = stream.get_final_message()
     if msg.stop_reason == "refusal":
         raise RuntimeError("The AI declined this request. Please do it manually.")
     text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
     text = restore(text, client)
+    if cut:
+        text = f"[Only the first part of these long documents was read: {', '.join(cut)}. Check them yourself.]\n\n" + text
     sources = []
     for b in msg.content:
         if getattr(b, "type", "") == "web_search_tool_result" and isinstance(b.content, list):
@@ -339,7 +439,7 @@ def run(task: str, docs: list[dict], client: dict, extra: str = "", research: bo
         except Exception as e:  # the draft is still shown, with the warning that nothing was verified
             verified = [{"citation": c["citation"], "status": "unchecked", "note": f"Couldn't check automatically ({e.__class__.__name__}). Check by hand."} for c in cites]
     return {"text": text, "citations": cites, "verified": verified, "sources": sources, "model": msg.model,
-            "cost_gbp": cost}
+            "cost_gbp": cost, "not_fully_read": cut}
 
 
 VERIFY_PROMPT = """You are checking a draft written by another AI for a UK law firm, before a solicitor sees it.
@@ -352,16 +452,22 @@ Answer ONLY with a JSON array, one object per citation: {"citation": "...", "sta
 """
 
 
+VERIFY_MAX_SEARCHES = 20
+
+
 def verify_citations(text: str, cites: list[dict]) -> tuple[list[dict], float]:
     """Second, independent check of every citation against official case law sites."""
     import anthropic, json
     msg_text = VERIFY_PROMPT + "\n<citations>\n" + "\n".join(c["citation"] for c in cites) + "\n</citations>\n\n<draft>\n" + text[:60000] + "\n</draft>"
+    # each search re-reads the draft, so it is marked for the cache; and the searches are capped (two for each
+    # citation, at most VERIFY_MAX_SEARCHES): anything not confirmed comes back as "unsure" for the solicitor to check
     with anthropic.Anthropic().beta.messages.stream(
             model=MODEL, max_tokens=16000, thinking={"type": "adaptive"}, output_config={"effort": "medium"},
-            tools=[{"type": "web_search_20260318", "name": "web_search", "max_uses": max(4, 3 * len(cites)),
+            tools=[{"type": "web_search_20260318", "name": "web_search", "max_uses": min(VERIFY_MAX_SEARCHES, max(4, 2 * len(cites))),
                     "allowed_domains": ["caselaw.nationalarchives.gov.uk", "tribunalsdecisions.service.gov.uk",
                                         "bailii.org", "gov.uk", "legislation.gov.uk"]}],
-            messages=[{"role": "user", "content": msg_text}], **_extra(MODEL)) as st:
+            messages=[{"role": "user", "content": [{"type": "text", "text": msg_text, "cache_control": {"type": "ephemeral"}}]}],
+            **_extra(MODEL)) as st:
         msg = st.get_final_message()
     out = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
     a, b = out.find("["), out.rfind("]")

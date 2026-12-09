@@ -135,15 +135,14 @@ def adapt(source_id: int, mid: int, part: str, extra: str, who: str, hidden: set
     system = (ai.GROUND_RULES + f"\n- Today is {datetime.date.today():%A %d %B %Y}." + _hide(house, pairs)
               + lawupdates.context(m["area"], days=400))
     model = ai.MODEL
-    msg, searches = casesummary._call(model, system, content, True, schema=SCHEMA,
-                                      note="\n\nCheck the current rules on GOV.UK and legislation.gov.uk before writing.")
+    msg, cost = casesummary._call(model, system, content, True, schema=SCHEMA,
+                                  note="\n\nCheck the current rules on GOV.UK and legislation.gov.uk before writing.")
     if msg.stop_reason == "refusal":
         raise RuntimeError("The AI declined to do this one. Please adapt it by hand.")
     if msg.stop_reason == "max_tokens":
         raise RuntimeError("That part was too long to rewrite in one go. Ask for a smaller part.")
     data = json.loads("".join(b.text for b in msg.content if getattr(b, "type", "") == "text"))
     data = _show(data, mine)
-    cost = ai.cost_gbp(model, msg.usage, searches)
 
     # the earlier client must not appear in this client's draft
     leaks = []

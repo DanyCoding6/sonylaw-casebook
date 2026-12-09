@@ -189,6 +189,17 @@ def priorities(u, check_count: int = 0) -> dict:
         top.append({"kind": "meeting", "title": label + (f": {mt['title']}" if mt["title"] else ""), "href": f"#/meeting/{mt['id']}",
                     "detail": "Nothing goes on the file until you check it and press Save.", "due": today_s, "urgent": False,
                     "time": (mt["started_local"] or "")[11:16]})
+    if u.get("role") == "admin":
+        from . import ai
+        if ai.available() and ai.budget_used_up():
+            b = ai.budget()
+            top.append({"kind": "notice", "title": f"{db.setting('firm_name') or 'The firm'}'s AI budget for this month is used up "
+                                                   f"(about £{b['this_month']:.2f} of £{b['budget']:.0f})",
+                        "detail": "The AI jobs that run by themselves are paused until the 1st: updating case summaries, finding dates in "
+                                  "new documents (whoever runs the file gets a to-do to check each one instead), checking payslips "
+                                  "and statements, and summarising voice notes. Anything someone asks the AI for still runs. "
+                                  "To carry on now, raise the budget in Settings › AI.",
+                        "href": "#/staff/ai", "due": today_s, "urgent": False})
     top.sort(key=lambda x: (-(x.get("late") or 0), x["kind"] != "keydate", x.get("due") or "9999", x.get("time") or "", not x["urgent"]))
     upcoming.sort(key=lambda x: (x.get("due") or "9999", x.get("time") or ""))
     from . import access

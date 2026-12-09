@@ -7,6 +7,9 @@ let ME = null;
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const money = (p) => (p < 0 ? "−£" : "£") + (Math.abs(p) / 100).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+// A figure in a summary strip: "None", quietly, when it is nothing, instead of a row of noughts.
+const fig = (v, shown = v, cls = "") => (v ? `<b class="${cls}">${shown}</b>` : `<b class="nil">None</b>`);
+const figMoney = (p, cls = "") => fig(p, p ? money(p) : "", cls);
 const ukDate = (d) => (d ? new Date(d + (d.length === 10 ? "T00:00" : "")).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : "");
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -14,6 +17,18 @@ function toast(msg, err = false) {
   const t = $("#toast");
   t.textContent = msg; t.className = err ? "err" : ""; t.hidden = false;
   clearTimeout(t._h); t._h = setTimeout(() => (t.hidden = true), err ? 6000 : 3000);
+}
+
+// Someone asked the AI for something after the firm's monthly AI budget ran out: it still runs, and they're told
+// in one line (at most every 10 minutes, after any message about the job itself).
+let BUDGET_SAID = 0;
+function budgetNote() {
+  if (Date.now() - BUDGET_SAID < 600000) return;
+  BUDGET_SAID = Date.now();
+  setTimeout(() => {
+    toast(`${FIRM || "The firm"}'s AI budget for this month is used up. What you asked for still runs; automatic AI jobs wait until next month.`);
+    const t = $("#toast"); clearTimeout(t._h); t._h = setTimeout(() => (t.hidden = true), 9000);
+  }, 3200);
 }
 
 async function api(path, opts = {}) {
@@ -27,6 +42,7 @@ async function api(path, opts = {}) {
     showLogin(/signed out/i.test(m) ? m : ""); throw new Error("Please sign in");
   }
   if (!r.ok) { let m = r.statusText; try { m = (await r.json()).detail || m; } catch {} throw new Error(typeof m === "string" ? m : JSON.stringify(m)); }
+  if (r.headers.get("X-AI-Budget") === "used-up") budgetNote();
   const ct = r.headers.get("content-type") || "";
   return ct.includes("json") ? r.json() : r;
 }
@@ -126,6 +142,8 @@ function watchIdle() {
 }
 
 async function boot() {
+  // ask first whether there is a session at all, so the sign-in page opens without a failed request
+  try { if ((await (await fetch("/api/session")).json()).signed_in === false) return showLogin(""); } catch {}
   try { ME = await api("/api/me"); } catch { return; }
   document.body.classList.add("authed");
   $("#who").textContent = ME.name;
@@ -149,19 +167,20 @@ function setFirm(f) {
   const s = document.querySelector(".brand small"); if (s) s.textContent = FIRM;
   document.title = FIRM ? `Vellum · ${FIRM}` : "Vellum";
 }
-// Page colour: each person picks vellum (cream paper, the default) or white. Saved on this computer.
+// Page colour: each person picks vellum (cream paper, the default), white or dark. Saved on this computer.
 function setTheme(t) {
-  if (t === "white") document.documentElement.dataset.theme = "white"; else delete document.documentElement.dataset.theme;
+  if (t === "white" || t === "dark") document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme;
   localStorage.setItem("vellum-theme", t);
   const mc = document.querySelector('meta[name="theme-color"]'); if (mc) mc.content = "#13223a";
 }
 $("#themebtn").onclick = (e) => {
   e.stopPropagation(); hideMenu();
-  const cur = document.documentElement.dataset.theme === "white" ? "white" : "vellum";
+  const cur = ["white", "dark"].includes(document.documentElement.dataset.theme) ? document.documentElement.dataset.theme : "vellum";
   const m = document.createElement("div"); m.className = "ctxmenu";
   m.innerHTML = `<div class="hdr">Page colour</div><div class="theme-pick">
     <button data-t="vellum" class="${cur === "vellum" ? "on" : ""}"><i style="background:linear-gradient(135deg,#13223a 34%,#ede6d4 34%,#ede6d4 67%,#faf6ec 67%)"></i>Vellum</button>
-    <button data-t="white" class="${cur === "white" ? "on" : ""}"><i style="background:linear-gradient(135deg,#13223a 34%,#f5f5f2 34%,#f5f5f2 67%,#fff 67%)"></i>White</button></div>`;
+    <button data-t="white" class="${cur === "white" ? "on" : ""}"><i style="background:linear-gradient(135deg,#13223a 34%,#f5f5f2 34%,#f5f5f2 67%,#fff 67%)"></i>White</button>
+    <button data-t="dark" class="${cur === "dark" ? "on" : ""}"><i style="background:linear-gradient(135deg,#13223a 34%,#0f141c 34%,#0f141c 67%,#161c26 67%)"></i>Dark</button></div>`;
   document.body.append(m);
   const r = e.currentTarget.getBoundingClientRect();
   m.style.left = Math.max(8, r.left - 60) + "px"; m.style.top = (r.top - m.offsetHeight - 8) + "px";
@@ -335,15 +354,15 @@ async function viewTodo(who) {
   const empty = REM.list === "done" ? "Nothing completed in the last two weeks." : REM.list === "found" ? "Dates Vellum finds in new emails, letters and scans appear here."
     : REM.list === "today" && open.length ? `Nothing due today. <button class="link" data-list="${pick.scheduled.length ? "scheduled" : "all"}">See the ${others} other to-do${others === 1 ? "" : "s"}</button>`
     : "All done.";
-  const tile = (k) => { const x = REM_LISTS[k]; return `<button class="rtile ${REM.list === k ? "on" : ""}" data-list="${k}" style="--c:${x.c}"><span class="ric"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${x.ic}</svg></span><b>${k === "done" ? "" : pick[k].length}</b><span class="rl">${x.t}</span></button>`; };
+  const tile = (k) => { const x = REM_LISTS[k]; return `<button class="rtile ${REM.list === k ? "on" : ""}" data-list="${k}" style="--c:${x.c}"><span class="ric"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${x.ic}</svg></span><b>${k === "done" || !pick[k].length ? "" : pick[k].length}</b><span class="rl">${x.t}</span></button>`; };
   app.innerHTML = `<div class="rem full">
     <aside class="rem-side">
       <div class="rtiles">${["today", "scheduled", "all", "urgent", "found", "done"].map(tile).join("")}</div>
-      ${Object.keys(matters).length ? `<h4>Matters</h4>${Object.values(matters).sort((x, y) => x.name.localeCompare(y.name)).map((m) => `<button class="rlist ${REM.list === "m" + m.id ? "on" : ""}" data-list="m${m.id}"><span class="rdot"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"><path d="M8 7h10M8 12h10M8 17h10"/><circle cx="4.5" cy="7" r=".6" fill="#fff"/><circle cx="4.5" cy="12" r=".6" fill="#fff"/><circle cx="4.5" cy="17" r=".6" fill="#fff"/></svg></span><span class="grow">${esc(m.name)}</span><b>${m.n}</b></button>`).join("")}` : ""}
+      ${Object.keys(matters).length ? `<h4>Matters</h4>${Object.values(matters).sort((x, y) => x.name.localeCompare(y.name)).map((m) => `<button class="rlist ${REM.list === "m" + m.id ? "on" : ""}" data-list="m${m.id}"><span class="rdot"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M8 7h10M8 12h10M8 17h10"/><circle cx="4.5" cy="7" r=".6" fill="currentColor"/><circle cx="4.5" cy="12" r=".6" fill="currentColor"/><circle cx="4.5" cy="17" r=".6" fill="currentColor"/></svg></span><span class="grow">${esc(m.name)}</span><b>${m.n}</b></button>`).join("")}` : ""}
       ${ME.role === "admin" ? `<div class="rwho"><label>Showing the list for</label><select id="tdwho">${r.people.map((p) => `<option ${p === r.who ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></div>` : ""}
     </aside>
     <section class="rem-main">
-      <div class="rhead"><div><h1>${esc(L.t)}</h1>${L.sub ? `<div class="muted">${esc(L.sub)}${r.who !== ME.name ? " · " + esc(r.who) : ""}</div>` : r.who !== ME.name ? `<div class="muted">${esc(r.who)}'s list</div>` : ""}</div><span class="rcount" style="color:${L.c}">${REM.list === "done" ? "" : items.length}</span></div>
+      <div class="rhead"><div><h1>${esc(L.t)}</h1>${L.sub ? `<div class="muted">${esc(L.sub)}${r.who !== ME.name ? " · " + esc(r.who) : ""}</div>` : r.who !== ME.name ? `<div class="muted">${esc(r.who)}'s list</div>` : ""}</div><span class="rcount" style="color:${L.c}">${REM.list === "done" || !items.length ? "" : items.length}</span></div>
       <div class="rlistbody">${listHtml || `<div class="rempty">${empty}</div>`}
         ${REM.list !== "done" ? `<form class="rrow rnew" id="rnew" data-nomic><span class="rcheck ghost"></span><div class="rbody"><input name="title" placeholder="New reminder" autocomplete="off">
           <div class="rnew-opts" hidden><input type="date" name="due_date" value="${REM.list === "today" ? t0 : ""}" title="When"><span class="rm-wrap"><input id="rnm" placeholder="Matter (optional)" autocomplete="off" value="${isMatter ? esc(L.t + " · " + L.sub) : ""}"><span class="pick" id="rnml"></span></span><label class="tick"><input type="checkbox" name="urgent" ${REM.list === "urgent" ? "checked" : ""}> Urgent</label><button class="small">Add</button></div></div></form>` : ""}
@@ -608,7 +627,9 @@ async function viewCheck() {
 async function viewHowWeWork() {
   const h = await api("/api/howwework");
   const ro = h.can_edit ? "" : "readonly";
-  app.innerHTML = `${ME.role === "admin" ? `<div class="crumb"><a href="#/staff">Settings</a> › How we work</div>` : ""}<h1>How we work</h1>
+  // admins reach this from Settings, so it keeps the Settings list down the side like every other section
+  const inSet = ME.role === "admin";
+  app.innerHTML = `${inSet ? `<div class="set"><aside class="set-nav"><h1>Settings</h1>${SET_SECS.map(([k, l]) => `<a href="${k === "howwework" ? "#/howwework" : "#/staff/" + k}" class="${k === "howwework" ? "on" : ""}">${l}</a>`).join("")}</aside><section class="set-main"><h2>How we work</h2>` : "<h1>How we work</h1>"}
   <p class="sub">Every AI job in Vellum reads this first, so drafts come out the way the firm does things. Write it as you would brief a new trainee.
   ${h.can_edit ? "Changes take effect straight away." : "Only the principal can change it."}</p>
   ${h.sections.map((x) => `<div class="card"><h3 style="margin-top:0">${esc(x.title)}</h3><p class="muted small">${esc(x.hint)}</p>
@@ -633,7 +654,7 @@ async function viewHowWeWork() {
      <div><label>Kind</label><select name="kind">${h.kinds.map((k) => `<option>${esc(k)}</option>`).join("")}</select></div></div>
      <label>Word or PDF file</label><input type="file" name="file" accept=".docx,.pdf,.txt">
      <label>or paste the text</label><textarea name="text" rows="4"></textarea>
-     <p class="muted small">Take out client names and details first.</p><button>Add example</button></form></div>` : ""}`;
+     <p class="muted small">Take out client names and details first.</p><button>Add example</button></form></div>` : ""}${inSet ? "</section></div>" : ""}`;
   app.querySelectorAll("[data-save]").forEach((b) => (b.onclick = async () => {
     const t = app.querySelector(`textarea[data-key="${b.dataset.save}"]`).value;
     try { await api("/api/howwework/" + b.dataset.save, { method: "PUT", body: { text: t } }); toast("Saved"); } catch (e) { toast(e.message, true); }
@@ -679,7 +700,7 @@ async function viewMail() {
         <select data-folder style="width:auto" title="Which folder on the matter"><option value="">Into Emails</option>${fopts}</select>
         <button class="secondary" data-read>Read it</button>
         <button class="secondary" data-ignore>Not for a matter</button>
-      </div><div data-text></div></div>`).join("") : `<p class="muted" style="padding:16px 20px;margin:0">Nothing waiting. Everything has been filed.</p>`}</div>
+      </div><div data-text></div></div>`).join("") : `<p class="muted" style="padding:16px 20px;margin:0">${boxes.length ? "Nothing waiting. Everything has been filed." : "Nothing here yet. Connect your mailbox below and emails Vellum can't file by itself will wait here."}</p>`}</div>
   <h2>Your mailbox</h2>
   <div class="card">
     ${boxes.length ? `<table class="flush"><tr><th>Mailbox</th><th>Last checked</th><th class="num">Filed</th><th></th></tr>${boxes.map((b) => `<tr>
@@ -738,14 +759,14 @@ async function viewLaw() {
     <p class="sub">Vellum checks GOV.UK (Home Office and UKVI guidance, Immigration Rules changes, family procedure) and Find Case Law
     (Upper Tribunal IAC, Family Court, Family Division) every morning at about 4am. Always read the source before relying on it.</p>
     <p class="muted small">Last checked: ${law.checked ? (() => { const d = new Date(law.checked.replace(" ", "T")); return isNaN(d) ? esc(law.checked) : d.toLocaleDateString("en-GB", { day: "numeric", month: "short" }) + " at " + d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }); })() : "not yet"}${law.errors ? ` · <span class="owed">Some sources couldn't be reached this time. Vellum will try again tomorrow.</span> <details style="display:inline"><summary class="link" style="display:inline;cursor:pointer">Details</summary><span class="small">${esc(law.errors)}</span></details>` : ""}</p></div>
-    <div style="margin-top:16px;display:flex;gap:8px"><button class="secondary" id="lawseen">Mark all read</button><button id="lawcheck">Check now</button></div></div>
+    <div style="margin-top:16px;display:flex;gap:8px">${law.items.some((i) => !i.seen) ? `<button class="secondary" id="lawseen">Mark all read</button>` : ""}<button id="lawcheck">Check now</button></div></div>
     ${Object.keys(groups).length ? Object.entries(groups).map(([g, items]) => `<h2>${esc(g)}</h2><div class="card flush">${lawList(items)}</div>`).join("") : `<div class="card"><p class="muted" style="margin:0">Nothing found yet. Press Check now.</p></div>`}`;
   $("#lawcheck").onclick = async (e) => {
     e.target.disabled = true; e.target.textContent = "Checking…";
     try { const r = await api("/api/law-updates/check", { method: "POST" }); toast(`${r.added} new item${r.added === 1 ? "" : "s"}`); route(); }
     catch (err) { toast(err.message, true); e.target.disabled = false; e.target.textContent = "Check now"; }
   };
-  $("#lawseen").onclick = async () => { await api("/api/law-updates/seen", { method: "POST" }); route(); };
+  if ($("#lawseen")) $("#lawseen").onclick = async () => { await api("/api/law-updates/seen", { method: "POST" }); route(); };
 }
 
 // ---------- today ----------
@@ -971,7 +992,7 @@ async function viewTime(day) {
   const total = t.entries.reduce((s, e) => s + e.minutes, 0);
   app.innerHTML = `<div class="mhead"><div class="grow"><h1>My time</h1><p class="sub">Vellum counts the time you spend on each file (in Word too, on the Windows app) and what you open, write and send. Tick what to keep. Nothing is recorded until you save it.</p></div></div>
   <div class="row" style="align-items:center;margin-bottom:12px"><div style="flex:0 0 auto"><input type="date" id="tday" value="${day}"></div>
-    <div class="muted" style="flex:1">${ukDate(day)} · ${Math.floor(total / 60)}h ${total % 60}m recorded</div></div>
+    <div class="muted" style="flex:1">${ukDate(day)} · ${total ? `${Math.floor(total / 60)}h ${total % 60}m recorded` : "nothing recorded yet"}</div></div>
   <h2>Suggested from your day</h2>
   <div class="card flush">${t.suggestions.length ? `<table class="sugg"><tr><th></th><th>Matter</th><th>What you did</th><th>Minutes</th></tr>
     ${t.suggestions.map((s, i) => `<tr data-i="${i}"><td style="width:28px"><input type="checkbox" checked style="width:auto"></td>
@@ -980,7 +1001,7 @@ async function viewTime(day) {
     <div style="padding:12px 16px;display:flex;justify-content:flex-end"><button id="tsave">Save the ticked entries</button></div>`
     : `<p class="muted" style="padding:16px 20px;margin:0">Nothing to suggest${t.entries.length ? ", your time looks recorded" : " for this day yet"}.</p>`}</div>
   <h2>Recorded</h2>
-  <div class="card flush">${t.entries.length ? `<table><tr><th>Matter</th><th>What</th><th class="num">Minutes</th><th></th></tr>${t.entries.map((e) => `<tr><td>${esc(e.client)}<div class="muted">${esc(e.ref)}</div></td><td>${esc(e.description)}</td><td class="num">${e.minutes}</td><td class="right">${e.invoice_id ? `<span class="muted small">Billed</span>` : `<button class="link" data-call="delTime" data-a1="${e.id}">remove</button>`}</td></tr>`).join("")}</table>` : `<p class="muted" style="padding:16px 20px;margin:0">Nothing recorded on this day.</p>`}</div>
+  <div class="card flush">${t.entries.length ? `<table><tr><th>Matter</th><th>What</th><th class="num">Minutes</th><th></th></tr>${t.entries.map((e) => `<tr><td>${esc(e.client)}<div class="muted">${esc(e.ref)}</div></td><td>${esc(e.description)}</td><td class="num">${e.minutes}</td><td class="right">${e.invoice_id ? `<span class="muted small">Billed</span>` : `<button class="link" data-call="delTime" data-a1="${e.id}">Remove</button>`}</td></tr>`).join("")}</table>` : `<p class="muted" style="padding:16px 20px;margin:0">Nothing recorded on this day.</p>`}</div>
   <h2>Add time by hand</h2>
   <form class="card form" id="tman"><div class="row"><div style="flex:2"><label>Matter</label><input id="tmq" placeholder="Start typing a client or reference" autocomplete="off"><div class="pick" id="tml"></div></div>
     <div><label>Minutes</label><input name="minutes" type="number" min="1" required></div></div>
@@ -1098,7 +1119,7 @@ async function viewCompliance() {
   const admin = ME.role === "admin";
   const tbl = (head, rows, empty) => rows.length ? `<table><tr>${head.map((h) => `<th>${h}</th>`).join("")}</tr>${rows.join("")}</table>` : `<p class="muted" style="padding:14px 18px;margin:0">${empty}</p>`;
   const ml = (x, id = x.matter_id ?? x.id) => x.ref ? `<a href="#/matter/${id}">${esc(x.ref)}</a>` : `<span class="muted">Firm</span>`;
-  const n = (v, bad) => `<b class="${v && bad ? "owed" : ""}">${v}</b>`;
+  const n = (v, bad) => fig(v, v, bad ? "owed" : "");
   app.innerHTML = `<div class="mhead"><div class="grow"><h1>Compliance</h1><p class="sub">The registers and checks the SRA expects, in one place. Anything in red needs doing.</p></div>
     <div style="display:flex;gap:8px;margin-top:16px"><button class="secondary" id="gcomp">Log a complaint</button><button class="secondary" id="gund">Record an undertaking</button></div></div>
   <div class="stats"><div><span>Open complaints</span>${n(r.complaints.length, r.complaints.some((c) => c.overdue))}</div>
@@ -1135,8 +1156,8 @@ function reportPresets() {
 // Reports that come to you: these figures on Today every Monday or on the 1st (and by email to yourself, if ticked)
 async function reportSub(box) {
   let r; try { r = await api("/api/report-subs", { bg: true }); } catch { return; }
-  box.innerHTML = `<label class="small muted" for="rsev">Bring these figures to Today</label>
-    <select id="rsev"><option value="">No</option>${Object.entries(r.choices).map(([k, l]) => `<option value="${k}" ${r.every === k ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
+  box.innerHTML = `<label class="small muted" for="rsev">Show these figures on Today</label>
+    <select id="rsev"><option value="">Never</option>${Object.entries(r.choices).map(([k, l]) => `<option value="${k}" ${r.every === k ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
     ${r.can_email ? `<label class="small rs-mail"><input type="checkbox" id="rsmail" ${r.email ? "checked" : ""} ${r.every ? "" : "disabled"}> Email them to me too (your own mailbox only, no client names)</label>` : ""}`;
   const save = async () => { const every = box.querySelector("#rsev").value, m = box.querySelector("#rsmail");
     try { await api("/api/report-subs", { method: "POST", body: { every, email: !!(m && m.checked && every) } }); toast(every ? "They'll be on Today" : "Stopped"); reportSub(box); } catch (e) { toast(e.message, true); } };
@@ -1230,7 +1251,11 @@ function autoMic(root = document) {
     f.dataset.mic = "1";
     const bar = document.createElement("div"); bar.className = "micbar";
     bar.append(speakButton(f, "Speak"));
-    if (/flex|grid/.test(getComputedStyle(f).display)) { bar.style.margin = "0"; bar.style.alignSelf = "flex-end"; f.append(bar); } else f.prepend(bar);
+    // on the form's heading when it has one, so it doesn't take a row of its own
+    const isHead = (x) => x && /^H[23]$/.test(x.tagName) && !x.querySelector(".micbar");
+    const head = isHead(f.previousElementSibling) ? f.previousElementSibling : isHead(f.firstElementChild) ? f.firstElementChild : null;
+    if (head) { head.classList.add("has-mic"); head.append(bar); }
+    else if (/flex|grid/.test(getComputedStyle(f).display)) { bar.style.margin = "0"; bar.style.alignSelf = "flex-end"; f.append(bar); } else f.prepend(bar);
   });
 }
 new MutationObserver(() => autoMic()).observe(document.documentElement, { childList: true, subtree: true });
@@ -1362,7 +1387,7 @@ async function viewNew() {
         <div id="intakemsg"></div></div>
       <div class="intake-btns"><button type="button" id="infolder">Choose a folder</button><button type="button" class="secondary" id="infiles">Choose files</button></div>
     </div>
-    <h2 style="margin-top:8px">1. Area</h2><div class="choices" id="areas">${Object.entries(TYPES.areas).map(([k, a]) => `<button type="button" class="choice" data-area="${k}">${esc(a.label)}<small>${esc(a.hint)}</small></button>`).join("")}</div>
+    <h2 style="margin-top:24px">1. Area</h2><div class="choices" id="areas">${Object.entries(TYPES.areas).map(([k, a]) => `<button type="button" class="choice" data-area="${k}">${esc(a.label)}<small>${esc(a.hint)}</small></button>`).join("")}</div>
     <div id="typebox" hidden><h2>2. Type of matter</h2><div class="choices" id="types"></div></div>
     <form id="nf" hidden><div class="mhead" style="align-items:center"><h2 class="grow" style="margin-bottom:10px">3. Details</h2><span id="spk"></span></div>
     <div class="card">
@@ -1814,7 +1839,8 @@ function caseSummaryHtml(m) {
   return `<section class="csum" id="csum">
     <header class="csum-head"><div class="grow"><h2>Case summary</h2>
       <div class="muted small">Written by AI from ${s.docs_count} document${s.docs_count === 1 ? "" : "s"} on ${ukDate(s.finished_at.slice(0, 10))} · ${checked}${s.cost_gbp ? ` · £${s.cost_gbp.toFixed(2)}` : ""}</div></div>
-      <div class="csum-actions">${busy ? `<span class="muted small"><span class="spin"></span> Updating…</span>` : s.new_docs ? `<button class="small" id="csgo">Update: ${s.new_docs} new document${s.new_docs === 1 ? "" : "s"}</button>` : ""}
+      <div class="csum-actions">${busy && s.now && s.now.queued ? `<span class="muted small" title="Automatic updates wait in the AI's half-price queue, usually under an hour">Update queued</span> <button class="small secondary" id="csgo">Update now</button>`
+        : busy ? `<span class="muted small"><span class="spin"></span> Updating…</span>` : s.new_docs ? `<button class="small" id="csgo">Update: ${s.new_docs} new document${s.new_docs === 1 ? "" : "s"}</button>` : ""}
         ${!s.checked_by ? `<button class="small secondary" id="cscheck">I've checked it</button>` : ""}<button class="icon" id="csmore" title="More"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg></button></div></header>
     ${failed && !busy ? `<p class="small bad-text">The last update failed: ${esc(failed)}</p>` : ""}
     <p class="csum-route">${esc(d.route)}</p>
@@ -1945,9 +1971,9 @@ function moneyStrip(m) {
   const used = m.billed + m.wip;
   const pct = est ? Math.min(100, Math.round(used / est * 100)) : 0;
   return `<div class="mstrip">
-    <div><span>Owed</span><b class="${m.owed > 0 ? "owed" : ""}">${money(m.owed)}</b></div>
-    <div><span>Client money held</span><b>${money(m.client_money)}</b></div>
-    <div><span>Unbilled time</span><b>${money(m.wip)}</b></div>
+    <div><span>Owed</span>${figMoney(m.owed, m.owed > 0 ? "owed" : "")}</div>
+    <div><span>Client money held</span>${figMoney(m.client_money)}</div>
+    <div><span>Unbilled time</span>${figMoney(m.wip)}</div>
     ${est ? `<div style="flex:1.6"><span>Against estimate of ${money(est)}</span><div class="bar ${pct >= 80 ? "hot" : ""}"><i style="width:${pct}%"></i></div><small class="${pct >= 80 ? "owed" : "muted"}">${pct}% used${pct >= 80 ? ". Tell the client before it's exceeded." : ""}</small></div>` : ""}
   </div>`;
 }
@@ -2504,7 +2530,7 @@ function taskList(ts, showMatter = false) {
   return `<table>${ts.map((t) => `<tr><td style="width:28px"><input type="checkbox" ${t.done ? "checked" : ""} data-done-task="${t.id}" style="width:auto"></td>
     <td ${t.done ? `style="text-decoration:line-through;color:#98a2b3"` : ""}>${esc(t.title)}${showMatter && t.ref ? `<div class="muted"><a href="#/matter/${t.matter_id}/work">${esc(t.client)} · ${esc(t.matter_title)}</a></div>` : ""}</td>
     <td class="${!t.done && t.due_date && t.due_date < t0 ? "owed" : ""}">${ukDate(t.due_date)}</td><td class="muted">${esc(t.assigned_to || "")}</td>
-    <td class="right">${t.rule && t.workflow && !t.done && TASK_CTX[t.id] ? `<button class="link" data-call="workOutTask" data-a1="${t.id}" style="margin-right:14px">Work it out</button>` : ""}<button class="link" data-call="delTask" data-a1="${t.id}">remove</button></td></tr>`).join("")}</table>`;
+    <td class="right">${t.rule && t.workflow && !t.done && TASK_CTX[t.id] ? `<button class="link" data-call="workOutTask" data-a1="${t.id}" style="margin-right:14px">Work it out</button>` : ""}<button class="link" data-call="delTask" data-a1="${t.id}">Remove</button></td></tr>`).join("")}</table>`;
 }
 window.doneTask = async (id, v) => { await api("/api/tasks/" + id, { method: "PATCH", body: { done: v ? 1 : 0 } }); route(); };
 window.delTask = async (id) => { await api("/api/tasks/" + id, { method: "DELETE" }); route(); };
@@ -2547,7 +2573,7 @@ async function tabWork(el, m) {
     <div><label>Date</label><input name="entry_date" type="date" value="${today()}"></div><div style="flex:0"><button>Add</button></div></form>
     <table style="margin-top:10px"><tr><th>Date</th><th>Who</th><th>What</th><th class="num">Time</th><th class="num">Value</th><th></th></tr>
     ${m.time.map((t) => `<tr><td>${ukDate(t.entry_date)}</td><td>${esc(t.user_name)}</td><td>${esc(t.description)}</td><td class="num">${t.minutes}m</td><td class="num">${money(Math.round((t.minutes / 60) * t.rate_pence))}</td>
-      <td>${t.invoice_id ? `<span class="pill">Billed</span>` : `<button class="link" data-call="delTime" data-a1="${t.id}">remove</button>`}</td></tr>`).join("")}</table></div>`;
+      <td>${t.invoice_id ? `<span class="pill">Billed</span>` : `<button class="link" data-call="delTime" data-a1="${t.id}">Remove</button>`}</td></tr>`).join("")}</table></div>`;
   $("#tff").onclick = () => timeFromFile(m);
   $("#dlwork").onclick = () => deadlineModal(m);
   const sb = $("#stdtodo"); if (sb) sb.onclick = async () => { const r = await api(`/api/matters/${m.id}/todos/standard`, { method: "POST" }); toast(r.added ? `Added ${r.added} to-dos` : "Nothing to add"); route(); };
@@ -2594,12 +2620,12 @@ function tabAccounts(el, m) {
   const clientTx = m.transactions.filter((t) => t.account === "client"), officeTx = m.transactions.filter((t) => t.account === "office");
   const unbilled = m.time.filter((t) => !t.invoice_id);
   const reqTotal = (m.funds_requests || []).reduce((a, r) => a + r.amount_pence, 0);
-  const SUBS = [["client", "Client funds"], ["office", "Office & bills"], ["time", "Time & fees"], ["summary", "Financial summary"]];
+  const SUBS = [["client", "Client money"], ["office", "Office and bills"], ["time", "Time and fees"], ["summary", "Financial summary"]];
   const stats = `<div class="mstrip mstrip-acc">
-    <div><span>Client money held</span><b>${money(m.client_money)}</b></div>
-    <div><span>Billed</span><b>${money(m.billed)}</b></div>
-    <div><span>Outstanding</span><b class="${m.owed > 0 ? "owed" : ""}">${money(m.owed)}</b></div>
-    <div><span>Unbilled time</span><b>${money(m.wip || 0)}</b></div></div>`;
+    <div><span>Client money held</span>${figMoney(m.client_money)}</div>
+    <div><span>Billed</span>${figMoney(m.billed)}</div>
+    <div><span>Outstanding</span>${figMoney(m.owed, m.owed > 0 ? "owed" : "")}</div>
+    <div><span>Unbilled time</span>${figMoney(m.wip || 0)}</div></div>`;
   const banksFor = (kind) => m.banks.filter((b) => b.kind === kind);
   const bankSel = (kind) => banksFor(kind).length > 1 ? `<div><label>Bank account</label><select name="bank_id">${banksFor(kind).map((b) => `<option value="${b.id}">${esc(b.name)}</option>`).join("")}</select></div>` : "";
   const methodSel = `<div><label>How</label><select name="method">${(TYPES?.methods || ["Bank transfer", "Cash", "Card", "Cheque", "Other"]).map((x) => `<option>${esc(x)}</option>`).join("")}</select></div>`;
@@ -2609,7 +2635,7 @@ function tabAccounts(el, m) {
       ${k === "client_to_client" ? "" : methodSel}${bankSel(kind)}
       <div><label>Txn no. / reference</label><input name="reference" placeholder="e.g. bank ref, receipt no."></div></div>
       ${["transfer", "office_receipt"].includes(k) ? `<div class="row"><div><label>Which bill?</label><select name="invoice_id" required><option value="">Choose the bill…</option>${unpaidBills.map((i) => `<option value="${i.id}" ${k === "transfer" && !i.sent_at ? "disabled" : ""}>Bill ${esc(i.number)}: ${money(i.unpaid)} unpaid${k === "transfer" && !i.sent_at ? " (not sent to the client yet)" : ""}</option>`).join("")}</select>
-        ${!unpaidBills.length ? `<p class="small muted">No unpaid bills. Money for work not yet billed is client money: record it in Client funds.</p>` : k === "transfer" && unpaidBills.some((i) => !i.sent_at) ? `<p class="small muted">Client money can pay a bill only once the bill has been given to the client. Mark a bill as sent from its ⋮ menu.</p>` : ""}</div></div>` : ""}
+        ${!unpaidBills.length ? `<p class="small muted">No unpaid bills. Money for work not yet billed is client money: record it in Client money.</p>` : k === "transfer" && unpaidBills.some((i) => !i.sent_at) ? `<p class="small muted">Client money can pay a bill only once the bill has been given to the client. Mark a bill as sent from its ⋮ menu.</p>` : ""}</div></div>` : ""}
       ${k === "client_to_client" ? `<div class="row"><div><label>Move to which matter?</label><select name="to_matter_id" id="tomatter" required><option value="">Loading…</option></select></div></div>` : ""}
       <div class="row">${["client_receipt", "office_receipt"].includes(k) ? `<div><label>Received from</label><input name="payee" placeholder="e.g. the client, a relative"></div>` : ["client_payment", "office_payment"].includes(k) ? `<div><label>Paid to</label><input name="payee" placeholder="e.g. Counsel, HMCTS"></div>` : ""}
       <div style="flex:2"><label>Description</label><input name="description" ${k === "client_to_client" ? "required" : ""} placeholder="${k === "client_to_client" ? "Why is this money moving? (kept on record)" : "e.g. Money on account"}"></div>
@@ -2625,19 +2651,19 @@ function tabAccounts(el, m) {
     body = `${m.banks_ready ? actionCard(OFFICE_ACTIONS, "office") : ""}
       <div class="card pb-card"><div class="grow"><h3 style="margin:0">Bill for a period</h3><p class="muted" style="margin:4px 0 0">Vellum lists every email, letter, document and note between two dates, with the time already recorded, in 6-minute units. You check each line, then it makes the draft bill and a schedule of work.</p></div><button id="pbgo">Bill for a period</button></div>
       <div class="card"><h3>Draft a bill</h3><form id="if">
-      <label style="display:flex;gap:8px;font-weight:500"><input type="checkbox" name="include_time" checked> Bill all unbilled time (${money(m.wip || 0)})</label>
+      <label style="display:flex;gap:8px;font-weight:500"><input type="checkbox" name="include_time" checked> ${m.wip ? `Bill all unbilled time (${money(m.wip)})` : "Bill all unbilled time (none recorded yet)"}</label>
       <div class="row"><div><label>Fixed fee £ (optional)</label><input name="fixed_fee" type="number" step="0.01" min="0"></div><div style="flex:2"><label>Fixed fee description</label><input name="fixed_description" placeholder="e.g. Agreed fee for spouse visa application"></div></div>
       <div class="row"><div style="flex:2"><label>Disbursement (optional)</label><input name="disb_desc" placeholder="e.g. Tribunal fee, translation"></div><div><label>Amount £</label><input name="disb_amount" type="number" step="0.01" min="0"></div>
         <div style="flex:0;white-space:nowrap"><label>&nbsp;</label><label class="tick"><input type="checkbox" name="disb_vat"> Charge VAT on it</label></div></div>
       <label style="display:flex;gap:8px;font-weight:500;margin-top:12px"><input type="checkbox" name="vat" checked> Add VAT at 20% on fees</label>
-      <p style="margin-bottom:0"><button>Make a draft</button> <span class="muted">You check every line before it's issued. Court and Home Office fees have no VAT; tick VAT for a translator or counsel who charged us VAT.</span></p></form></div>
+      <p style="margin-bottom:0;display:flex;align-items:center;gap:12px;flex-wrap:wrap"><button>Make a draft</button><span class="muted">You check every line before it's issued. Court and Home Office fees have no VAT; tick VAT for a translator or counsel who charged us VAT.</span></p></form></div>
       <h2>Bills</h2><div class="card flush">${billsTable(m)}</div>
       <h2>Office ledger (this matter)</h2><div class="card flush">${ledgerTable(officeTx, false, "Nothing yet.")}</div>`;
   } else if (MONEY_SUB === "time") {
     const byPerson = {};
     unbilled.forEach((t) => { const p = byPerson[t.user_name] ||= { mins: 0, val: 0 }; p.mins += t.minutes; p.val += Math.round((t.minutes / 60) * t.rate_pence); });
     body = `<div class="card flush">${m.time.length ? `<table><tr><th>Date</th><th>Who</th><th>Work done</th><th class="num">Time</th><th class="num">Rate</th><th class="num">Value</th><th></th></tr>
-      ${m.time.map((t) => `<tr><td>${ukDate(t.entry_date)}</td><td>${esc(t.user_name)}</td><td>${esc(t.description)}</td><td class="num">${Math.floor(t.minutes / 60)}h ${String(t.minutes % 60).padStart(2, "0")}m</td><td class="num">${money(t.rate_pence)}/h</td><td class="num">${money(Math.round((t.minutes / 60) * t.rate_pence))}</td><td>${t.invoice_id ? (m.invoices.find((i) => i.id === t.invoice_id)?.status === "draft" ? `<span class="pill wait">On a draft bill</span>` : `<span class="pill good">Billed</span>`) : `<span class="pill">Unbilled</span>`}</td></tr>`).join("")}</table>` : `<p class="muted" style="padding:16px 20px;margin:0">No time recorded yet. Use Start timer at the top, or the Tasks &amp; time tab.</p>`}</div>
+      ${m.time.map((t) => `<tr><td>${ukDate(t.entry_date)}</td><td>${esc(t.user_name)}</td><td>${esc(t.description)}</td><td class="num">${Math.floor(t.minutes / 60)}h ${String(t.minutes % 60).padStart(2, "0")}m</td><td class="num">${money(t.rate_pence)}/h</td><td class="num">${money(Math.round((t.minutes / 60) * t.rate_pence))}</td><td>${t.invoice_id ? (m.invoices.find((i) => i.id === t.invoice_id)?.status === "draft" ? `<span class="pill wait">On a draft bill</span>` : `<span class="pill good">Billed</span>`) : `<span class="pill">Unbilled</span>`}</td></tr>`).join("")}</table>` : `<p class="muted" style="padding:16px 20px;margin:0">No time recorded yet. Use Start timer at the top, or the Tasks and time tab.</p>`}</div>
       ${Object.keys(byPerson).length ? `<h2>Unbilled, by person</h2><div class="card flush"><table><tr><th>Who</th><th class="num">Time</th><th class="num">Value (before VAT)</th></tr>${Object.entries(byPerson).map(([p, v]) => `<tr><td>${esc(p)}</td><td class="num">${Math.floor(v.mins / 60)}h ${String(v.mins % 60).padStart(2, "0")}m</td><td class="num">${money(v.val)}</td></tr>`).join("")}</table></div>` : ""}`;
   } else {
     const issued = m.invoices.filter((i) => i.status === "issued");
@@ -2957,9 +2983,9 @@ async function viewAccounts() {
   ${payRequests(preqs, true)}
   ${toOfficeCard(a.to_office)}
   ${a.due.length ? `<div class="warn"><b>Reconciliation due.</b> ${a.due.map((d) => `${esc(d.bank)}: ${d.last ? "last signed off " + ukDate(d.last) : "never reconciled"}`).join("; ")}. Client accounts must be reconciled at least every 5 weeks and signed off (rule 8.3).</div>` : ""}
-  <div class="grid">${a.banks.map((b) => `<div class="card"><div class="muted">${b.kind === "client" ? "Client account" : "Office account"}${b.account_no ? " · ending " + esc(b.account_no) : ""}</div><h3>${esc(b.name)}</h3><div class="stat">${money(b.balance)}</div>
+  <div class="grid">${a.banks.map((b) => `<div class="card bankcard"><div class="muted">${b.kind === "client" ? "Client account" : "Office account"}${b.account_no ? " · ending " + esc(b.account_no) : ""}</div><h3>${esc(b.name)}</h3><div class="stat">${money(b.balance)}</div>
     <div class="muted">Cash book balance. ${b.last_rec ? `Last reconciled to ${ukDate(b.last_rec.statement_date)}${b.last_rec.signed_off_by ? ", signed off by " + esc(b.last_rec.signed_off_by) : " (not signed off)"}` : "Not reconciled yet."}</div>
-    ${admin ? `<div class="row" style="margin-top:10px;gap:8px"><label class="btn secondary small" style="cursor:pointer">Import a bank statement<input type="file" accept=".csv,text/csv" data-stmt="${b.id}" hidden></label><button class="link" data-lines="${b.id}">Statement lines</button></div>` : ""}</div>`).join("") || `<div class="card"><p>No bank accounts yet.</p></div>`}</div>
+    ${admin ? `<div class="row bank-acts" style="margin-top:10px;gap:14px"><label class="btn secondary small" style="cursor:pointer">Import a bank statement<input type="file" accept=".csv,text/csv" data-stmt="${b.id}" hidden></label><button class="link" data-lines="${b.id}">Statement lines</button></div>` : ""}</div>`).join("") || `<div class="card"><p>No bank accounts yet.</p></div>`}</div>
   ${ready.length || READY_MINE ? `<div class="card" id="readycard"><div class="cardhead"><h3>Ready to bill</h3><label class="small" style="display:flex;gap:6px;align-items:center;margin:0"><input type="checkbox" id="readymine" style="width:auto" ${READY_MINE ? "checked" : ""}> Only my matters</label></div>
     <p class="muted small" style="margin-top:-4px">Matters with time not yet billed, most first. Tick them and Vellum drafts a bill for each with all the unbilled time and VAT on fees, to check and issue as usual.</p>
     ${ready.length ? `<table><tr><th style="width:28px"></th><th>Client</th><th>Person acting</th><th>Unbilled since</th><th class="num">Time</th><th class="num">Value</th><th class="num">Client money held</th></tr>
@@ -3057,7 +3083,7 @@ async function statementLines(bid, show = "open") {
   b.querySelectorAll("[data-rec]").forEach((x) => (x.onclick = async () => {
     const l = line(+x.dataset.rec), into = l.amount_pence > 0;
     const kinds = r.bank.kind === "client" ? (into ? [["client_receipt", "Money received to hold for a client"]] : []) : into ? [["office_receipt", "A client paid our bill"]] : [["office_payment", "Office payment (not client money)"]];
-    if (!kinds.length) return toast("Record money paid out of client account from the matter's Client funds tab, then press Match again.", true);
+    if (!kinds.length) return toast("Record money paid out of client account from the matter's Client money tab, then press Match again.", true);
     const [ms, acc] = await Promise.all([api("/api/matters"), api("/api/accounts")]);
     const bills = acc.bills.filter((i) => i.status === "issued" && i.kind !== "credit" && i.unpaid > 0);
     const box = x.closest(".stmt-line");
@@ -3080,9 +3106,9 @@ async function tabBundles(el, m) {
     <div style="flex:2"><label>Name</label><input name="name" required value="Hearing bundle"></div>
     <div style="flex:2"><label>Which court?</label><select name="preset">${Object.entries(p).map(([k, v]) => `<option value="${k}" ${(m.area === "family") === (k === "family") ? "selected" : ""}>${esc(v.label)}</option>`).join("")}</select></div>
     <div><label>Hearing date</label><input name="hearing_date" type="date"></div><div style="flex:0"><button>Create</button></div></form></div>
-  <div class="card"><table><tr><th>Bundle</th><th>Rules</th><th>Hearing</th></tr>
-  ${m.bundles.map((b) => `<tr class="click" data-href="#/bundle/${b.id}"><td>${esc(b.name)}</td><td>${esc(p[b.preset].label)}</td><td>${ukDate(b.hearing_date)}</td></tr>`).join("")}</table>
-  ${m.bundles.length ? "" : `<p class="muted">No bundles yet.</p>`}</div>`;
+  ${m.bundles.length ? `<h2>Bundles</h2><div class="card flush"><table><tr><th>Bundle</th><th>Rules</th><th>Hearing</th></tr>
+  ${m.bundles.map((b) => `<tr class="click" data-href="#/bundle/${b.id}"><td>${esc(b.name)}</td><td>${esc(p[b.preset].label)}</td><td>${ukDate(b.hearing_date)}</td></tr>`).join("")}</table></div>`
+    : `<p class="muted" style="margin:4px 0 0">No bundles on this matter yet.</p>`}`;
   $("#bf").onsubmit = async (e) => {
     e.preventDefault();
     const v = Object.fromEntries(new FormData(e.target)); v.hearing_date = v.hearing_date || null;
@@ -3155,9 +3181,9 @@ async function tabAI(el, m) {
   const tile = (a) => `<button type="button" class="agent-tile" data-agent="${esc(a.key)}"><span class="at-name">${esc(a.name)}${a.own ? ` <span class="pill">${a.shared ? "Ours" : "Mine"}</span>` : ""}</span><span class="at-desc">${esc(a.description)}</span></button>`;
   el.innerHTML = `${cat.ai ? "" : `<div class="warn">AI isn't switched on yet. An administrator adds the AI key in Settings.</div>`}
   <div class="card"><div class="cardhead"><div class="grow"><h3>Hand a job to Vellum</h3><p class="muted">Pick a job. Vellum reads the file and shows you its plan first. Nothing happens until you approve it, you can undo anything it changes, and it never sends anything to anyone.</p></div>
-    <button class="secondary small" id="ouragents">Our agents</button></div>
+    <button class="secondary small" id="ouragents">Add or change jobs</button></div>
     <div class="agent-grid">${sug.map(tile).join("")}</div>
-    ${more.length ? `<details class="more-agents"><summary>More agents (${more.length})</summary><div class="agent-grid">${more.map(tile).join("")}</div></details>` : ""}
+    ${more.length ? `<details class="more-agents"><summary>More jobs (${more.length})</summary><div class="agent-grid">${more.map(tile).join("")}</div></details>` : ""}
     <label for="agentbrief">Or describe the job in your own words</label>
     <div class="briefrow"><textarea id="agentbrief" rows="2" placeholder="e.g. Go through the letter from the other side dated 3 March, work out what they want and by when, and draft our reply"></textarea><button id="agentgo">Plan it</button></div>
     <p class="muted small">A job usually costs between 10p and £2. Vellum stops and asks before it spends more than £${cat.cap_gbp.toFixed(2)} on one job.</p></div>
@@ -3252,9 +3278,9 @@ async function viewAgentJob(id) {
 
 async function ourAgents(after) {
   const defs = await api("/api/agent-defs");
-  const body = openModal("Our agents", `<p class="muted">Write down a job your firm does often, the way you'd brief a trainee. It then appears as an agent on every matter of that kind. ${ME.role === "admin" ? "Tick “Everyone can use it” to share it with the whole firm." : "It's yours until an administrator shares it with the firm."}</p>
+  const body = openModal("Jobs Vellum can do", `<p class="muted">Write down a job your firm does often, the way you'd brief a trainee. It then appears as a job on every matter of that kind. ${ME.role === "admin" ? "Tick “Everyone can use it” to share it with the whole firm." : "It's yours until an administrator shares it with the firm."}</p>
     ${defs.length ? `<table>${defs.map((d) => `<tr><td><b>${esc(d.name)}</b>${d.shared ? ` <span class="pill">Everyone</span>` : ""}<div class="muted small">${esc(d.description || "")}</div></td><td class="muted small">${esc(d.created_by || "")}</td><td style="white-space:nowrap"><button class="link" data-edit="${d.id}">Edit</button> <button class="link danger" data-del="${d.id}">Remove</button></td></tr>`).join("")}</table>` : ""}
-    <form id="adf" data-nomic><h3 style="margin-top:14px" id="adfh">New agent</h3>
+    <form id="adf" data-nomic><h3 style="margin-top:14px" id="adfh">New job</h3>
     <label>Name</label><input name="name" required maxlength="80" placeholder="e.g. Spouse visa: check the financial requirement">
     <label>What it does (one line, shown on its tile)</label><input name="description" maxlength="300" placeholder="e.g. Checks payslips, bank statements and the employer letter against Appendix FM-SE">
     <label>Instructions</label><textarea name="instructions" rows="7" required placeholder="Step by step, what should it read, check, draft and add? What does a good result look like?"></textarea>
@@ -3266,7 +3292,7 @@ async function ourAgents(after) {
   body.querySelectorAll("[data-edit]").forEach((b) => (b.onclick = () => { const d = defs.find((x) => x.id === +b.dataset.edit); editing = d.id;
     f.name.value = d.name; f.description.value = d.description || ""; f.instructions.value = d.instructions; f.area.value = d.area || ""; f.careful.checked = !!d.careful; if (f.shared) f.shared.checked = !!d.shared;
     body.querySelector("#adfh").textContent = "Change " + d.name; f.name.focus(); }));
-  body.querySelectorAll("[data-del]").forEach((b) => (b.onclick = async () => { if (!await askConfirm("Remove this agent? Jobs it already did stay on their matters.")) return; await api("/api/agent-defs/" + b.dataset.del, { method: "DELETE" }); closeModal(); after(); }));
+  body.querySelectorAll("[data-del]").forEach((b) => (b.onclick = async () => { if (!await askConfirm("Remove this job? Work it has already done stays on the matters.")) return; await api("/api/agent-defs/" + b.dataset.del, { method: "DELETE" }); closeModal(); after(); }));
   f.onsubmit = async (e) => { e.preventDefault();
     const v = { name: f.name.value, description: f.description.value, instructions: f.instructions.value, area: f.area.value, careful: f.careful.checked, shared: !!(f.shared && f.shared.checked) };
     try { await api("/api/agent-defs" + (editing ? "/" + editing : ""), { method: editing ? "PATCH" : "POST", body: v }); toast("Saved"); closeModal(); after(); } catch (err) { toast(err.message, true); } };
@@ -3280,7 +3306,7 @@ async function newReview(m) {
     <label>Start from</label><div class="chiprow">${presets.map((p, i) => `<button type="button" class="chip-btn ${p.suggested ? "" : "dim"}" data-p="${i}">${esc(p.label)}</button>`).join("")}</div>
     <div class="row"><div style="flex:2"><label>Name</label><input name="title" value="Review table" required></div></div>
     <label>Questions: one per line (each becomes a column)</label><textarea name="cols" rows="6" placeholder="Date of the letter&#10;Who sent it&#10;What it asks for&#10;Deadline"></textarea>
-    <label>Documents <span class="muted small">(<button type="button" class="link" id="rvall">tick all</button>${folders.length > 1 ? ` · or a folder: ${folders.map((f) => `<button type="button" class="link" data-fold="${esc(f)}">${esc(f)}</button>`).join(", ")}` : ""})</span></label>
+    <label>Documents <span class="muted small">(<button type="button" class="link" id="rvall">Tick all</button>${folders.length > 1 ? ` · or a folder: ${folders.map((f) => `<button type="button" class="link" data-fold="${esc(f)}">${esc(f)}</button>`).join(", ")}` : ""})</span></label>
     <div class="doctick">${m.documents.map((d) => `<label><input type="checkbox" value="${d.id}" data-cat="${esc(d.category || "Other")}">${esc(d.filename)} ${d.sensitive ? `<span class="pill lock">Confidential</span>` : ""}</label>`).join("") || `<p class="muted">Upload documents first.</p>`}</div>
     <p class="muted small">Each document is read once for all the questions. Client details are swapped for placeholders before anything is sent. Scans that haven't been typed out yet are sent as pictures.</p>
     <p class="btnrow"><button>Make the table</button></p></form>`, { wide: true });
@@ -3372,9 +3398,16 @@ async function tabActivity(el, m) {
     if (last && last.username === x.username && last.action === x.action && (last.detail || "") === (x.detail || "") && last.at.slice(0, 10) === x.at.slice(0, 10)) { last.n++; last.first = x.at; }
     else rowsA.push({ ...x, n: 1, first: x.at }); }
   const when = (t) => { const d = new Date(t.replace(" ", "T") + "Z"); return d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) + ", " + d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }); };
-  const what = (s) => { s = s.replaceAll("_", " "); return s.charAt(0).toUpperCase() + s.slice(1); };
+  // plain words for the stored action names; anything not listed reads as its name with spaces
+  const WHAT = { agent_started: "AI job started", agent_finished: "AI job finished", agent_approved: "AI job's changes approved", agent_undo: "AI job's change undone",
+    agent_change: "AI job made a change", agent_draft: "AI job drafted a document", ai_request: "Sent to AI", ai_intake: "Read by AI when opening the matter",
+    accounts_client_receipt: "Client money received", accounts_client_payment: "Client money paid out", accounts_office_receipt: "Office money received",
+    accounts_office_payment: "Office money paid out", accounts_transfer: "Money moved between accounts", accounts_reversal: "Accounts entry corrected",
+    accounts_client_to_client: "Client money moved to another matter", restricted_opened: "Restricted matter opened", sensitive_document_viewed: "Confidential document viewed" };
+  const what = (s) => { if (WHAT[s]) return WHAT[s]; s = s.replaceAll("_", " "); return s.charAt(0).toUpperCase() + s.slice(1); };
+  const detail = (s) => (/^[a-z]+(_[a-z]+)+$/.test(s || "") ? what(s) : s);
   el.innerHTML = `<div class="card flush"><p class="muted" style="padding:14px 18px 0;margin:0 0 6px">Who opened, changed, uploaded, viewed confidential documents or sent anything to AI on this matter. Nothing here can be changed or deleted.</p><table><tr><th>When</th><th>Who</th><th>What</th><th>Details</th></tr>
-  ${rowsA.map((x) => `<tr><td class="muted" style="white-space:nowrap">${when(x.at)}</td><td>${esc(x.username)}</td><td>${esc(what(x.action))}${x.n > 1 ? ` <span class="muted small">× ${x.n} (from ${when(x.first).split(", ")[1]})</span>` : ""}</td><td class="muted">${esc(x.detail)}</td></tr>`).join("")}</table></div>`;
+  ${rowsA.map((x) => `<tr><td class="muted" style="white-space:nowrap">${when(x.at)}</td><td>${esc(x.username)}</td><td>${esc(what(x.action))}${x.n > 1 ? ` <span class="muted small">× ${x.n} (from ${when(x.first).split(", ")[1]})</span>` : ""}</td><td class="muted">${esc(detail(x.detail))}</td></tr>`).join("")}</table></div>`;
 }
 
 // ---------- bundle builder ----------
@@ -3695,7 +3728,7 @@ function wireQuick(box) {
 
 // ---------- staff & backups (admin only) ----------
 const SET_SECS = [["firm", "Your firm"], ["people", "Staff and rates"], ["billing", "Bills and client money"], ["templates", "Letter templates"],
-  ["howwework", "How we work"], ["todolists", "Usual to-dos"], ["clientupdates", "Client updates"], ["technical", "Technical set-up"]];
+  ["howwework", "How we work"], ["todolists", "Usual to-dos"], ["clientupdates", "Client updates"], ["ai", "AI"], ["technical", "Technical set-up"]];
 const SET_OLD = { connections: "technical", backups: "technical", moving: "technical" };
 let SET_SEC = "firm";
 async function viewStaff(sec) {
@@ -3715,7 +3748,7 @@ async function viewStaff(sec) {
     billing: `<form id="ff" data-nomic>
       <div class="set-card"><h3>Bills and files</h3>
         <div class="row"><div><label>Standard hourly rate £ (for anyone without their own)</label><input name="hourly_rate" type="number" step="0.01" value="${esc(fs.hourly_rate)}"></div><div><label>Invoice numbers start after</label><input name="invoice_start" type="number" value="${esc(fs.invoice_start || "1000")}"></div><div><label>Keep closed files for (years)</label><input name="retention_years" type="number" min="1" max="100" value="${esc(fs.retention_years || "6")}"></div></div>
-        <div class="row"><div><label>Who issues bills</label><select name="bills_need_approval"><option value="" ${fs.bills_need_approval === "1" ? "" : "selected"}>Whoever drafts them</option><option value="1" ${fs.bills_need_approval === "1" ? "selected" : ""}>A manager checks and issues every bill</option></select></div><div></div><div></div></div></div>
+        <div class="row"><div style="flex:2"><label>Who issues bills</label><select name="bills_need_approval"><option value="" ${fs.bills_need_approval === "1" ? "" : "selected"}>Whoever drafts them</option><option value="1" ${fs.bills_need_approval === "1" ? "selected" : ""}>A manager checks and issues every bill</option></select></div><div></div></div></div>
       <div class="set-card"><h3>Client account payments</h3><p class="set-sub">Payments out of client account of this amount or more wait until a second person approves them. Staff payments need an admin; an admin's payment needs anyone else. Use 0 to switch this off.</p>
         <div class="row"><div><label>Second approval for payments of £ or more</label><input name="payment_approval_over" type="number" min="0" step="1" value="${esc(fs.payment_approval_over || "1000")}"></div><div></div></div></div>
       ${save}</form>`,
@@ -3738,8 +3771,7 @@ async function viewStaff(sec) {
       ${save}</form><div class="set-card"><h3>Health check</h3><div class="health"><div><i class="${bk.ocr ? "hc-ok" : "hc-warn"}"></i>Reading scanned documents<b>${bk.ocr ? "Working" : "Not installed"}</b></div><div><i class="${bk.ai ? "hc-ok" : "hc-warn"}"></i>AI<b>${bk.ai ? "On" : "Off: add the key below"}</b></div><div><i class="${bk.voice ? "hc-ok" : "hc-warn"}"></i>Speaking and voice notes<b>${bk.voice ? "Working" : "Not installed"}</b></div><div><i class="${fs.address_api_key ? "hc-ok" : "hc-warn"}"></i>Address lookup<b>${fs.address_api_key ? "Full addresses" : "Postcodes only"}</b></div><div><i class="${bk.last_age_hours != null && bk.last_age_hours < 36 ? "hc-ok" : "hc-warn"}"></i>Backups<b>${bk.last_age_hours == null ? "None yet: press Back up now" : bk.last_age_hours < 36 ? "Up to date" : `Last one ${Math.round(bk.last_age_hours / 24)} days ago`}</b></div></div></div>
       <div class="set-card" id="probcard"></div>
       <div class="set-card"><h3>AI</h3><p class="set-sub">The firm's key from console.anthropic.com. Vellum shows what each AI job costs.</p>
-        ${bk.ai_spend ? `<p>AI this month so far: <b>about ${money(Math.round(bk.ai_spend.this_month * 100))}</b> <span class="muted">(${bk.ai_spend.this_month_calls} AI requests; last month about ${money(Math.round(bk.ai_spend.last_month * 100))})</span></p>
-        <p class="muted small">For a firm limit, set a monthly spend limit at console.anthropic.com. If it is ever reached, staff are told in plain words and everything else in Vellum carries on.</p>` : ""}
+        <p>What the AI costs each month, and the firm's monthly AI budget, are in <a href="#/staff/ai">Settings › AI</a>.</p>
         <form id="kf" class="row"><div><label>AI key</label><input name="key" type="password" placeholder="${bk.ai ? "Saved. Paste a new one to replace it" : "sk-ant-…"}"></div><div style="flex:0"><button>Save</button></div></form></div>
       <div class="set-card"><h3>Address lookup</h3><p class="set-sub">Type part of an address in any address box and pick it from the list. Without a key, Vellum completes the postcode only. With an <a href="https://ideal-postcodes.co.uk" target="_blank" rel="noopener">Ideal Postcodes</a> key it finds full Royal Mail addresses. Searching is free; each address you pick uses one credit (about 4p). Only the words typed in the box are sent.</p>
         <form id="adf" class="row" data-nomic><div><label>Ideal Postcodes API key</label><input name="address_api_key" type="password" placeholder="${fs.address_api_key ? "Saved. Paste a new one to replace it" : "ak_…"}"></div><div style="flex:0"><button>Save</button></div></form></div>
@@ -3772,6 +3804,12 @@ async function viewStaff(sec) {
         <form id="pf" class="row"><div><label>Phone address</label><input name="phone_url" placeholder="https://casebook-pc.tail1234.ts.net" value="${esc(fs.phone_url)}"></div><div style="flex:0"><button>Save</button></div></form></div>`}`,
     clientupdates: `<div id="cubox"><p class="muted">Loading…</p></div>`,
     todolists: `<div id="tlbox"><p class="muted">Loading…</p></div>`,
+    ai: ((s) => `<div class="set-card"><h3>This month</h3>
+        <p>The AI has cost about <b>${money(Math.round((s.this_month || 0) * 100))}</b>${s.budget ? ` of the <b>${money(Math.round(s.budget * 100))}</b> monthly budget` : ""} so far <span class="muted">(${s.this_month_calls || 0} AI requests; last month about ${money(Math.round((s.last_month || 0) * 100))})</span></p>
+        ${s.used_up ? `<p class="bad-text"><b>The budget for this month is used up.</b> The AI jobs that run by themselves are paused until the 1st${s.paused ? ` (${s.paused} paused so far)` : ""}: updating case summaries, finding dates in new documents (whoever runs the file gets a to-do to check each one instead), checking payslips and statements, and summarising voice notes. Anything someone asks the AI for still runs.</p>` : ""}
+        <p class="muted small">These are estimates from the AI's published prices, in pounds. The bill at console.anthropic.com is the final word.</p></div>
+      <div class="set-card"><h3>Monthly AI budget</h3><p class="set-sub">Once ${esc(FIRM || "the firm")} has spent this much on AI in a month, the AI jobs that run by themselves stop until the 1st of the next month, and admins are told on Today. Anything a person asks the AI for still runs, with a note that the budget is used up. Use 0 for no budget.</p>
+        <form id="abf" class="row" data-nomic><div><label>Monthly AI budget (£)</label><input name="ai_budget_gbp" type="number" min="0" step="1" value="${esc(s.budget ?? 150)}"></div><div style="flex:0"><button>Save</button></div></form></div>`)(bk.ai_spend || {}),
     moving: `<div class="set-card"><h3>Bring everything across from your old system</h3><p>Matters, clients, balances and documents, from your old system's export. Nothing in the old system is changed.</p><a class="btn" href="#/import">Start bringing files across</a></div>`,
   };
   const title = SET_SECS.find(([k]) => k === SET_SEC)[1];
@@ -3784,6 +3822,8 @@ async function viewStaff(sec) {
   on("ff", "onsubmit", async (e) => { e.preventDefault(); try { await api("/api/admin/settings", { method: "POST", body: Object.fromEntries(new FormData(e.target)) }); toast("Saved"); } catch (err) { toast(err.message, true); } });
   on("frf", "onsubmit", async (e) => { e.preventDefault();
     try { await api("/api/admin/settings", { method: "POST", body: { finder_roots: e.target.finder_roots.value.trim() } }); toast("Saved. Computer search will look in those folders too."); } catch (err) { toast(err.message, true); } });
+  on("abf", "onsubmit", async (e) => { e.preventDefault();
+    try { await api("/api/admin/settings", { method: "POST", body: { ai_budget_gbp: e.target.ai_budget_gbp.value.trim() } }); toast("Saved. The monthly AI budget has been changed."); viewStaff(); } catch (err) { toast(err.message, true); } });
   on("adf", "onsubmit", async (e) => { e.preventDefault(); const v = e.target.address_api_key.value.trim(); if (!v) return toast("Paste the key first", true);
     try { await api("/api/admin/settings", { method: "POST", body: { address_api_key: v } }); toast("Saved. Address boxes now find full addresses."); viewStaff(); } catch (err) { toast(err.message, true); } });
   on("uf", "onsubmit", async (e) => { e.preventDefault(); const body = { auto_update: e.target.auto.checked }; if (e.target.token.value) body.token = e.target.token.value;
@@ -4277,7 +4317,7 @@ async function enqNumbers(el) {
   const maxM = Math.max(1, ...r.months.map((m) => m.enquiries));
   const mname = (k) => new Date(k + "-01T00:00").toLocaleDateString("en-GB", { month: "short" });
   el.innerHTML = `<div class="stats tdstats">
-      <div><span>Enquiries (last 12 months)</span><b>${r.total}</b></div><div><span>Instructed us</span><b>${r.instructed}</b></div>
+      <div><span>Enquiries (last 12 months)</span>${fig(r.total)}</div><div><span>Instructed us</span>${fig(r.instructed)}</div>
       <div><span>Of those decided, instructed us</span><b>${r.conversion == null ? "–" : r.conversion + "%"}</b></div>
       <div><span>Days to send a quote</span><b>${r.days_to_quote == null ? "–" : r.days_to_quote}</b></div></div>
     <div class="tdcols" style="margin-top:18px"><section class="tdcard"><header><h2>Each month</h2></header>
@@ -4301,7 +4341,7 @@ async function clientUpdateSettings(box) {
       <p><button>Save</button></p></form></div>
     <div class="set-card"><h3>Stages and what the client is told</h3><p class="muted" style="margin-top:0">One stage per line: the stage name, a | sign, then the message the client gets when the matter reaches it. {fee_earner} becomes the name of the person dealing.</p>
       <form class="form" id="cuf2" data-nomic><select name="key">${s.sets.map((x) => `<option value="${x.key}">${esc(x.label)}${x.custom ? " (changed)" : ""}</option>`).join("")}</select>
-      <textarea name="text" rows="12" style="margin-top:8px;font-size:13.5px"></textarea><p><button>Save stages</button> <button type="button" class="link" id="cureset">Go back to the standard stages</button></p></form></div>
+      <textarea name="text" rows="12" style="margin-top:8px;font-size:13.5px"></textarea><p style="display:flex;align-items:center;gap:16px;flex-wrap:wrap"><button>Save stages</button><button type="button" class="link" id="cureset">Go back to the standard stages</button></p></form></div>
     <div class="set-card"><h3>Documents clients usually need to send</h3><p class="muted" style="margin-top:0">Used by "Add the usual list" on a matter. One item per line.</p>
       <form class="form" id="cuf3" data-nomic><select name="type">${s.needs.map((x) => `<option>${esc(x.type)}</option>`).join("")}</select>
       <textarea name="text" rows="10" style="margin-top:8px;font-size:13.5px"></textarea><p><button>Save list</button></p></form></div>`;
@@ -4678,7 +4718,7 @@ function quickTodo(prefill = {}) {
 let TODAY = { tab: "priorities", side: "alerts", at: 0 };
 function prCard(x) {
   const t0 = today();
-  const kind = { task: "To-do", keydate: "Key date", deadline: "Key date", booking: "Booking", check: "To check", meeting: "Meeting note" }[x.kind] || "";
+  const kind = { task: "To-do", keydate: "Key date", deadline: "Key date", booking: "Booking", check: "To check", meeting: "Meeting note", notice: "AI budget" }[x.kind] || "";
   const day = x.due ? (x.due === t0 ? "Today" : remDue(x.due)) : "";
   const when = x.late ? `<b class="w-late">${x.late} day${x.late === 1 ? "" : "s"} late</b><small>${esc(ukDate(x.due))}</small>`
     : x.due === t0 ? `<b class="w-today">Today</b>${x.time ? `<small>${esc(x.time)}</small>` : ""}` : day ? `<b>${esc(day)}</b>${x.time ? `<small>${esc(x.time)}</small>` : ""}` : "";
@@ -4726,8 +4766,8 @@ async function viewToday() {
   app.innerHTML = `<div class="today2">
     <div class="tdh"><div><p class="td-date">${new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}</p>
       <h1>Good ${h < 12 ? "morning" : h < 18 ? "afternoon" : "evening"}, ${esc(ME.name.split(" ")[0])}</h1></div>
-      <div class="td-figs"><a href="#/" data-figtab="priorities"><span>Need attention</span><b>${pr.top.length}</b></a><a href="#/calendar"><span>This week</span><b>${pr.upcoming.length}</b></a>
-        <a href="#/todo"><span>Your to-dos</span><b>${mineOpen}</b></a><a href="${ME.role === "admin" ? "#/reports" : "#/matters"}"><span>Owed to us</span><b class="${d.total_owed > 0 ? "owed" : ""}">${money(d.total_owed || 0)}</b></a></div></div>
+      <div class="td-figs"><a href="#/" data-figtab="priorities"><span>Need attention</span>${fig(pr.top.length)}</a><a href="#/calendar"><span>This week</span>${fig(pr.upcoming.length)}</a>
+        <a href="#/todo"><span>Your to-dos</span>${fig(mineOpen)}</a><a href="${ME.role === "admin" ? "#/reports" : "#/matters"}"><span>Owed to us</span>${figMoney(d.total_owed || 0, d.total_owed > 0 ? "owed" : "")}</a></div></div>
     ${onPhone() ? phoneQuick() : ""}
     ${ME.role === "admin" && !onPhone() ? `<div id="setupcard"></div>` : ""}
     <form class="askbar" id="askbar" data-nomic><span class="ask-mark">${ICON.spark}</span><input id="askbarq" autocomplete="off" placeholder="Ask Vellum about a client or matter, or say what to do">

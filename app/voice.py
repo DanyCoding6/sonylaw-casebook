@@ -208,7 +208,7 @@ def transcribe(doc_id: int):
                                 (head + (text or "(no speech found)")).encode("utf-8"), "text/plain",
                                 "Vellum (voice note)", "system")]
         ai_done = False
-        if text and ai.available():
+        if text and ai.available() and ai.automatic_ok("Summarising a voice note"):     # else the free translation below
             try:
                 m = db.one("SELECT client_id FROM matters WHERE id=?", d["matter_id"])
                 client = db.one("SELECT * FROM clients WHERE id=?", m["client_id"]) if m else {}

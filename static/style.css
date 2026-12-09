@@ -645,6 +645,7 @@ main:has(.rem) { padding: 0; overflow: hidden; }
 .rtile:hover { background: var(--field); color: var(--ink); border-color: var(--line-3); }
 .rtile .ric { width: 26px; height: 26px; border-radius: var(--r-xs); background: var(--c); display: grid; place-items: center; }
 .rtile .ric svg { width: 15px; height: 15px; }
+.rtile .ric, .rdot { color: var(--on-primary); }
 .rtile b { justify-self: end; font: 600 22px/1.1 var(--serif); font-variant-numeric: tabular-nums lining-nums; }
 .rtile .rl { grid-column: 1 / 3; font-size: 13px; font-weight: 600; color: var(--muted); }
 .rtile.on { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
@@ -819,6 +820,7 @@ main:has(.rem) { padding: 0; overflow: hidden; }
 .theme-pick { display: flex; gap: 10px; padding: 6px 4px; }
 .theme-pick button { all: unset; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 5px; font-size: 12.5px; color: var(--ink-2); padding: 4px 6px; border-radius: var(--r-sm); }
 .theme-pick button:hover { background: var(--hover); }
+.theme-pick button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .theme-pick i { width: 58px; height: 38px; border-radius: var(--r-sm); box-shadow: inset 0 0 0 1px var(--line-3); display: block; }
 .theme-pick button.on i { box-shadow: 0 0 0 2px var(--ink); }
 .theme-pick button.on { font-weight: 700; color: var(--ink); }
@@ -1404,3 +1406,107 @@ html.desktop::-webkit-scrollbar-track { margin-top: 48px; }
 .pbtable tr.off td:not(:first-child) { opacity: .45; }
 .pbtable .pbwho { min-width: 130px; }
 .pbtable tr.found td:first-child { box-shadow: inset 3px 0 0 var(--warn); }
+
+/* ---------- polish: one control height, calm empty states, small screens ---------- */
+/* Text boxes, lists and buttons share one 36px height, so a button lines up with the box beside it. */
+input, select { line-height: 20px; }
+input[type=date], input[type=time], input[type=datetime-local], input[type=month] { min-height: 36px; padding-top: 6px; padding-bottom: 6px; }
+input[type=date]::-webkit-calendar-picker-indicator, input[type=time]::-webkit-calendar-picker-indicator { padding: 0; margin: 0 0 0 4px; }
+button, .btn { min-height: 36px; }
+.row > button, .row > .btn { flex: none; min-width: 0; }
+/* A figure that is nothing says so quietly, instead of a row of noughts. */
+.stats b.nil, .mstrip b.nil, .td-figs b.nil, .tdstats b.nil { color: var(--faint); font-weight: 500; }
+/* Links set beside a serif heading stay in the body type. */
+h1 a, h2 a, h1 button.link, h2 button.link { font: 600 14px/1.4 var(--sans); letter-spacing: 0; margin-left: 10px; vertical-align: 2px; }
+/* Empty lists: one quiet line in a card, never a large centred placard. */
+.empty-state { text-align: left; padding: 18px 20px; border-style: solid; border-color: var(--line); }
+.empty-state h3 { font: 600 15px/1.4 var(--sans); margin: 0 0 2px; }
+.empty-state p { margin: 0; font-size: 14px; }
+/* The Speak button sits on its form's heading instead of an empty row of its own. */
+.has-mic { display: flex; align-items: center; gap: 12px; }
+.has-mic > .micbar { margin: 0 0 0 auto; }
+h2.has-mic > .micbar, h3.has-mic > .micbar { font: 400 14px/1.4 var(--sans); }
+/* AI help: the brief's button is a normal button, at the foot of the box */
+.briefrow { align-items: flex-end; } .briefrow > button { align-self: flex-end; }
+/* new matter: area choices start at the same line */
+.choices button, .choices .choice { align-self: stretch; display: flex; flex-direction: column; justify-content: flex-start; align-items: stretch; }
+/* settings: a Save button belongs to the card above it */
+.set-save { margin: -4px 0 20px; }
+/* bank account cards: actions line up along the bottom */
+.grid > .bankcard { display: flex; flex-direction: column; }
+.bankcard .bank-acts { margin-top: auto !important; padding-top: 12px; align-items: center; }
+.bankcard .bank-acts > * { flex: none; min-width: 0; }
+.bankcard .bank-acts > label { margin: 0; }
+/* bill form: a button and its note keep apart */
+form .hint-after { margin-left: 12px; }
+/* sign in: the navy of the rail, with the form on paper */
+body:not(.authed) { background: var(--rail); }
+body:not(.authed) main { display: grid; place-items: center; min-height: 100vh; padding-top: 24px; }
+.login { width: 100%; box-shadow: var(--pop); }
+.login .mark { background: var(--rail); color: var(--rail-ink); }
+
+@media (max-width: 900px) {
+  .csum-head { flex-wrap: wrap; }
+  .csum-head > .grow { flex: 1 1 220px; }
+  .csum-actions { flex-wrap: wrap; }
+  .subtabs, .seg { max-width: 100%; overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none; }
+  .subtabs button, .seg button { flex: none; }
+  .mstrip { display: grid; grid-template-columns: 1fr 1fr; }
+  .mstrip > div { border-bottom: 1px solid var(--line-2); }
+  .mstrip > div:nth-child(2n) { border-right: 0; }
+  .tdwarn { flex-wrap: wrap; gap: 2px 10px; }
+  .tdwarn a { margin-left: 0; }
+  .stats { grid-template-columns: 1fr 1fr; }
+  .stats > div { border-bottom: 1px solid var(--line-2); }
+}
+
+/* ---------- dark pages: the same ink and paper, at night ---------- */
+html[data-theme=dark] {
+  color-scheme: dark;
+  --bg: #0f141c; --card: #161c26; --field: #1a212c; --sunk: #131922; --tint: #1d2531; --panel: var(--card);
+  --line: #2b3442; --line-2: #222a36; --line-3: #3a4557;
+  --ink: #ebe5d6; --ink-2: #cfc8b8; --muted: #a39e91; --faint: #7d7b74;
+  --hover: rgba(236, 229, 211, .05); --press: rgba(236, 229, 211, .09);
+  --primary: #e6dec9; --primary-2: #f6efdd; --on-primary: #13223a;
+  --accent: #8fb4e8; --accent-ink: #b7cff2; --accent-soft: rgba(143, 180, 232, .12); --accent-2: rgba(143, 180, 232, .22); --focus: rgba(143, 180, 232, .35);
+  --good: #86c294; --good-soft: rgba(134, 194, 148, .13); --bad: #ee8f84; --bad-soft: rgba(238, 143, 132, .13); --warn: #e3b866; --warn-soft: rgba(227, 184, 102, .13);
+  --cal-key: #b8483f; --cal-task: #3b6cad; --cal-book: #94653a; --cal-meet: #357d6b;
+  --gold-ink: #d6b46e;
+  --pop: 0 14px 36px rgba(0, 0, 0, .5), 0 2px 6px rgba(0, 0, 0, .35);
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, .3);
+}
+html[data-theme=dark] #side { border-right: 1px solid var(--line-2); }
+html[data-theme=dark] .filled { background: rgba(227, 184, 102, .12) !important; }
+html[data-theme=dark] .warn, html[data-theme=dark] .warnbox { color: #f0d9a8; border-color: rgba(227, 184, 102, .25); }
+html[data-theme=dark] .note-ok, html[data-theme=dark] .okbox, html[data-theme=dark] .intake-status.ok { color: #b9dfc1; border-color: rgba(134, 194, 148, .25); }
+html[data-theme=dark] .intake-status.bad { color: #f6c3bc; }
+html[data-theme=dark] .pill.fam { background: rgba(217, 162, 127, .14); color: #e2b394; }
+html[data-theme=dark] .calgrid .ev.book { color: #e2b394; }
+html[data-theme=dark] .cmp ins, html[data-theme=dark] .cmp-head + p ins { background: rgba(134, 194, 148, .2); color: #c7e8cd; }
+html[data-theme=dark] .cmp del, html[data-theme=dark] .cmp-head + p del, html[data-theme=dark] .cmp .cmp-del { background: rgba(238, 143, 132, .16); color: #f6c3bc; }
+html[data-theme=dark] .cmp .cmp-ins { background: rgba(134, 194, 148, .1); }
+html[data-theme=dark] .flags { border-color: rgba(227, 184, 102, .3); }
+html[data-theme=dark] #toast.err, html[data-theme=dark] .mic.rec, html[data-theme=dark] .rec-go, html[data-theme=dark] .seg.mini .navcount,
+html[data-theme=dark] .top-ic .navcount, html[data-theme=dark] .rv-nf, html[data-theme=dark] .qa-mic.rec { color: #1d0f0d; }
+html[data-theme=dark] .steps li.done::before, html[data-theme=dark] .ok-ic, html[data-theme=dark] .si.done { color: #0f1d13; }
+html[data-theme=dark] .top-ask kbd { color: rgba(19, 34, 58, .6); border-color: rgba(19, 34, 58, .25); }
+html[data-theme=dark] .top-ask svg { color: #9a7a36; }
+html[data-theme=dark] .rtile.on .rl { color: rgba(19, 34, 58, .7); }
+html[data-theme=dark] .modal-back, html[data-theme=dark] #palette, html[data-theme=dark] body.menu-open #scrim { background: rgba(0, 0, 0, .55); }
+html[data-theme=dark] .tev { color: #fff; }
+html[data-theme=dark] img.sig, html[data-theme=dark] .viewer { background: #fff; }
+/* focus: every control that resets its own look still shows where the keyboard is */
+.prog-steps button:focus-visible, .ask-chip button:focus-visible, .td-tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--r-xs); }
+.crow:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+#side a:focus-visible, #side button:focus-visible { outline: 2px solid var(--rail-ink); outline-offset: -2px; }
+/* phone quick actions: the same corners and line as every other card */
+.qa-b { border-radius: var(--r); border-color: var(--line); }
+.qa-b svg { color: var(--ink-2); }
+/* a small button in a table row sits on the row's first line of text */
+td > button.small, td > .btn.small, td > button.secondary.small { margin-top: -4px; margin-bottom: -4px; }
+p > button:not(.link) + button.link, p > button:not(.link) + a:not(.btn) { margin-left: 12px; }
+.tdh { margin-bottom: 18px; }
+.set-main > .sub { margin-top: -8px; }
+.repsub > label { margin: 0; }
+.subtabs button:focus-visible, .seg button:focus-visible, .tabs a:focus-visible { outline-offset: -2px; }
+.td-figs span { white-space: nowrap; }

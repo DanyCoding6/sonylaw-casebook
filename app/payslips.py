@@ -87,9 +87,11 @@ def extract(text: str, name: str, client: dict) -> tuple[list[dict], float]:
         ai.cost_gbp(ai.FAST_MODEL, msg.usage)
 
 
-def scan(doc_id: int, text: str | None = None, earlier: bool = False) -> bool:
+def scan(doc_id: int, text: str | None = None, earlier: bool = False, auto: bool = True) -> bool:
     """Read the dates in one document if it looks like a payslip or statement. True if it was one.
-    earlier=True: a document on one of the client's older matters, read so a new matter can reuse what it shows."""
+    earlier=True: a document on one of the client's older matters, read so a new matter can reuse what it shows.
+    auto: run by itself when the document arrived, so it is skipped while the firm's monthly AI budget is used up
+    (the payslip and statement checks then don't include it; an admin is told the automatic jobs are paused)."""
     d = db.one("SELECT * FROM documents WHERE id=?", doc_id)
     if not d or d.get("deleted_at") or db.one("SELECT 1 FROM evidence_docs WHERE document_id=?", doc_id):
         return False
@@ -104,7 +106,7 @@ def scan(doc_id: int, text: str | None = None, earlier: bool = False) -> bool:
         text = search.extract_text(d)
     if len((text or "").strip()) < 40 or not (LOOKS_LIKE.search(text) or LOOKS_LIKE.search(d["filename"])):
         return False
-    if not ai.available():
+    if not ai.available() or (auto and not ai.automatic_ok("Checking payslips and statements")):
         return False
     client = db.one("SELECT * FROM clients WHERE id=?", m["client_id"]) or {}
     try:
@@ -134,7 +136,7 @@ def backfill(mid: int, limit: int = 25) -> int:
         if n >= limit:
             break
         if ENGLISH_DOC.search(d["filename"]):
-            scan(d["id"], earlier=True)
+            scan(d["id"], earlier=True, auto=False)     # part of writing a case summary, which the budget already allowed
             n += 1
     return n
 

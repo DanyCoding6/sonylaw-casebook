@@ -202,6 +202,11 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
 CSP_WORD = ("default-src 'self'; script-src 'self' 'unsafe-inline' https://appsforoffice.microsoft.com; "
             "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'")
 CHANGES = {"POST", "PUT", "PATCH", "DELETE"}
+# requests where a person asks the AI for something: when the firm's monthly AI budget is used up they still run,
+# and the page says so in one line (automatic AI jobs are the ones that wait)
+AI_PATHS = re.compile(r"^/api/(matters/\d+/(ai|email-ai|case-summary|time-estimate|period-work|agent-jobs|reviews)"
+                      r"|agent-jobs/\d+/(approve|answer|budget|resume)|reviews/\d+/(fill|columns|documents|ask)"
+                      r"|ask(/\d+/decide)?|documents/\d+/find-dates|voice/fill|intake|forms/official|forms/\d+/(latest|rework)|meetings(/upload|/\d+/finish)?)$")
 
 
 @app.middleware("http")
@@ -218,6 +223,8 @@ async def security_headers(request: Request, call_next):
             return JSONResponse({"detail": "That request didn't come from Vellum, so it was refused."}, 403)
     resp = await call_next(request)
     h = resp.headers
+    if request.method == "POST" and resp.status_code < 400 and AI_PATHS.match(path) and ai.budget_used_up():
+        h["X-AI-Budget"] = "used-up"
     h["X-Frame-Options"] = "SAMEORIGIN"
     h["X-Content-Type-Options"] = "nosniff"
     h["Referrer-Policy"] = "no-referrer"
@@ -554,7 +561,7 @@ def backup_status(u=Depends(admin)):
         import time as _t
         age = round((_t.time() - os.path.getmtime(os.path.join(backup.backup_dir(), last))) / 3600, 1)
     return {"last": last, "last_age_hours": age, "folder": os.path.abspath(backup.backup_dir()),
-            "ocr": ocr.available(), "ai": ai.available(), "voice": voice.available(), "ai_spend": ai.spend(), **_update_info()}
+            "ocr": ocr.available(), "ai": ai.available(), "voice": voice.available(), "ai_spend": ai.budget(), **_update_info()}
 
 
 def _config() -> dict:
@@ -1140,7 +1147,7 @@ def write_off_bill(iid: int, body: dict, u=Depends(user)):
 
 # ---------- firm settings & letter templates ----------
 
-SETTING_KEYS = ("firm_name", "firm_address", "firm_sra", "firm_vat", "firm_bank", "hourly_rate", "invoice_start", "phone_url", "bookings_ics_url", "oanda_api_key", "retention_years", "address_api_key", "idle_minutes", "payment_approval_over", "firm_phone", "firm_email", "bills_need_approval", "finder_roots")
+SETTING_KEYS = ("firm_name", "firm_address", "firm_sra", "firm_vat", "firm_bank", "hourly_rate", "invoice_start", "phone_url", "bookings_ics_url", "oanda_api_key", "retention_years", "address_api_key", "idle_minutes", "payment_approval_over", "firm_phone", "firm_email", "bills_need_approval", "finder_roots", "ai_budget_gbp")
 
 
 @app.get("/api/admin/settings")
@@ -1158,6 +1165,14 @@ def save_settings(body: dict, u=Depends(admin)):
                     v = "https://" + v
                 if not v.startswith("https://"):
                     raise HTTPException(400, "The phone address must start with https://")
+            if k == "ai_budget_gbp":
+                try:
+                    v = round(float(str(v).replace("£", "").replace(",", "").strip() or 0), 2)
+                except ValueError:
+                    v = -1
+                if not 0 <= v <= 100_000:
+                    raise HTTPException(400, "The monthly AI budget must be an amount in pounds, such as 150 (or 0 for no budget).")
+                v = f"{v:g}"
             db.run("INSERT INTO settings(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", k, str(v))
     db.audit(u["username"], "settings_changed")
     return {"ok": True}
@@ -1289,6 +1304,12 @@ def make_letter(mid: int, body: LetterIn, u=Depends(user)):
     search.index_document(doc["id"])
     db.audit(u["username"], "letter_created", mid, name)
     return doc
+
+
+@app.get("/api/session")
+def session_state(request: Request):
+    """Whether this browser has a session, asked before /api/me so the sign-in page loads without a 401 in the console."""
+    return {"signed_in": bool(SESSIONS.get(request.cookies.get("cb_session") or ""))}
 
 
 @app.get("/api/me")
@@ -3716,9 +3737,10 @@ def run_ai(mid: int, body: AIReq, u=Depends(user)):
         extra = (extra.strip() or EVIDENCE_COLUMNS)
     if task in ("matter_summary", "cover_letter", "complaint_response", "chronology"):
         extra = _matter_record(mid) + ("\n\n" + extra if extra else "")
-    if task == "matter_summary" or (task in ("chronology", "evidence_table") and not docs):
-        docs = [d for d in db.rows("SELECT * FROM documents WHERE matter_id=? ORDER BY uploaded_at", mid)
-                if not voice.is_audio(d["filename"], d["mime"])][-60:]
+    whole_file = task == "matter_summary" or (task in ("chronology", "evidence_table") and not docs)
+    if whole_file:      # the file's own documents (not deleted ones, nor the AI's own drafts), kept to the case summary's size
+        docs = [d for d in db.rows("SELECT * FROM documents WHERE matter_id=? AND deleted_at IS NULL ORDER BY uploaded_at", mid)
+                if not voice.is_audio(d["filename"], d["mime"]) and not ai.ai_made(d.get("uploaded_by"))][-60:]
     if task == "research":
         task = ("Research the country information questions below using the search tool, preferring "
                 "Home Office CPIN/country policy notes, UK country guidance (CG) cases, UNHCR, EUAA and "
@@ -3730,7 +3752,8 @@ def run_ai(mid: int, body: AIReq, u=Depends(user)):
         house += playbook.example_excerpts({"cover_letter": "Letter to", "email": "Email", "complaint_response": "Letter to client"}
                                            .get(body.task, ""))
         res = ai.run(task, [_doc_payload(d) for d in docs], client, extra,
-                     research=body.research or body.task == "research", house=house, area=m["area"])
+                     research=body.research or body.task == "research", house=house, area=m["area"],
+                     budget=casesummary.TEXT_BUDGET if whole_file else 0)
     except RuntimeError as e:
         raise HTTPException(400, str(e))
     title = TASK_TITLES.get(body.task, "AI") + (": " + ", ".join(d["filename"] for d in docs) if docs else "")
@@ -3908,7 +3931,7 @@ def find_dates(did: int, u=Depends(user)):
     if not ai.available():
         raise HTTPException(400, "AI is switched off: add the Claude key in Settings.")
     db.run("UPDATE documents SET dates_checked=0 WHERE id=?", did)
-    added = deadlines.scan(did)
+    added = deadlines.scan(did, auto=False)
     return {"added": len(added)}
 
 
@@ -3970,8 +3993,8 @@ def time_estimate(mid: int, body: TimeEstimateIn, u=Depends(user)):
                      f'{ai.redact((n["body"] or "")[:800], client)}\n</item>')
     if not items:
         return {"items": [], "rate": user_rate(u["name"]) / 100, "cost_gbp": 0}
-    msg = anthropic.Anthropic().messages.create(
-        model=ai.STANDARD_MODEL, max_tokens=16000,
+    msg = anthropic.Anthropic().messages.create(      # estimating minutes: the fast model does this as well, at a twentieth of the price
+        model=ai.FAST_MODEL, max_tokens=16000,
         output_config={"effort": "medium", "format": {"type": "json_schema", "schema": TIME_SCHEMA}},
         messages=[{"role": "user", "content": TIME_PROMPT.format(area=m["area"]) + "\n\n" + "\n".join(lines)}])
     if msg.stop_reason == "refusal":
@@ -3985,7 +4008,7 @@ def time_estimate(mid: int, body: TimeEstimateIn, u=Depends(user)):
         mins = max(1, int(e["minutes"]))
         out.append({**it, "minutes": mins, "units": max(1, math.ceil(mins / 6)), "description": ai.restore(e["description"], client)[:200]})
     db.audit(u["username"], "ai_request", mid, f"time estimate for {len(out)} items")
-    return {"items": out, "rate": user_rate(u["name"]) / 100, "cost_gbp": ai.cost_gbp(ai.STANDARD_MODEL, msg.usage)}
+    return {"items": out, "rate": user_rate(u["name"]) / 100, "cost_gbp": ai.cost_gbp(ai.FAST_MODEL, msg.usage)}
 
 
 class TimeRows(BaseModel):
@@ -4100,8 +4123,8 @@ def period_work(mid: int, body: PeriodIn, u=Depends(user)):
                 lines.append(f'<item ref="{it["key"]}" date="{it["date"]}" name="File note: {ai.redact(n.get("title") or "", client)}" '
                              f'words="{len((n.get("body") or "").split())}">\n{ai.redact((n.get("body") or "")[:800], client)}\n</item>')
         try:
-            msg = anthropic.Anthropic().messages.create(
-                model=ai.STANDARD_MODEL, max_tokens=16000,
+            msg = anthropic.Anthropic().messages.create(      # estimating minutes: the fast model
+                model=ai.FAST_MODEL, max_tokens=16000,
                 output_config={"effort": "medium", "format": {"type": "json_schema", "schema": TIME_SCHEMA}},
                 messages=[{"role": "user", "content": TIME_PROMPT.format(area=m["area"]) + PERIOD_STYLE + "\n\n" + "\n".join(lines)}])
             est = {e["ref"]: e for e in _json.loads("".join(b.text for b in msg.content if getattr(b, "type", "") == "text")).get("items", [])}
@@ -4110,7 +4133,7 @@ def period_work(mid: int, body: PeriodIn, u=Depends(user)):
                 if e:
                     it["units"] = max(1, math.ceil(max(1, int(e["minutes"])) / 6))
                     it["description"] = ai.restore(e["description"], client)[:200]
-            cost = ai.cost_gbp(ai.STANDARD_MODEL, msg.usage)
+            cost = ai.cost_gbp(ai.FAST_MODEL, msg.usage)
             db.audit(u["username"], "ai_request", mid, f"bill for {start} to {end}: {len(found)} items")
         except Exception as e:
             guessed = True                     # the person still gets the list, with fair defaults to adjust

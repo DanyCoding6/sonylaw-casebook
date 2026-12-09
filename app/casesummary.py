@@ -13,8 +13,14 @@ trigger a new summary unless five or more arrive (three on a file taken over); t
 documents have come in since, with a button to update it.
 
 The client's details are hidden from the AI as for every other AI task. A solicitor checks it before relying on it.
+
+Keeping the cost down: an automatic update (not the first summary, and not one a person asked for) goes as a batch,
+which costs half and comes back within the day (usually well within the hour); a person can still press Update now.
+Automatic summaries wait while the firm's monthly AI budget is used up. A document whose words are exactly the same
+as another one on the file is listed but not sent twice.
 """
 import datetime
+import hashlib
 import json
 import os
 import threading
@@ -27,6 +33,7 @@ DELAY = 75                      # seconds after the last document is read
 REFRESH_AFTER = 5               # new documents that bring the summary up to date by itself
 REFRESH_AFTER_TAKEOVER = 3
 TEXT_BUDGET = 600_000           # characters of document text sent in one go (about 150,000 tokens)
+BATCH_CHECK = 60                # seconds between checks on automatic updates sent as a batch
 matter_record = None            # set by main: everything known about the matter apart from its documents
 
 _pending: dict[int, float] = {}
@@ -195,10 +202,15 @@ def init():
             c.execute("ALTER TABLE matters ADD COLUMN taken_over INTEGER")
         if "apply_on" not in cols:      # the date the next application is planned to go in, if not straight away
             c.execute("ALTER TABLE matters ADD COLUMN apply_on TEXT")
+        # an automatic update sent as a batch (half price, back within the day): its id, and what it was sent with
+        scols = [r[1] for r in c.execute("PRAGMA table_info(case_summaries)")]
+        for col in ("batch_id", "batch_meta"):
+            if col not in scols:
+                c.execute(f"ALTER TABLE case_summaries ADD COLUMN {col} TEXT")
         # summaries run by themselves only for matters opened from today; older ones have a button
         c.execute("INSERT OR IGNORE INTO settings(key, value) VALUES ('case_summary_since', ?)", (_now(),))
         c.execute("UPDATE case_summaries SET status='failed', error='Vellum restarted while this was being written. Try again.' "
-                  "WHERE status='working'")
+                  "WHERE status='working' AND batch_id IS NULL")     # a batch carries on: it is collected after the restart
     if not os.environ.get("CASEBOOK_NO_AUTOSUMMARY"):
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -240,7 +252,8 @@ def latest(mid: int) -> dict | None:
     if s["status"] != "done":
         last_done = db.one("SELECT * FROM case_summaries WHERE matter_id=? AND status='done' ORDER BY id DESC LIMIT 1", mid)
         if last_done:
-            last_done["now"] = {"status": s["status"], "error": s["error"], "id": s["id"], "started_by": s["started_by"]}
+            last_done["now"] = {"status": s["status"], "error": s["error"], "id": s["id"], "started_by": s["started_by"],
+                                "queued": bool(s.get("batch_id")) and s["status"] == "working"}
             s = last_done
     s["data"] = json.loads(s["data"]) if s.get("data") else None
     s["new_docs"] = len([d for d in _docs(mid) if d["id"] > (s["last_doc_id"] or 0)]) if s["status"] == "done" else 0
@@ -272,9 +285,25 @@ def document_arrived(doc_id: int):
         return
     if s and s["status"] == "failed" and not s.get("data"):
         return
-    if s and s["status"] == "done" and s["new_docs"] < (REFRESH_AFTER_TAKEOVER if m.get("taken_over") == 1 else REFRESH_AFTER):
+    if s and s["status"] == "done" and s["new_docs"] < _refresh_after(m):
         return
     schedule(m["id"])
+
+
+def _refresh_after(m: dict) -> int:
+    return REFRESH_AFTER_TAKEOVER if m.get("taken_over") == 1 else REFRESH_AFTER
+
+
+def _wanted(m: dict) -> bool:
+    """Is an automatic summary worth writing now? Yes if there is none yet, or enough new documents have come in since
+    the last one. (Documents that arrive while one is being written are counted towards the next update, not sent
+    straight back for a whole new reading of the file.)"""
+    s = latest(m["id"])
+    if not s:
+        return True
+    if s["status"] != "done":
+        return False
+    return s["new_docs"] >= _refresh_after(m)
 
 
 def schedule(mid: int, delay: float = DELAY):
@@ -291,10 +320,17 @@ def _busy(mid: int) -> bool:
 
 
 def _worker():
+    checked = 0.0
     while True:
         time.sleep(10)
         try:
             now = time.time()
+            if now - checked >= BATCH_CHECK:
+                checked = now
+                try:
+                    collect_batches()
+                except Exception:
+                    traceback.print_exc()
             with _plock:
                 due = [mid for mid, t in _pending.items() if t <= now]
             for mid in due:
@@ -303,11 +339,23 @@ def _worker():
                     continue
                 with _plock:
                     _pending.pop(mid, None)
-                m = db.one("SELECT * FROM matters WHERE id=?", mid)
-                if automatic(m):
-                    start(mid, "auto", "Vellum")
+                auto_start(mid)
         except Exception:
             traceback.print_exc()
+
+
+def auto_start(mid: int) -> int | None:
+    """Start an automatic summary if the matter still needs one and the monthly AI budget allows."""
+    m = db.one("SELECT * FROM matters WHERE id=?", mid)
+    if not automatic(m) or not _wanted(m) or not ai.automatic_ok("Case summary"):
+        return None
+    return start(mid, "auto", "Vellum")
+
+
+def _batch_ok(trigger: str, mid: int) -> bool:
+    """An automatic update of a summary that already exists can wait for the half-price batch queue."""
+    return trigger == "auto" and db.setting("case_summary_batch", "1") == "1" \
+        and bool(db.one("SELECT 1 FROM case_summaries WHERE matter_id=? AND status='done'", mid))
 
 
 def start(mid: int, trigger: str, who: str, wait: bool = False) -> int:
@@ -315,15 +363,23 @@ def start(mid: int, trigger: str, who: str, wait: bool = False) -> int:
         raise RuntimeError("AI is switched off: no ANTHROPIC_API_KEY set on the server.")
     if not _docs(mid):
         raise ValueError("Add some documents first: the summary is written from the file.")
-    w = db.one("SELECT id FROM case_summaries WHERE matter_id=? AND status='working'", mid)
-    if w:
+    w = db.one("SELECT id, batch_id FROM case_summaries WHERE matter_id=? AND status='working'", mid)
+    if w and not (w["batch_id"] and trigger != "auto"):
         return w["id"]
-    sid = db.run("INSERT INTO case_summaries(matter_id, status, trigger, started_by, created_at) VALUES (?,?,?,?,?)",
-                 mid, "working", trigger, who, _now())
-    if wait:
-        _run(sid, mid)
+    if w:
+        # an automatic update is waiting in the batch queue, and a person wants it now: write it straight away instead
+        _cancel_batch(w["batch_id"])
+        db.run("UPDATE case_summaries SET batch_id=NULL, batch_meta=NULL, trigger=?, started_by=?, created_at=? WHERE id=?",
+               trigger, who, _now(), w["id"])
+        sid = w["id"]
     else:
-        threading.Thread(target=_run, args=(sid, mid), daemon=True).start()
+        sid = db.run("INSERT INTO case_summaries(matter_id, status, trigger, started_by, created_at) VALUES (?,?,?,?,?)",
+                     mid, "working", trigger, who, _now())
+    batch = _batch_ok(trigger, mid)
+    if wait:
+        _run(sid, mid, batch)
+    else:
+        threading.Thread(target=_run, args=(sid, mid, batch), daemon=True).start()
     return sid
 
 
@@ -332,9 +388,11 @@ def start(mid: int, trigger: str, who: str, wait: bool = False) -> int:
 def _payloads(docs: list[dict], budget: int = TEXT_BUDGET) -> tuple[list[dict], list[str]]:
     from . import crypto
     texts, out, notes, scans = {}, [], [], 0
+    seen: dict[str, str] = {}      # the same words (or the same scan) filed twice, e.g. one attachment on several emails
     for d in docs:
         texts[d["id"]] = search.extract_text(d) or ""
-    total = sum(len(t) for t in texts.values())
+    key = lambda t: hashlib.sha256(" ".join(t.split()).encode()).hexdigest()
+    total = sum(len(t) for t in {key(t): t for t in texts.values()}.values())
     cap = None
     if total > budget:   # share the budget out, so one huge bundle doesn't crowd out the letters
         cap = max(6000, budget // max(1, len(docs)))
@@ -342,6 +400,11 @@ def _payloads(docs: list[dict], budget: int = TEXT_BUDGET) -> tuple[list[dict], 
         t = texts[d["id"]]
         label = f"{d['filename']} (added {str(d.get('uploaded_at') or '')[:10]})"
         if len(t.strip()) >= 40:
+            k = key(t)
+            if k in seen:
+                out.append({"filename": label, "text": f"(Word for word the same as {seen[k]}, given above.)"})
+                continue
+            seen[k] = label
             if cap and len(t) > cap:
                 t = t[:cap] + "\n[... the rest of this long document was not read for the summary]"
                 notes.append(d["filename"])
@@ -352,6 +415,11 @@ def _payloads(docs: list[dict], budget: int = TEXT_BUDGET) -> tuple[list[dict], 
         if scans < 8 and (d.get("size") or 0) < (6_000_000 if low.endswith(".pdf") else 25_000_000) and (low.endswith(".pdf") or picture):
             try:
                 data = crypto.load(d.get("ocr_name") or d["stored_name"])
+                k = hashlib.sha256(data).hexdigest()
+                if k in seen:
+                    out.append({"filename": label, "text": f"(The same file as {seen[k]}, given above.)"})
+                    continue
+                seen[k] = label
                 out.append({"filename": label, "pdf": data} if low.endswith(".pdf") else {"filename": label, "image": (data, mime)})
                 scans += 1
                 continue
@@ -371,18 +439,26 @@ def _restore(x, client):
     return x
 
 
-def _run(sid: int, mid: int):
+def _run(sid: int, mid: int, batch: bool = False):
     with _run_lock:
-        try:
-            _write(sid, mid)
-        except Exception as e:
-            if not isinstance(e, (RuntimeError, ValueError)):
-                traceback.print_exc()
-            msg = str(e) if isinstance(e, (RuntimeError, ValueError)) else problems.background("Case summary", e)
-            db.run("UPDATE case_summaries SET status='failed', error=?, finished_at=? WHERE id=?", msg[:400], _now(), sid)
+        _guarded(sid, lambda: _write(sid, mid, batch))
 
 
-def _write(sid: int, mid: int):
+def _guarded(sid: int, job):
+    """Run one piece of summary work; if it fails, the summary says why (in plain words)."""
+    try:
+        s = db.one("SELECT status FROM case_summaries WHERE id=?", sid)
+        if s and s["status"] != "working":
+            return                  # already finished (an update was collected while this waited its turn)
+        job()
+    except Exception as e:
+        if not isinstance(e, (RuntimeError, ValueError)):
+            traceback.print_exc()
+        msg = str(e) if isinstance(e, (RuntimeError, ValueError)) else problems.background("Case summary", e)
+        db.run("UPDATE case_summaries SET status='failed', error=?, finished_at=?, batch_id=NULL WHERE id=?", msg[:400], _now(), sid)
+
+
+def _write(sid: int, mid: int, batch: bool = False):
     from . import benefits, lawupdates, playbook, workflows
     m = db.one("SELECT * FROM matters WHERE id=?", mid)
     client = db.one("SELECT * FROM clients WHERE id=?", m["client_id"]) or {}
@@ -419,20 +495,82 @@ def _write(sid: int, mid: int):
         later = bool(m.get("apply_on")) and datetime.date.fromisoformat(m["apply_on"][:10]) > datetime.date.today() + datetime.timedelta(days=14)
     except ValueError:
         pass
-    msg, searches = _call(model, system, content, later)
+    meta = {"docs": len(docs), "last_doc_id": max(d["id"] for d in docs), "cut": cut}
+    if batch and not later:
+        try:
+            _send_batch(sid, model, system, content, meta)
+            return
+        except Exception:
+            traceback.print_exc()   # the batch queue couldn't take it: write it the ordinary way
+    msg, cost = _call(model, system, content, later)
+    _finish(sid, m, client, meta, msg, cost)
+
+
+def _finish(sid: int, m: dict, client: dict, meta: dict, msg, cost: float):
+    """The AI's answer: check it came back whole, put the client's details back, add the key dates, save it."""
     if msg.stop_reason == "refusal":
         raise RuntimeError("The AI declined to summarise this file. Please review it by hand.")
     if msg.stop_reason == "max_tokens":
         raise RuntimeError("The file was too long to summarise in one go. Try again, or ask for a summary of part of it.")
     data = json.loads("".join(b.text for b in msg.content if getattr(b, "type", "") == "text"))
     data = _restore(data, client)
-    data["not_fully_read"] = cut
+    data["not_fully_read"] = meta["cut"]
     tasks = _key_dates(m, data, sid)
-    cost = ai.cost_gbp(model, msg.usage, searches)
     db.run("""UPDATE case_summaries SET status='done', finished_at=?, docs_count=?, last_doc_id=?, data=?, cost_gbp=?, model=?,
-              tasks_added=?, error=NULL WHERE id=?""", _now(), len(docs), max(d["id"] for d in docs), json.dumps(data),
-           cost, msg.model, tasks, sid)
-    db.audit("Vellum", "case_summary_written", mid, f"{len(docs)} documents, {tasks} dates added (£{cost:.2f})")
+              tasks_added=?, error=NULL, batch_id=NULL, batch_meta=NULL WHERE id=?""", _now(), meta["docs"], meta["last_doc_id"],
+           json.dumps(data), cost, msg.model, tasks, sid)
+    db.audit("Vellum", "case_summary_written", m["id"], f"{meta['docs']} documents, {tasks} dates added (£{cost:.2f})")
+
+
+# ---------- automatic updates sent as a batch (half the cost; back within the day) ----------
+
+def _send_batch(sid: int, model: str, system: str, content: list, meta: dict):
+    import anthropic
+    params = dict(model=model, max_tokens=32000, system=system, thinking={"type": "adaptive"},
+                  output_config={"effort": "high", "format": {"type": "json_schema", "schema": SCHEMA}},
+                  messages=[{"role": "user", "content": content}])
+    b = anthropic.Anthropic().messages.batches.create(requests=[{"custom_id": f"summary-{sid}", "params": params}])
+    db.run("UPDATE case_summaries SET batch_id=?, batch_meta=? WHERE id=?", b.id, json.dumps(meta), sid)
+
+
+def _cancel_batch(batch_id: str):
+    try:
+        import anthropic
+        anthropic.Anthropic().messages.batches.cancel(batch_id)
+    except Exception:
+        pass                        # it may have finished already; the result is simply not used
+
+
+def collect_batches():
+    """Pick up automatic updates whose batch has come back. One that failed, ran out of time or was declined is
+    written the ordinary way instead (only that way can a declined request be passed to the back-up model)."""
+    rows = db.rows("SELECT * FROM case_summaries WHERE status='working' AND batch_id IS NOT NULL")
+    if not rows or not ai.available():
+        return
+    import anthropic
+    client = anthropic.Anthropic()
+    for s in rows:
+        try:
+            b = client.messages.batches.retrieve(s["batch_id"])
+            if b.processing_status != "ended":
+                continue
+            res = next((r for r in client.messages.batches.results(s["batch_id"]) if r.custom_id == f"summary-{s['id']}"), None)
+        except Exception:
+            traceback.print_exc()   # the batch service didn't answer: look again next time
+            continue
+        msg = res.result.message if res is not None and getattr(res.result, "type", "") == "succeeded" else None
+        cost = ai.cost_gbp(msg.model or ai.MODEL, msg.usage, batch=True) if msg is not None else 0.0
+        with _run_lock:
+            now = db.one("SELECT batch_id FROM case_summaries WHERE id=? AND status='working'", s["id"])
+            if not now or now["batch_id"] != s["batch_id"]:
+                continue            # a person asked for it in the meantime and it was written straight away
+            if msg is None or msg.stop_reason == "refusal":
+                db.run("UPDATE case_summaries SET batch_id=NULL, batch_meta=NULL WHERE id=?", s["id"])
+                _guarded(s["id"], lambda: _write(s["id"], s["matter_id"]))
+                continue
+            m = db.one("SELECT * FROM matters WHERE id=?", s["matter_id"])
+            client_row = db.one("SELECT * FROM clients WHERE id=?", m["client_id"]) or {}
+            _guarded(s["id"], lambda: _finish(s["id"], m, client_row, json.loads(s["batch_meta"]), msg, cost))
 
 
 def _earlier(m: dict) -> str:
@@ -469,14 +607,18 @@ LOOKUP_NOTE = ("\n\nThe application is planned for later. Use web_search on GOV.
 
 def _call(model: str, system: str, content: list, later: bool, schema: dict | None = None, note: str | None = None):
     """One request; when the application is planned for later, with GOV.UK search so changes coming in before then
-    can be read. Falls back to no search if the search can't be used."""
+    can be read. Falls back to no search if the search can't be used. Returns the answer and what it cost in pounds
+    (every request counted, including the ones that carry on after a pause)."""
     import anthropic
     client = anthropic.Anthropic()
     kwargs = dict(model=model, max_tokens=32000, system=system, thinking={"type": "adaptive"},
                   output_config={"effort": "high", "format": {"type": "json_schema", "schema": schema or SCHEMA}}, **ai._extra(model))
+    cost = 0.0
     if later:
         try:
-            msgs = [{"role": "user", "content": content[:-1] + [{"type": "text", "text": content[-1]["text"] + (LOOKUP_NOTE if note is None else note)}]}]
+            # the file is marked for the cache: each search and each carry-on after a pause re-reads it at a twentieth of the price
+            last = {"type": "text", "text": content[-1]["text"] + (LOOKUP_NOTE if note is None else note), "cache_control": {"type": "ephemeral"}}
+            msgs = [{"role": "user", "content": content[:-1] + [last]}]
             tools = [{"type": "web_search_20260318", "name": "web_search", "max_uses": 6,
                       "allowed_domains": ["gov.uk", "legislation.gov.uk"]}]
             container = None
@@ -484,20 +626,20 @@ def _call(model: str, system: str, content: list, later: bool, schema: dict | No
                 extra = {"container": container} if container else {}
                 with client.beta.messages.stream(messages=msgs, tools=tools, **kwargs, **extra) as stream:
                     msg = stream.get_final_message()
+                cost += ai.cost_gbp(model, msg.usage, getattr(getattr(msg.usage, "server_tool_use", None), "web_search_requests", 0) or 0)
                 if getattr(msg, "container", None):
                     container = msg.container.id
                 if msg.stop_reason != "pause_turn":
                     break
                 msgs.append({"role": "assistant", "content": msg.content})
-            u = msg.usage
-            return msg, getattr(getattr(u, "server_tool_use", None), "web_search_requests", 0) or 0
+            return msg, round(cost, 4)
         except anthropic.BadRequestError:
             traceback.print_exc()
             content = content[:-1] + [{"type": "text", "text": content[-1]["text"] + "\n\nYou can't look anything up: "
                                        "mark anything that may change before the application date [CHECK: rules in force on that date]."}]
     with client.beta.messages.stream(messages=[{"role": "user", "content": content}], **kwargs) as stream:
         msg = stream.get_final_message()
-    return msg, 0
+    return msg, round(cost + ai.cost_gbp(model, msg.usage), 4)
 
 
 def _key_dates(m: dict, data: dict, sid: int) -> int:
