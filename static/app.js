@@ -6,7 +6,7 @@ let FIRM = "";
 let ME = null;
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const money = (p) => "£" + (p / 100).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const money = (p) => (p < 0 ? "−£" : "£") + (Math.abs(p) / 100).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const ukDate = (d) => (d ? new Date(d + (d.length === 10 ? "T00:00" : "")).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : "");
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -1114,32 +1114,58 @@ async function viewCompliance() {
   $("#gund").onclick = () => addUndertaking(null);
 }
 
+let REPORT_RANGE = null;
+function reportPresets() {
+  const d = new Date(), y = d.getFullYear(), mo = d.getMonth();
+  const iso = (x) => new Date(x.getTime() - x.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  const q = Math.floor(mo / 3) * 3;
+  return [["This month", iso(new Date(y, mo, 1)), today()], ["Last month", iso(new Date(y, mo - 1, 1)), iso(new Date(y, mo, 0))],
+    ["This quarter", iso(new Date(y, q, 1)), today()], ["Last quarter", iso(new Date(y, q - 3, 1)), iso(new Date(y, q, 0))],
+    ["This year", iso(new Date(y, 0, 1)), today()], ["Last year", iso(new Date(y - 1, 0, 1)), iso(new Date(y - 1, 11, 31))]];
+}
 async function viewReports() {
-  const r = await api("/api/reports");
+  const P = reportPresets();
+  REPORT_RANGE = REPORT_RANGE || { start: P[4][1], end: P[4][2] };
+  const R = REPORT_RANGE;
+  let r;
+  try { r = await api(`/api/reports?start=${R.start}&end=${R.end}`); } catch (e) { return toast(e.message, true); }
   const hm = (m) => `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
   const sum = (a, k) => a.reduce((s, x) => s + (x[k] || 0), 0);
-  const tbl = (head, rows) => rows.length ? `<table><tr>${head.map((h) => `<th ${h.startsWith("#") ? 'class="num"' : ""}>${h.replace("#", "")}</th>`).join("")}</tr>${rows.join("")}</table>` : `<p class="muted" style="padding:14px 18px;margin:0">Nothing yet.</p>`;
-  const mlink = (x) => `<a href="#/matter/${x.matter_id}">${esc(x.client)}</a><div class="muted">${esc(x.ref)}</div>`;
-  app.innerHTML = `<div class="mhead"><div class="grow"><h1>Reports</h1><p class="sub">How the firm is doing this year. Only partners and admins see this page.</p></div></div>
-  <div class="stats"><div><span>Unbilled time (WIP)</span><b>${money(sum(r.wip_matters, "value"))}</b></div>
-    <div><span>Owed to us</span><b class="${sum(r.debtors, "unpaid") ? "owed" : ""}">${money(sum(r.debtors, "unpaid"))}</b></div>
-    <div><span>Billed this year</span><b>${money(sum(r.billed_people, "year"))}</b></div>
-    <div><span>Client money held</span><b>${money(sum(r.client_money, "held"))}</b></div>
-    <div><span>Matters opened this year</span><b>${sum(r.opened, "n")}</b></div></div>
+  const tbl = (head, rows) => rows.length ? `<table><tr>${head.map((h) => `<th ${h.startsWith("#") ? 'class="num"' : ""}>${h.replace("#", "")}</th>`).join("")}</tr>${rows.join("")}</table>` : `<p class="muted" style="padding:14px 18px;margin:0">Nothing in this period.</p>`;
+  const mlink = (x) => `<a href="#/matter/${x.matter_id}">${esc(x.client || "")}</a><div class="muted">${esc(x.ref || "")}</div>`;
+  const dl = (what) => `<a class="dl" href="/api/reports/export?what=${what}&start=${R.start}&end=${R.end}" download>Download (Excel)</a>`;
+  const label = P.find((p) => p[1] === R.start && p[2] === R.end);
+  const people = [...new Set([...r.time_people, ...r.wip_people, ...r.billed_people].map((p) => p.name))];
+  app.innerHTML = `<div class="mhead"><div class="grow"><h1>Reports</h1><p class="sub">${label ? label[0] : `${ukDate(R.start)} to ${ukDate(R.end)}`}. Unbilled time, money owed and client money are as at today. Only partners and admins see this page.</p></div></div>
+  <div class="daterange"><div class="seg">${P.map(([n, a, b]) => `<button data-a="${a}" data-b="${b}" class="${a === R.start && b === R.end ? "on" : ""}">${n}</button>`).join("")}</div>
+    <div><label class="small muted">From</label><input type="date" id="rs" value="${R.start}" max="${today()}"></div><div><label class="small muted">To</label><input type="date" id="re" value="${R.end}"></div></div>
+  <div class="stats"><div><span>Billed in the period (before VAT)</span><b>${money(r.vat.sales_net)}</b></div>
+    <div><span>VAT on bills in the period</span><b>${money(r.vat.vat)}</b></div>
+    <div><span>Paid to us in the period</span><b>${money(sum(r.payments, "amount_pence"))}</b></div>
+    <div><span>Owed to us now</span><b class="${sum(r.debtors, "unpaid") ? "owed" : ""}">${money(sum(r.debtors, "unpaid"))}</b></div>
+    <div><span>Unbilled time now</span><b>${money(sum(r.wip_matters, "value"))}</b></div>
+    <div><span>Client money held now</span><b>${money(sum(r.client_money, "held"))}</b></div></div>
+  <h2>Bills and credit notes ${dl("bills")}</h2><div class="card flush">${tbl(["Date", "Number", "Client", "#Fees", "#VAT", "#Disbursements", "#Total", "#Unpaid now"],
+    r.bills.map((b) => `<tr><td>${ukDate(b.issue_date)}</td><td>${esc(b.number)}${b.kind === "credit" ? ` <span class="pill">Credit note${b.credit_of_number ? " for " + esc(b.credit_of_number) : ""}</span>` : ""}</td><td>${mlink(b)}</td><td class="num">${money(b.net_pence)}</td><td class="num">${money(b.vat_pence)}</td><td class="num">${money(b.disb_pence)}</td><td class="num"><b>${money(b.total)}</b></td><td class="num ${b.unpaid > 0 ? "owed" : ""}">${b.kind === "credit" ? "" : b.unpaid > 0 ? money(b.unpaid) : b.written_off ? "Written off" : "Paid"}</td></tr>`))}</div>
   <div class="row" style="align-items:start">
-    <div><h2>Who owes us, by age</h2><div class="card flush">${tbl(["Band", "#Owed"], Object.entries(r.aged).map(([k, v]) => `<tr><td>${k} days</td><td class="num ${v && k !== "0-30" ? "owed" : ""}">${money(v)}</td></tr>`))}</div>
-      <div class="card flush">${tbl(["Client", "Bill", "#Days", "#Owed"], r.debtors.map((d) => `<tr><td>${mlink(d)}</td><td>${esc(d.number)}</td><td class="num">${d.days}</td><td class="num owed">${money(d.unpaid)}</td></tr>`))}</div></div>
-    <div><h2>Unbilled time by matter</h2><div class="card flush">${tbl(["Matter", "#Time", "#Value"], r.wip_matters.slice(0, 15).map((x) => `<tr><td>${mlink(x)}</td><td class="num">${hm(x.minutes)}</td><td class="num">${money(x.value)}</td></tr>`))}</div></div></div>
+    <div><h2>Payments received ${dl("payments")}</h2><div class="card flush">${tbl(["Date", "Client", "Bill", "#Amount"], r.payments.map((p) => `<tr><td>${ukDate(p.tx_date)}</td><td>${mlink(p)}</td><td>${esc(p.bill || "")}${p.kind === "transfer_in" ? `<div class="muted small">from client account</div>` : ""}</td><td class="num">${money(p.amount_pence)}</td></tr>`))}</div></div>
+    <div><h2>Who owes us, by age ${dl("debtors")}</h2><div class="card flush">${tbl(["Band", "#Owed"], Object.entries(r.aged).map(([k, v]) => `<tr><td>${k} days</td><td class="num ${v && k !== "0-30" ? "owed" : ""}">${money(v)}</td></tr>`))}</div>
+      <div class="card flush">${tbl(["Client", "Bill", "#Days", "#Owed"], r.debtors.map((d) => `<tr><td>${mlink(d)}</td><td>${esc(d.number)}</td><td class="num">${d.days}</td><td class="num owed">${money(d.unpaid)}</td></tr>`))}</div></div></div>
   <div class="row" style="align-items:start">
-    <div><h2>People</h2><div class="card flush">${tbl(["Person", "#Time this month", "#Time this year", "#Unbilled", "#Billed this year"],
-      [...new Set([...r.time_people, ...r.wip_people, ...r.billed_people].map((p) => p.name))].map((n) => {
-        const t = r.time_people.find((p) => p.name === n) || {}, w = r.wip_people.find((p) => p.name === n) || {}, b = r.billed_people.find((p) => p.name === n) || {};
-        return `<tr><td>${esc(n)}</td><td class="num">${hm(t.month || 0)}</td><td class="num">${hm(t.year || 0)}</td><td class="num">${money(w.value || 0)}</td><td class="num">${money(b.year || 0)}</td></tr>`; }))}</div></div>
-    <div><h2>Client money held</h2><div class="card flush">${tbl(["Client", "#Held"], r.client_money.map((x) => `<tr><td>${mlink(x)}</td><td class="num">${money(x.held)}</td></tr>`))}</div></div></div>
+    <div><h2>People ${dl("time")}</h2><div class="card flush">${tbl(["Person", "#Time recorded", "#Billed (before VAT)", "#Unbilled now"],
+      people.map((n) => { const t = r.time_people.find((p) => p.name === n) || {}, w = r.wip_people.find((p) => p.name === n) || {}, b = r.billed_people.find((p) => p.name === n) || {};
+        return `<tr><td>${esc(n)}</td><td class="num">${hm(t.minutes || 0)}</td><td class="num">${money(b.billed || 0)}</td><td class="num">${money(w.value || 0)}</td></tr>`; }))}</div></div>
+    <div><h2>Unbilled time by matter ${dl("wip")}</h2><div class="card flush">${tbl(["Matter", "#Time", "#Value"], r.wip_matters.slice(0, 15).map((x) => `<tr><td>${mlink(x)}</td><td class="num">${hm(x.minutes)}</td><td class="num">${money(x.value)}</td></tr>`))}</div></div></div>
   <div class="row" style="align-items:start">
-    <div><h2>New matters this year</h2><div class="card flush">${tbl(["Type", "#Opened", "#Still open"], r.opened.map((x) => `<tr><td>${areaPill(x.area)} ${esc(x.type)}</td><td class="num">${x.n}</td><td class="num">${x.open}</td></tr>`))}</div></div>
+    <div><h2>Client money held ${dl("client_money")}</h2><div class="card flush">${tbl(["Client", "#Held"], r.client_money.map((x) => `<tr><td>${mlink(x)}</td><td class="num">${money(x.held)}</td></tr>`))}</div></div>
+    <div><h2>Written off ${dl("writeoffs")}</h2><div class="card flush">${tbl(["Date", "Client", "Bill", "#Amount"], r.writeoffs.map((w) => `<tr><td>${ukDate(w.on_date)}</td><td>${mlink(w)}</td><td>${esc(w.bill)}<div class="muted small">${esc(w.reason)}</div></td><td class="num">${money(w.amount_pence)}</td></tr>`))}</div></div></div>
+  <div class="row" style="align-items:start">
+    <div><h2>New matters</h2><div class="card flush">${tbl(["Type", "#Opened", "#Still open"], r.opened.map((x) => `<tr><td>${areaPill(x.area)} ${esc(x.type)}</td><td class="num">${x.n}</td><td class="num">${x.open}</td></tr>`))}</div></div>
     <div><h2>How clients found us</h2><div class="card flush">${tbl(["Source", "#Matters"], r.referrers.map((x) => `<tr><td>${esc(x.referrer)}</td><td class="num">${x.n}</td></tr>`))}</div></div></div>
   <h2>Conflict checks</h2><div class="card flush">${tbl(["When", "Names checked", "Result", "By"], r.conflicts.map((c) => `<tr><td class="muted">${esc((c.checked_at || "").slice(0, 16))}</td><td>${esc(c.names)}</td><td class="${c.hits ? "owed" : "paid"}">${esc(c.result || (c.hits ? c.hits + " found" : "Clear"))}</td><td class="muted">${esc(c.checked_by || "")}</td></tr>`))}</div>`;
+  app.querySelectorAll(".daterange [data-a]").forEach((b) => (b.onclick = () => { REPORT_RANGE = { start: b.dataset.a, end: b.dataset.b }; viewReports(); }));
+  const pick = () => { const a = $("#rs").value, b = $("#re").value; if (a && b && a <= b) { REPORT_RANGE = { start: a, end: b }; viewReports(); } };
+  $("#rs").onchange = pick; $("#re").onchange = pick;
 }
 
 // ---------- speak to fill ----------
@@ -2129,7 +2155,7 @@ function ledgerTable(list, showBank, empty) {
     : `<p class="muted" style="padding:16px 20px;margin:0">${empty}</p>`;
 }
 function tabAccounts(el, m) {
-  const unpaidBills = m.invoices.filter((i) => i.unpaid > 0);
+  const unpaidBills = m.invoices.filter((i) => i.unpaid > 0 && i.status === "issued" && i.kind !== "credit");
   const clientTx = m.transactions.filter((t) => t.account === "client"), officeTx = m.transactions.filter((t) => t.account === "office");
   const unbilled = m.time.filter((t) => !t.invoice_id);
   const reqTotal = (m.funds_requests || []).reduce((a, r) => a + r.amount_pence, 0);
@@ -2147,7 +2173,8 @@ function tabAccounts(el, m) {
       <div><label>Date</label><input name="tx_date" type="date" value="${today()}" max="${today()}" required></div>
       ${k === "client_to_client" ? "" : methodSel}${bankSel(kind)}
       <div><label>Txn no. / reference</label><input name="reference" placeholder="e.g. bank ref, receipt no."></div></div>
-      ${["transfer", "office_receipt"].includes(k) ? `<div class="row"><div><label>Which bill?</label><select name="invoice_id" ${k === "transfer" ? "required" : ""}><option value="">${k === "transfer" ? "Choose the bill…" : "Not for a particular bill"}</option>${unpaidBills.map((i) => `<option value="${i.id}">Bill ${esc(i.number)}: ${money(i.unpaid)} unpaid</option>`).join("")}</select></div></div>` : ""}
+      ${["transfer", "office_receipt"].includes(k) ? `<div class="row"><div><label>Which bill?</label><select name="invoice_id" required><option value="">Choose the bill…</option>${unpaidBills.map((i) => `<option value="${i.id}" ${k === "transfer" && !i.sent_at ? "disabled" : ""}>Bill ${esc(i.number)}: ${money(i.unpaid)} unpaid${k === "transfer" && !i.sent_at ? " (not sent to the client yet)" : ""}</option>`).join("")}</select>
+        ${!unpaidBills.length ? `<p class="small muted">No unpaid bills. Money for work not yet billed is client money: record it in Client funds.</p>` : k === "transfer" && unpaidBills.some((i) => !i.sent_at) ? `<p class="small muted">Client money can pay a bill only once the bill has been given to the client. Mark a bill as sent from its ⋯ menu.</p>` : ""}</div></div>` : ""}
       ${k === "client_to_client" ? `<div class="row"><div><label>Move to which matter?</label><select name="to_matter_id" id="tomatter" required><option value="">Loading…</option></select></div></div>` : ""}
       <div class="row">${["client_receipt", "office_receipt"].includes(k) ? `<div><label>Received from</label><input name="payee" placeholder="e.g. the client, a relative"></div>` : ["client_payment", "office_payment"].includes(k) ? `<div><label>Paid to</label><input name="payee" placeholder="e.g. Counsel, HMCTS"></div>` : ""}
       <div style="flex:2"><label>Description</label><input name="description" ${k === "client_to_client" ? "required" : ""} placeholder="${k === "client_to_client" ? "Why is this money moving? (kept on record)" : "e.g. Money on account"}"></div>
@@ -2161,24 +2188,27 @@ function tabAccounts(el, m) {
       <p class="muted">Nothing is ever deleted. "correct" reverses a mistake, and both entries stay on record (SRA Accounts Rules).</p>`;
   } else if (MONEY_SUB === "office") {
     body = `${m.banks_ready ? actionCard(OFFICE_ACTIONS, "office") : ""}
-      <div class="card"><h3>New bill</h3><form id="if">
+      <div class="card"><h3>Draft a bill</h3><form id="if">
       <label style="display:flex;gap:8px;font-weight:500"><input type="checkbox" name="include_time" checked> Bill all unbilled time (${money(m.wip || 0)})</label>
       <div class="row"><div><label>Fixed fee £ (optional)</label><input name="fixed_fee" type="number" step="0.01" min="0"></div><div style="flex:2"><label>Fixed fee description</label><input name="fixed_description" placeholder="e.g. Agreed fee for spouse visa application"></div></div>
-      <div class="row"><div style="flex:2"><label>Disbursement (optional)</label><input name="disb_desc" placeholder="e.g. Tribunal fee, translation"></div><div><label>Amount £</label><input name="disb_amount" type="number" step="0.01" min="0"></div></div>
+      <div class="row"><div style="flex:2"><label>Disbursement (optional)</label><input name="disb_desc" placeholder="e.g. Tribunal fee, translation"></div><div><label>Amount £</label><input name="disb_amount" type="number" step="0.01" min="0"></div>
+        <div style="flex:0;white-space:nowrap"><label>&nbsp;</label><label class="tick"><input type="checkbox" name="disb_vat"> Charge VAT on it</label></div></div>
       <label style="display:flex;gap:8px;font-weight:500;margin-top:12px"><input type="checkbox" name="vat" checked> Add VAT at 20% on fees</label>
-      <p style="margin-bottom:0"><button>Create bill</button> <span class="muted">Saved as a PDF in Documents.</span></p></form></div>
-      <h2>Bills</h2><div class="card flush">${m.invoices.length ? `<table><tr><th>Bill</th><th>Date</th><th class="num">Fees</th><th class="num">VAT</th><th class="num">Disbursements</th><th class="num">Total</th><th class="num">Outstanding</th></tr>
-        ${m.invoices.map((i) => `<tr><td>${i.document_id ? `<a href="#/doc/${i.document_id}">${esc(i.number)}</a>` : esc(i.number)}</td><td>${ukDate(i.issue_date)}</td><td class="num">${money(i.net_pence)}</td><td class="num">${money(i.vat_pence)}</td><td class="num">${money(i.disb_pence)}</td><td class="num"><b>${money(i.net_pence + i.vat_pence + i.disb_pence)}</b></td><td class="num ${i.unpaid > 0 ? "owed" : "paid"}">${i.unpaid > 0 ? money(i.unpaid) : "Paid"}</td></tr>`).join("")}</table>` : `<p class="muted" style="padding:16px 20px;margin:0">No bills yet.</p>`}</div>
+      <p style="margin-bottom:0"><button>Make a draft</button> <span class="muted">You check every line before it's issued. Court and Home Office fees have no VAT; tick VAT for a translator or counsel who charged us VAT.</span></p></form></div>
+      <h2>Bills</h2><div class="card flush">${billsTable(m)}</div>
       <h2>Office ledger (this matter)</h2><div class="card flush">${ledgerTable(officeTx, false, "Nothing yet.")}</div>`;
   } else if (MONEY_SUB === "time") {
     const byPerson = {};
     unbilled.forEach((t) => { const p = byPerson[t.user_name] ||= { mins: 0, val: 0 }; p.mins += t.minutes; p.val += Math.round((t.minutes / 60) * t.rate_pence); });
     body = `<div class="card flush">${m.time.length ? `<table><tr><th>Date</th><th>Who</th><th>Work done</th><th class="num">Time</th><th class="num">Rate</th><th class="num">Value</th><th></th></tr>
-      ${m.time.map((t) => `<tr><td>${ukDate(t.entry_date)}</td><td>${esc(t.user_name)}</td><td>${esc(t.description)}</td><td class="num">${Math.floor(t.minutes / 60)}h ${String(t.minutes % 60).padStart(2, "0")}m</td><td class="num">${money(t.rate_pence)}/h</td><td class="num">${money(Math.round((t.minutes / 60) * t.rate_pence))}</td><td>${t.invoice_id ? `<span class="pill good">Billed</span>` : `<span class="pill">Unbilled</span>`}</td></tr>`).join("")}</table>` : `<p class="muted" style="padding:16px 20px;margin:0">No time recorded yet. Use Start timer at the top, or the Tasks &amp; time tab.</p>`}</div>
+      ${m.time.map((t) => `<tr><td>${ukDate(t.entry_date)}</td><td>${esc(t.user_name)}</td><td>${esc(t.description)}</td><td class="num">${Math.floor(t.minutes / 60)}h ${String(t.minutes % 60).padStart(2, "0")}m</td><td class="num">${money(t.rate_pence)}/h</td><td class="num">${money(Math.round((t.minutes / 60) * t.rate_pence))}</td><td>${t.invoice_id ? (m.invoices.find((i) => i.id === t.invoice_id)?.status === "draft" ? `<span class="pill wait">On a draft bill</span>` : `<span class="pill good">Billed</span>`) : `<span class="pill">Unbilled</span>`}</td></tr>`).join("")}</table>` : `<p class="muted" style="padding:16px 20px;margin:0">No time recorded yet. Use Start timer at the top, or the Tasks &amp; time tab.</p>`}</div>
       ${Object.keys(byPerson).length ? `<h2>Unbilled, by person</h2><div class="card flush"><table><tr><th>Who</th><th class="num">Time</th><th class="num">Value (before VAT)</th></tr>${Object.entries(byPerson).map(([p, v]) => `<tr><td>${esc(p)}</td><td class="num">${Math.floor(v.mins / 60)}h ${String(v.mins % 60).padStart(2, "0")}m</td><td class="num">${money(v.val)}</td></tr>`).join("")}</table></div>` : ""}`;
   } else {
-    const vat = m.invoices.reduce((a, i) => a + i.vat_pence, 0), disb = m.invoices.reduce((a, i) => a + i.disb_pence, 0), fees = m.invoices.reduce((a, i) => a + i.net_pence, 0);
-    const rows = [["Fees billed (before VAT)", fees], ["VAT billed", vat], ["Disbursements billed", disb], ["Total billed", m.billed, 1], ["Paid", m.paid], ["Outstanding", m.owed, 1, m.owed > 0 ? "owed" : "paid"],
+    const issued = m.invoices.filter((i) => i.status === "issued");
+    const vat = issued.reduce((a, i) => a + i.vat_pence, 0), disb = issued.reduce((a, i) => a + i.disb_pence, 0), fees = issued.reduce((a, i) => a + i.net_pence, 0);
+    const credits = issued.filter((i) => i.kind === "credit").reduce((a, i) => a + i.net_pence + i.vat_pence + i.disb_pence, 0);
+    const rows = [["Fees billed (before VAT)", fees], ["VAT billed", vat], ["Disbursements billed", disb], ...(credits ? [["Of which credit notes", credits]] : []), ["Total billed", m.billed, 1], ["Paid", m.paid],
+      ...(m.written_off ? [["Written off", m.written_off]] : []), ["Outstanding", m.owed, 1, m.owed > 0 ? "owed" : "paid"],
       ["Client money held now", m.client_money, 1], ["Funds requested from client", reqTotal], ["Unbilled time", m.wip || 0]];
     body = `<div class="card flush"><table>${rows.map(([l, v, b, c]) => `<tr><td>${b ? `<b>${l}</b>` : l}</td><td class="num ${c || ""}">${b ? `<b>${money(v)}</b>` : money(v)}</td></tr>`).join("")}</table></div>`;
   }
@@ -2214,11 +2244,125 @@ function tabAccounts(el, m) {
   if (inf) inf.onsubmit = async (e) => {
     e.preventDefault();
     const f = e.target;
-    const body = { include_time: f.include_time.checked, vat: f.vat.checked, fixed_fee: +f.fixed_fee.value || 0, fixed_description: f.fixed_description.value,
-      disbursements: +f.disb_amount.value ? [{ description: f.disb_desc.value || "Disbursement", amount: +f.disb_amount.value }] : [] };
-    try { const r = await api(`/api/matters/${m.id}/invoices`, { method: "POST", body }); toast(`Bill ${r.number} created: £${r.total.toFixed(2)}`); location.hash = `#/doc/${r.document_id}`; }
+    const body = { include_time: f.include_time.checked, vat: f.vat.checked, fixed_fee: +f.fixed_fee.value || 0, fixed_description: f.fixed_description.value, draft: true,
+      disbursements: +f.disb_amount.value ? [{ description: f.disb_desc.value || "Disbursement", amount: +f.disb_amount.value, vat: f.disb_vat.checked }] : [] };
+    try { const r = await api(`/api/matters/${m.id}/invoices`, { method: "POST", body }); billEditor(m, r.id); }
     catch (err) { toast(err.message, true); }
   };
+  el.querySelectorAll("[data-bill-edit]").forEach((b) => (b.onclick = () => billEditor(m, +b.dataset.billEdit)));
+  el.querySelectorAll("[data-bill]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); const r = b.getBoundingClientRect(); billMenu(m, m.invoices.find((i) => i.id === +b.dataset.bill), r.left, r.bottom + 4); }));
+}
+// ---------- bills: draft, check, issue, send; credit notes and write-offs ----------
+function billState(i) {
+  if (i.status === "draft") return ["Draft", "wait"];
+  if (i.kind === "credit") return ["Credit note", ""];
+  if (i.unpaid <= 0) return i.written_off ? [i.written_off >= i.net_pence + i.vat_pence + i.disb_pence ? "Written off" : "Settled", ""] : ["Paid", "good"];
+  if (!i.sent_at) return ["Not sent yet", "warn"];
+  return i.unpaid < i.net_pence + i.vat_pence + i.disb_pence ? ["Part paid", ""] : ["Sent", ""];
+}
+function billsTable(m) {
+  if (!m.invoices.length) return `<p class="muted" style="padding:16px 20px;margin:0">No bills yet.</p>`;
+  return `<table><tr><th>Bill</th><th>Date</th><th>Status</th><th class="num">Fees</th><th class="num">VAT</th><th class="num">Disbursements</th><th class="num">Total</th><th class="num">Outstanding</th><th></th></tr>
+    ${m.invoices.map((i) => { const [st, cls] = billState(i); const tot = i.net_pence + i.vat_pence + i.disb_pence; const credit = i.kind === "credit";
+      return `<tr><td>${i.status === "draft" ? `<button class="link" data-bill-edit="${i.id}">Draft</button>` : i.document_id ? `<a href="#/doc/${i.document_id}">${esc(i.number)}</a>` : esc(i.number)}</td>
+        <td>${i.status === "draft" ? `<span class="muted">by ${esc(i.created_by || "")}</span>` : ukDate(i.issue_date)}</td><td><span class="pill ${cls}">${st}</span>${i.sent_at && !credit && i.status === "issued" ? `<div class="muted small">sent ${ukDate(i.sent_at.slice(0, 10))}</div>` : ""}</td>
+        <td class="num">${money(i.net_pence)}</td><td class="num">${money(i.vat_pence)}</td><td class="num">${money(i.disb_pence)}</td><td class="num"><b>${money(tot)}</b></td>
+        <td class="num ${i.unpaid > 0 ? "owed" : ""}">${credit || i.status === "draft" ? "" : i.unpaid > 0 ? money(i.unpaid) : "Paid"}</td>
+        <td class="right"><button class="dots" data-bill="${i.id}" aria-label="More">⋯</button></td></tr>`; }).join("")}</table>
+    ${(m.writeoffs || []).length ? `<p class="muted small" style="padding:8px 20px">Written off: ${m.writeoffs.map((w) => `${money(w.amount_pence)} on ${ukDate(w.on_date)} by ${esc(w.written_off_by)} (${esc(w.reason)})`).join("; ")}</p>` : ""}`;
+}
+function billMenu(m, i, x, y) {
+  const items = [];
+  if (i.status === "draft") {
+    items.push({ label: "Check and issue…", fn: () => billEditor(m, i.id) }, { label: "Preview", fn: () => window.open(`/api/invoices/${i.id}/preview`, "_blank") },
+      "-", { label: "Discard the draft", danger: true, fn: async () => { if (!confirm("Discard this draft? Its time goes back to unbilled.")) return; try { await api(`/api/invoices/${i.id}`, { method: "DELETE" }); toast("Draft discarded"); route(); } catch (e) { toast(e.message, true); } } });
+  } else {
+    if (i.document_id) items.push({ label: "Open", fn: () => (location.hash = `#/doc/${i.document_id}`) });
+    if (i.kind !== "credit") {
+      if (i.document_id) items.push({ label: "Email it to the client (opens in Outlook)", fn: () => { newEmail(m, { docs: [i.document_id] }); if (!i.sent_at) setTimeout(() => markSent(i), 600); } });
+      if (!i.sent_at) items.push({ label: "Mark as sent to the client…", fn: () => markSent(i) });
+      if (i.unpaid > 0) items.push("-", { label: "Credit note…", fn: () => creditNote(i) });
+      if (i.unpaid > 0 && ME.role === "admin") items.push({ label: "Write off…", fn: () => writeOff(i) });
+    }
+  }
+  showMenu(x, y, items);
+}
+async function billEditor(m, iid) {
+  let inv;
+  try { inv = await api(`/api/invoices/${iid}`); } catch (e) { return toast(e.message, true); }
+  let lines = inv.lines.map((l) => ({ ...l }));
+  const kindWord = { time: "Time", fee: "Fee", disb: "Disbursement" };
+  const pounds = (p) => (p / 100).toFixed(2);
+  const b = openModal("Check the bill", `<div class="billed">
+    <p class="muted small" style="margin-top:0">Nothing goes to ${esc(firstName(m))} until it's issued. Change any wording or amount, take a line out, or add one. A discount is a fee line with a minus amount.</p>
+    <table class="billlines"><thead><tr><th>Type</th><th>Description</th><th class="num">Amount £</th><th>VAT</th><th></th></tr></thead><tbody id="bl"></tbody></table>
+    <div class="row" style="margin:10px 0"><button type="button" class="secondary small" id="addfee">+ Fee</button><button type="button" class="secondary small" id="adddisb">+ Disbursement</button>
+      ${inv.unbilled_time && inv.unbilled_time.length ? `<button type="button" class="secondary small" id="addtime">+ Unbilled time (${inv.unbilled_time.length})</button>` : ""}<span class="grow"></span>
+      <label class="tick"><input type="checkbox" id="feevat" ${inv.fee_vat ? "checked" : ""}> VAT at 20% on fees</label></div>
+    <div class="billtot" id="bt"></div>
+    ${inv.can_issue ? "" : `<div class="notebox small">${esc(inv.why_not)}</div>`}
+    <div class="modal-foot"><button class="secondary" id="bprev">Preview</button><button class="secondary" id="bsave">Save draft</button>${inv.can_issue ? `<button id="bissue">Issue bill</button>` : ""}</div></div>`, { wide: true });
+  const draw = () => {
+    b.querySelector("#bl").innerHTML = lines.map((l, n) => `<tr data-n="${n}"><td class="muted small">${kindWord[l.type]}${l.type === "time" && l.who ? `<div>${esc(l.who)}${l.time ? " · " + esc(l.time) : ""}</div>` : ""}</td>
+      <td><input data-f="description" value="${esc(l.description)}" maxlength="300"></td>
+      <td class="num"><input data-f="amount" type="number" step="0.01" value="${pounds(l.amount)}" style="width:110px;text-align:right"></td>
+      <td>${l.type === "disb" ? `<label class="tick"><input type="checkbox" data-f="vat" ${l.vat ? "checked" : ""}> VAT</label>` : l.type === "fee" || l.type === "time" ? `<span class="muted small">${b.querySelector("#feevat").checked ? "20%" : "none"}</span>` : ""}</td>
+      <td><button type="button" class="link" data-rm="${n}" title="Take this line off">Remove</button></td></tr>`).join("");
+    b.querySelectorAll("#bl input").forEach((x) => (x.oninput = x.onchange = () => {
+      const l = lines[+x.closest("tr").dataset.n], f = x.dataset.f;
+      if (f === "amount") l.amount = Math.round((+x.value || 0) * 100); else if (f === "vat") l.vat = x.checked; else l.description = x.value;
+      totals();
+    }));
+    b.querySelectorAll("[data-rm]").forEach((x) => (x.onclick = () => { lines.splice(+x.dataset.rm, 1); draw(); }));
+    totals();
+  };
+  const totals = () => {
+    const fees = lines.filter((l) => l.type !== "disb").reduce((a, l) => a + l.amount, 0);
+    const disb = lines.filter((l) => l.type === "disb").reduce((a, l) => a + l.amount, 0);
+    const vd = lines.filter((l) => l.type === "disb" && l.vat).reduce((a, l) => a + l.amount, 0);
+    const vat = (b.querySelector("#feevat").checked ? Math.round(fees * 0.2) : 0) + Math.round(vd * 0.2);
+    b.querySelector("#bt").innerHTML = `<div><span>Fees</span><b>${money(fees)}</b></div>${vd ? `<div><span>Expenses with VAT</span><b>${money(vd)}</b></div>` : ""}<div><span>VAT</span><b>${money(vat)}</b></div>
+      <div><span>Disbursements (no VAT)</span><b>${money(disb - vd)}</b></div><div class="grand"><span>Total</span><b>${money(fees + disb + vat)}</b></div>`;
+  };
+  const save = async () => { const r = await api(`/api/invoices/${iid}`, { method: "PATCH", body: { lines, vat: b.querySelector("#feevat").checked } }); lines = r.lines.map((l) => ({ ...l })); return r; };
+  b.querySelector("#feevat").onchange = draw;
+  b.querySelector("#addfee").onclick = () => { lines.push({ type: "fee", description: "", amount: 0 }); draw(); b.querySelector(`#bl tr:last-child input[data-f=description]`).focus(); };
+  b.querySelector("#adddisb").onclick = () => { lines.push({ type: "disb", description: "", amount: 0, vat: false }); draw(); b.querySelector(`#bl tr:last-child input[data-f=description]`).focus(); };
+  const at = b.querySelector("#addtime");
+  if (at) at.onclick = async () => { try { await save(); await api(`/api/invoices/${iid}`, { method: "PATCH", body: { add_time: inv.unbilled_time.map((t) => t.time_entry_id) } }); closeModal(); billEditor(m, iid); } catch (e) { toast(e.message, true); } };
+  b.querySelector("#bprev").onclick = async () => { try { await save(); window.open(`/api/invoices/${iid}/preview`, "_blank"); } catch (e) { toast(e.message, true); } };
+  b.querySelector("#bsave").onclick = async () => { try { await save(); closeModal(); toast("Draft saved"); route(); } catch (e) { toast(e.message, true); } };
+  const iss = b.querySelector("#bissue");
+  if (iss) iss.onclick = async () => {
+    iss.disabled = true;
+    try { await save(); const r = await api(`/api/invoices/${iid}/issue`, { method: "POST" }); closeModal(); route();
+      toast(`Bill ${r.number} issued: ${money(r.total)}. Send it to the client, then mark it as sent.`);
+    } catch (e) { toast(e.message, true); iss.disabled = false; }
+  };
+  draw();
+}
+function markSent(i) {
+  const b = openModal(`Bill ${i.number}: sent to the client`, `<form class="form" id="msf"><label>When was it sent or handed over?</label>
+    <input type="date" name="date" value="${today()}" min="${i.issue_date}" max="${today()}" required>
+    <p class="small muted">Client money held for this matter can pay the bill from this date (SRA Accounts Rules 4.3).</p>
+    <div class="modal-foot"><button>Save</button></div></form>`);
+  b.querySelector("#msf").onsubmit = async (e) => { e.preventDefault(); try { await api(`/api/invoices/${i.id}/sent`, { method: "POST", body: { date: e.target.date.value } }); closeModal(); toast("Marked as sent"); route(); } catch (err) { toast(err.message, true); } };
+}
+function creditNote(i) {
+  const b = openModal(`Credit note against bill ${i.number}`, `<form class="form" id="cnf"><label>How much to take off £ <span class="muted">(including VAT)</span></label>
+    <input type="number" name="amount" step="0.01" min="0.01" max="${(i.unpaid / 100).toFixed(2)}" value="${(i.unpaid / 100).toFixed(2)}" required>
+    <label>Why</label><input name="reason" required maxlength="300" placeholder="e.g. Agreed reduction after the hearing was cancelled">
+    <p class="small muted">The bill itself doesn't change. A numbered credit note is made, saved in Documents, and goes on the record of bills.</p>
+    <div class="modal-foot"><button>Make the credit note</button></div></form>`);
+  b.querySelector("#cnf").onsubmit = async (e) => { e.preventDefault(); try { const r = await api(`/api/invoices/${i.id}/credit`, { method: "POST", body: { amount: +e.target.amount.value, reason: e.target.reason.value } }); closeModal(); toast(`Credit note ${r.number} made`); route(); } catch (err) { toast(err.message, true); } };
+}
+function writeOff(i) {
+  const b = openModal(`Write off bill ${i.number}`, `<form class="form" id="wof"><label>Amount to stop chasing £</label>
+    <input type="number" name="amount" step="0.01" min="0.01" max="${(i.unpaid / 100).toFixed(2)}" value="${(i.unpaid / 100).toFixed(2)}" required>
+    <label>Why</label><input name="reason" required maxlength="300" placeholder="e.g. Client can't be traced after three reminders">
+    <p class="small muted">Kept on record. Ask the accountant about VAT bad debt relief once the bill is over six months old.</p>
+    <div class="modal-foot"><button class="danger">Write it off</button></div></form>`);
+  b.querySelector("#wof").onsubmit = async (e) => { e.preventDefault(); try { await api(`/api/invoices/${i.id}/write-off`, { method: "POST", body: { amount: +e.target.amount.value, reason: e.target.reason.value } }); closeModal(); toast("Written off"); route(); } catch (err) { toast(err.message, true); } };
 }
 window.reverseTx = async (id) => {
   const why = prompt("Why does this entry need correcting? (This is kept on record.)");
@@ -2269,7 +2413,9 @@ async function viewAccounts() {
   ${payRequests(preqs, true)}
   ${a.due.length ? `<div class="warn"><b>Reconciliation due.</b> ${a.due.map((d) => `${esc(d.bank)}: ${d.last ? "last signed off " + ukDate(d.last) : "never reconciled"}`).join("; ")}. Client accounts must be reconciled at least every 5 weeks and signed off (rule 8.3).</div>` : ""}
   <div class="grid">${a.banks.map((b) => `<div class="card"><div class="muted">${b.kind === "client" ? "Client account" : "Office account"}${b.account_no ? " · ending " + esc(b.account_no) : ""}</div><h3>${esc(b.name)}</h3><div class="stat">${money(b.balance)}</div>
-    <div class="muted">Cash book balance. ${b.last_rec ? `Last reconciled to ${ukDate(b.last_rec.statement_date)}${b.last_rec.signed_off_by ? ", signed off by " + esc(b.last_rec.signed_off_by) : " (not signed off)"}` : "Not reconciled yet."}</div></div>`).join("") || `<div class="card"><p>No bank accounts yet.</p></div>`}</div>
+    <div class="muted">Cash book balance. ${b.last_rec ? `Last reconciled to ${ukDate(b.last_rec.statement_date)}${b.last_rec.signed_off_by ? ", signed off by " + esc(b.last_rec.signed_off_by) : " (not signed off)"}` : "Not reconciled yet."}</div>
+    ${admin ? `<div class="row" style="margin-top:10px;gap:8px"><label class="btn secondary small" style="cursor:pointer">Import a bank statement<input type="file" accept=".csv,text/csv" data-stmt="${b.id}" hidden></label><button class="link" data-lines="${b.id}">Statement lines</button></div>` : ""}</div>`).join("") || `<div class="card"><p>No bank accounts yet.</p></div>`}</div>
+  ${(() => { const d = a.bills.filter((i) => i.status === "draft"); return d.length ? `<div class="card"><h3>Draft bills</h3><p class="muted small" style="margin-top:-4px">${a.bills_need_approval ? "Waiting for a manager to check and issue them." : "Not issued yet."}</p><table>${d.map((i) => `<tr class="click" data-href="#/matter/${i.matter_id}/accounts"><td>${esc(i.client)} <span class="muted">${esc(i.ref)}</span></td><td class="muted">by ${esc(i.created_by || "")}</td><td class="num">${money(i.net_pence + i.vat_pence + i.disb_pence)}</td></tr>`).join("")}</table></div>` : ""; })()}
   ${admin ? `<details class="card"><summary><b>Add a bank account</b></summary><form id="bf" class="row" style="margin-top:10px" data-nomic>
     <div><label>Name</label><input name="name" required placeholder="e.g. Barclays client account"></div><div><label>Type</label><select name="kind"><option value="client">Client account</option><option value="office">Office account</option></select></div>
     <div><label>Last 4 digits of account no.</label><input name="account_no" maxlength="4"></div><div><label>Office account opening balance £</label><input name="opening" type="number" step="0.01" value="0"></div>
@@ -2285,17 +2431,73 @@ async function viewAccounts() {
   <div class="card"><h3>Client money held, by client</h3><table><tr><th>Client</th><th>Matter</th><th class="num">Held</th></tr>
     ${a.ledgers.map((l) => `<tr class="click" data-href="#/matter/${l.id}/accounts"><td>${esc(l.name)}</td><td>${esc(l.ref)} ${esc(l.title)}</td><td class="num ${l.balance < 0 ? "owed" : ""}">${money(l.balance)}${l.balance < 0 ? " OVERDRAWN" : ""}</td></tr>`).join("")}
     <tr><td colspan="2"><b>Total</b></td><td class="num"><b>${money(a.ledgers.reduce((x, l) => x + l.balance, 0))}</b></td></tr></table></div>
-  <div class="card"><h3>All bills</h3><table><tr><th>Bill</th><th>Date</th><th>Client</th><th class="num">Total</th><th class="num">Unpaid</th></tr>
-    ${a.bills.map((i) => `<tr><td>${i.document_id ? `<a href="#/doc/${i.document_id}">${esc(i.number)}</a>` : esc(i.number)}</td><td>${ukDate(i.issue_date)}</td><td>${esc(i.client)} <span class="muted">${esc(i.ref)}</span></td><td class="num">${money(i.net_pence + i.vat_pence + i.disb_pence)}</td><td class="num ${i.unpaid > 0 ? "owed" : "paid"}">${i.unpaid > 0 ? money(i.unpaid) : "Paid"}</td></tr>`).join("")}</table></div>
+  <div class="card"><h3>All bills and credit notes</h3><table><tr><th>Number</th><th>Date</th><th>Client</th><th>Status</th><th class="num">Total</th><th class="num">Unpaid</th></tr>
+    ${a.bills.filter((i) => i.status === "issued").map((i) => { const [st, cls] = billState(i); return `<tr><td>${i.document_id ? `<a href="#/doc/${i.document_id}">${esc(i.number)}</a>` : esc(i.number)}</td><td>${ukDate(i.issue_date)}</td><td>${esc(i.client)} <span class="muted">${esc(i.ref)}</span></td><td><span class="pill ${cls}">${st}</span></td><td class="num">${money(i.net_pence + i.vat_pence + i.disb_pence)}</td><td class="num ${i.unpaid > 0 ? "owed" : ""}">${i.kind === "credit" ? "" : i.unpaid > 0 ? money(i.unpaid) : "Paid"}</td></tr>`; }).join("")}</table></div>
   ${a.banks.map((b) => `<details class="card"><summary><b>Cash book: ${esc(b.name)}</b></summary><table><tr><th>Date</th><th>Client</th><th>Details</th><th class="num">Amount</th></tr>
     ${b.transactions.map((t) => `<tr><td>${ukDate(t.tx_date)}</td><td>${esc(t.client || "")} <span class="muted">${esc(t.ref || "")}</span></td><td>${esc(t.description)}</td><td class="num">${money(t.amount_pence)}</td></tr>`).join("")}</table></details>`).join("")}
   ${admin ? `<div class="card" id="xerocard"></div><p><a class="btn secondary" href="/api/accounts/export">Download cash book for the accountant (CSV)</a></p>` : ""}`;
   if ($("#xerocard")) xeroCard($("#xerocard"));
+  app.querySelectorAll("[data-stmt]").forEach((inp) => (inp.onchange = async () => {
+    const f = inp.files[0]; if (!f) return;
+    const fd = new FormData(); fd.append("file", f);
+    try { const r = await api(`/api/accounts/banks/${inp.dataset.stmt}/statement`, { method: "POST", body: fd });
+      toast(`${r.added} new line${r.added === 1 ? "" : "s"}: ${r.matched} matched to the cash book, ${r.suggested} with a suggestion`); statementLines(+inp.dataset.stmt);
+    } catch (e) { toast(e.message, true); } inp.value = "";
+  }));
+  app.querySelectorAll("[data-lines]").forEach((x) => (x.onclick = () => statementLines(+x.dataset.lines)));
   const xq = new URLSearchParams(location.hash.split("?")[1] || "").get("xero");
   if (xq) toast(xq === "connected" ? "Xero connected. Now match the accounts." : xq === "cancelled" ? "Xero wasn't connected" : xq, xq !== "connected");
   if ($("#bf")) $("#bf").onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(e.target)); v.opening = +v.opening || 0; await api("/api/accounts/banks", { method: "POST", body: v }); viewAccounts(); };
   if ($("#rf")) $("#rf").onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(e.target)); v.bank_id = +v.bank_id; v.statement_balance = +v.statement_balance;
     const r = await api("/api/accounts/reconcile", { method: "POST", body: v }); toast(r.difference_pence ? "Doesn't balance yet. See the figures below." : "It balances. An admin can now sign it off.", !!r.difference_pence); viewAccounts(); };
+}
+async function statementLines(bid, show = "open") {
+  let r;
+  try { r = await api(`/api/accounts/banks/${bid}/lines?show=${show}`); } catch (e) { return toast(e.message, true); }
+  const c = r.counts || {}, open = (c.unmatched || 0) + (c.suggested || 0);
+  const L = r.latest;
+  const words = { client_receipt: "Money received for", office_receipt: "Payment of bill", office_payment: "Office payment" };
+  const b = openModal(`Bank statement: ${r.bank.name}`, `<div>
+    <p class="muted small" style="margin-top:0">${c.matched || 0} line${c.matched === 1 ? "" : "s"} matched to the cash book${c.ignored ? `, ${c.ignored} left out` : ""}. ${open ? `${open} to deal with.` : "Everything is matched."}</p>
+    ${L && L.closing_pence !== null ? `<div class="notebox small" style="display:flex;gap:12px;align-items:center"><div class="grow">Statement closing balance on ${ukDate(L.last_date)}: <b>${money(L.closing_pence)}</b>. Cash book on that date: <b>${money(L.cashbook_pence)}</b>.</div>
+      <button class="secondary small" id="strec">Reconcile to this statement</button></div>` : ""}
+    <div class="seg mini" style="margin:8px 0"><button data-show="open" class="${show === "open" ? "on" : ""}">To deal with</button><button data-show="all" class="${show === "all" ? "on" : ""}">All lines</button></div>
+    <div id="stl">${r.lines.length ? r.lines.map((l) => { const sg = l.suggestion;
+      return `<div class="stmt-line" data-l="${l.id}"><div class="muted small">${ukDate(l.line_date)}</div><div>${esc(l.description || "")}${sg && l.status !== "matched" ? `<div class="why">Looks like: ${esc(words[sg.kind] || "")} ${sg.client ? `<b>${esc(sg.client)}</b> ${esc(sg.ref)}` : ""}. ${esc(sg.why)}</div>` : l.note ? `<div class="why">${l.status === "ignored" ? "Left out: " : ""}${esc(l.note)}</div>` : ""}</div>
+        <div class="amt ${l.amount_pence > 0 ? "in" : ""}">${l.amount_pence > 0 ? "+" : ""}${money(l.amount_pence)}</div>
+        <div class="acts">${l.status === "matched" ? `<span class="pill good">Matched</span>` : l.status === "ignored" ? `<span class="pill">Left out</span>`
+          : `${sg && sg.matter_id !== undefined && (sg.matter_id || sg.kind === "office_payment") ? `<button class="small" data-ok="${l.id}">Record</button>` : ""}<button class="secondary small" data-rec="${l.id}">${sg ? "Change…" : "Record…"}</button><button class="link small" data-ign="${l.id}">Leave out</button>`}</div></div>`; }).join("")
+      : `<p class="muted">${show === "open" ? "Nothing to deal with." : "No lines yet."}</p>`}</div>
+    <p class="muted small">Money paid out of client account is recorded from the matter (so the usual checks and approvals apply), then matched here.</p>
+    <div class="modal-foot"><button class="secondary" id="strematch">Match again</button></div></div>`, { wide: true });
+  const reload = () => { closeModal(); statementLines(bid, show); };
+  b.querySelectorAll("[data-show]").forEach((x) => (x.onclick = () => { closeModal(); statementLines(bid, x.dataset.show); }));
+  b.querySelector("#strematch").onclick = async () => { try { const m2 = await api(`/api/accounts/banks/${bid}/match`, { method: "POST" }); toast(`${m2.matched} more matched`); reload(); } catch (e) { toast(e.message, true); } };
+  const rec = b.querySelector("#strec");
+  if (rec) rec.onclick = async () => { try { const x = await api("/api/accounts/reconcile", { method: "POST", body: { bank_id: bid, statement_date: L.last_date, statement_balance: L.closing_pence / 100, explanation: "" } });
+    closeModal(); toast(x.difference_pence ? "Doesn't balance yet. See Reconciliations." : "It balances. Another manager can now sign it off.", !!x.difference_pence); viewAccounts(); } catch (e) { toast(e.message, true); } };
+  const line = (id) => r.lines.find((l) => l.id === id);
+  b.querySelectorAll("[data-ok]").forEach((x) => (x.onclick = async () => { const l = line(+x.dataset.ok), sg = l.suggestion;
+    try { await api(`/api/bank-lines/${l.id}/record`, { method: "POST", body: { kind: sg.kind, matter_id: sg.matter_id, invoice_id: sg.invoice_id || null, description: l.description } }); toast("Recorded"); reload(); } catch (e) { toast(e.message, true); } }));
+  b.querySelectorAll("[data-ign]").forEach((x) => (x.onclick = async () => { const why = prompt("Why can this line be left out? (kept on record)"); if (!why) return;
+    try { await api(`/api/bank-lines/${x.dataset.ign}/ignore`, { method: "POST", body: { note: why } }); reload(); } catch (e) { toast(e.message, true); } }));
+  b.querySelectorAll("[data-rec]").forEach((x) => (x.onclick = async () => {
+    const l = line(+x.dataset.rec), into = l.amount_pence > 0;
+    const kinds = r.bank.kind === "client" ? (into ? [["client_receipt", "Money received to hold for a client"]] : []) : into ? [["office_receipt", "A client paid our bill"]] : [["office_payment", "Office payment (not client money)"]];
+    if (!kinds.length) return toast("Record money paid out of client account from the matter's Client funds tab, then press Match again.", true);
+    const [ms, acc] = await Promise.all([api("/api/matters"), api("/api/accounts")]);
+    const bills = acc.bills.filter((i) => i.status === "issued" && i.kind !== "credit" && i.unpaid > 0);
+    const box = x.closest(".stmt-line");
+    box.insertAdjacentHTML("afterend", `<form class="row stmt-form" style="padding:8px 4px 12px;gap:8px" data-nomic>
+      <div><label>What is it?</label><select name="kind">${kinds.map(([k, t]) => `<option value="${k}">${t}</option>`).join("")}</select></div>
+      ${kinds[0][0] === "office_payment" ? "" : `<div style="flex:2"><label>Matter</label><select name="matter_id" required><option value="">Choose…</option>${ms.map((mm) => `<option value="${mm.id}" ${l.suggestion && l.suggestion.matter_id === mm.id ? "selected" : ""}>${esc(mm.client)} · ${esc(mm.ref)}</option>`).join("")}</select></div>`}
+      ${kinds[0][0] === "office_receipt" ? `<div style="flex:2"><label>Bill</label><select name="invoice_id" required><option value="">Choose…</option>${bills.map((i) => `<option value="${i.id}" data-m="${i.matter_id}">${esc(i.number)} · ${esc(i.client)} · ${money(i.unpaid)} unpaid</option>`).join("")}</select></div>` : ""}
+      <div style="flex:2"><label>Description</label><input name="description" value="${esc(l.description || "")}"></div><div style="flex:0"><label>&nbsp;</label><button>Save</button></div></form>`);
+    const f = box.nextElementSibling;
+    if (f.invoice_id && f.matter_id) f.invoice_id.onchange = () => { const o = f.invoice_id.selectedOptions[0]; if (o && o.dataset.m) f.matter_id.value = o.dataset.m; };
+    f.onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(f));
+      try { await api(`/api/bank-lines/${l.id}/record`, { method: "POST", body: { kind: v.kind, matter_id: v.matter_id ? +v.matter_id : null, invoice_id: v.invoice_id ? +v.invoice_id : null, description: v.description } }); toast("Recorded"); reload(); } catch (err) { toast(err.message, true); } };
+  }));
 }
 window.signOff = async (id) => { try { await api(`/api/accounts/reconciliations/${id}/signoff`, { method: "POST" }); toast("Signed off"); viewAccounts(); } catch (e) { toast(e.message, true); } };
 
@@ -2856,7 +3058,8 @@ async function viewStaff(sec) {
         <label>Address</label><textarea name="firm_address" rows="3">${esc(fs.firm_address)}</textarea>
         <label>Bank details for invoices</label><textarea name="firm_bank" rows="3">${esc(fs.firm_bank)}</textarea></div>
       <div class="set-card"><h3>Billing and files</h3>
-        <div class="row"><div><label>Standard hourly rate £ (for anyone without their own)</label><input name="hourly_rate" type="number" step="0.01" value="${esc(fs.hourly_rate)}"></div><div><label>Invoice numbers start after</label><input name="invoice_start" type="number" value="${esc(fs.invoice_start || "1000")}"></div><div><label>Keep closed files for (years)</label><input name="retention_years" type="number" min="1" max="100" value="${esc(fs.retention_years || "6")}"></div></div></div>
+        <div class="row"><div><label>Standard hourly rate £ (for anyone without their own)</label><input name="hourly_rate" type="number" step="0.01" value="${esc(fs.hourly_rate)}"></div><div><label>Invoice numbers start after</label><input name="invoice_start" type="number" value="${esc(fs.invoice_start || "1000")}"></div><div><label>Keep closed files for (years)</label><input name="retention_years" type="number" min="1" max="100" value="${esc(fs.retention_years || "6")}"></div></div>
+        <div class="row"><div><label>Who issues bills</label><select name="bills_need_approval"><option value="" ${fs.bills_need_approval === "1" ? "" : "selected"}>Whoever drafts them</option><option value="1" ${fs.bills_need_approval === "1" ? "selected" : ""}>A manager checks and issues every bill</option></select></div><div></div><div></div></div></div>
       <div class="set-card"><h3>Signing in</h3><p class="set-sub">Everyone signs in with a password and a 6-digit code from their phone, and must sign in again at least every 12 hours.</p>
         <div class="row"><div><label>Sign out after this many minutes without use</label><input name="idle_minutes" type="number" min="5" max="480" value="${esc(fs.idle_minutes || "60")}"></div><div></div></div></div>
       <div class="set-card"><h3>Client account payments</h3><p class="set-sub">Payments out of client account of this amount or more wait until a second person approves them. Staff payments need an admin; an admin's payment needs anyone else. Use 0 to switch this off.</p>

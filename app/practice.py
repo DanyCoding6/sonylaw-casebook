@@ -40,17 +40,17 @@ def firm():
 
 
 def next_invoice_number():
-    n = db.one("SELECT COUNT(*) AS n FROM invoices")["n"] + int(db.setting("invoice_start", "1000") or 1000) + 1
-    while db.one("SELECT 1 FROM invoices WHERE number=?", str(n)):
-        n += 1
-    return str(n)
+    from . import billing
+    return billing.next_number()
 
 
 def money(p):
     return f"£{p / 100:,.2f}"
 
 
-def invoice_pdf(inv: dict, matter: dict, client: dict, lines: list[dict]) -> bytes:
+def invoice_pdf(inv: dict, matter: dict, client: dict, lines: list[dict] | None = None, draft: bool = False) -> bytes:
+    """A bill or credit note. Lines come from the bill itself (fees, time and disbursements, each
+    disbursement with or without VAT)."""
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import getSampleStyleSheet
@@ -60,24 +60,49 @@ def invoice_pdf(inv: dict, matter: dict, client: dict, lines: list[dict]) -> byt
     f = firm()
     st = getSampleStyleSheet()
     buf = io.BytesIO()
-    story = [Paragraph(e(f["firm_name"] or "Sony Law"), st["Title"])]
+    credit = inv.get("kind") == "credit"
+    lines = lines if lines is not None else (inv.get("lines") or [])
+    story = [Paragraph(e(f["firm_name"] or ""), st["Title"])] if f["firm_name"] else []
     if f["firm_address"]:
         story.append(Paragraph(e(f["firm_address"]).replace("\n", "<br/>"), st["Normal"]))
     if f["firm_sra"]:
         story.append(Paragraph(f"Authorised and regulated by the Solicitors Regulation Authority, SRA number {e(f['firm_sra'])}", st["Normal"]))
-    story += [Spacer(1, 8 * mm), Paragraph(f"<b>INVOICE {e(inv['number'])}</b>", st["Heading2"]),
+    title = ("DRAFT BILL (not yet issued)" if draft else f"CREDIT NOTE {e(inv['number'])}" if credit else f"INVOICE {e(inv['number'])}")
+    story += [Spacer(1, 8 * mm), Paragraph(f"<b>{title}</b>", st["Heading2"]),
               Paragraph(f"Date: {ukdate(date.fromisoformat(inv['issue_date']))}", st["Normal"]),
               Paragraph(f"To: {e(client['name'])}" + (f"<br/>{e(client['address'])}" if client.get("address") else ""), st["Normal"]),
-              Paragraph(f"Our ref: {e(matter['ref'])} · {e(matter['title'])}", st["Normal"]), Spacer(1, 6 * mm)]
-    rows = [["Date", "Work done", "Time", "Amount"]]
-    for l in lines:
-        rows.append([l.get("date", ""), Paragraph(e(l["description"]), st["Normal"]), l.get("time", ""), money(l["amount"])])
-    rows.append(["", "Professional fees", "", money(inv["net_pence"])])
+              Paragraph(f"Our ref: {e(matter['ref'])} · {e(matter['title'])}", st["Normal"])]
+    if credit and inv.get("original"):
+        story.append(Paragraph(f"Against invoice {e(inv['original']['number'])} dated "
+                               f"{ukdate(date.fromisoformat(inv['original']['issue_date']))}", st["Normal"]))
+    story.append(Spacer(1, 6 * mm))
+    rows = [["Date", "Description", "Time", "Amount"]]
+    if credit:
+        rows.append(["", Paragraph(e(inv.get("reason") or "Reduction"), st["Normal"]), "", ""])
+    def ld(l):
+        try:
+            return date.fromisoformat(l["date"]).strftime("%d/%m/%Y") if l.get("date") else ""
+        except ValueError:
+            return l.get("date") or ""
+    fee_lines = [l for l in lines if l.get("type", "fee") != "disb"]
+    disb_lines = [l for l in lines if l.get("type") == "disb"]
+    for l in fee_lines:
+        rows.append([ld(l), Paragraph(e(l["description"]), st["Normal"]), l.get("time", ""), money(l["amount"])])
+    for l in disb_lines:
+        rows.append(["", Paragraph(e(l["description"]) + (" (plus VAT)" if l.get("vat") else " (no VAT)"), st["Normal"]), "", money(l["amount"])])
+    sign = -1 if credit else 1
+    mv = lambda v: money(sign * v)
+    if inv["net_pence"]:
+        rows.append(["", "Professional fees", "", mv(inv["net_pence"])])
+    vat_disb = inv.get("vat_disb_pence") or 0
+    if vat_disb:
+        rows.append(["", "Expenses we charge VAT on", "", mv(vat_disb)])
     if inv["vat_pence"]:
-        rows.append(["", "VAT at 20%", "", money(inv["vat_pence"])])
-    if inv["disb_pence"]:
-        rows.append(["", "Disbursements (no VAT)", "", money(inv["disb_pence"])])
-    rows.append(["", "TOTAL DUE", "", money(inv["net_pence"] + inv["vat_pence"] + inv["disb_pence"])])
+        rows.append(["", "VAT at 20%", "", mv(inv["vat_pence"])])
+    if inv["disb_pence"] - vat_disb:
+        rows.append(["", "Disbursements (no VAT)", "", mv(inv["disb_pence"] - vat_disb)])
+    total = inv["net_pence"] + inv["vat_pence"] + inv["disb_pence"]
+    rows.append(["", "TOTAL CREDITED" if credit else "TOTAL DUE", "", money(sign * total)])
     t = Table(rows, colWidths=[25 * mm, 100 * mm, 20 * mm, 30 * mm])
     t.setStyle(TableStyle([("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"), ("LINEBELOW", (0, 0), (-1, 0), 0.5, colors.grey),
                            ("ALIGN", (3, 0), (3, -1), "RIGHT"), ("VALIGN", (0, 0), (-1, -1), "TOP"),
@@ -86,11 +111,22 @@ def invoice_pdf(inv: dict, matter: dict, client: dict, lines: list[dict]) -> byt
     story.append(Spacer(1, 8 * mm))
     if f["firm_vat"]:
         story.append(Paragraph(f"VAT number: {e(f['firm_vat'])}", st["Normal"]))
-    if f["firm_bank"]:
+    if f["firm_bank"] and not credit:
         story.append(Paragraph("Please pay by bank transfer to: " + e(f["firm_bank"]).replace("\n", "<br/>") +
-                               f"<br/>Please quote {e(inv['number'])}. We will never email you to change our bank details; "
+                               f"<br/>Please quote {e(inv['number']) if not draft else 'the invoice number'}. We will never email you to change our bank details; "
                                "if you get such an email, call us before paying.", st["Normal"]))
-    SimpleDocTemplate(buf, pagesize=A4, title=f"Invoice {inv['number']}").build(story)
+
+    def watermark(c, d):
+        if draft:
+            c.saveState()
+            c.setFont("Helvetica-Bold", 70)
+            c.setFillColor(colors.Color(0.8, 0.1, 0.1, alpha=0.12))
+            c.translate(A4[0] / 2, A4[1] / 2)
+            c.rotate(40)
+            c.drawCentredString(0, 0, "DRAFT")
+            c.restoreState()
+    SimpleDocTemplate(buf, pagesize=A4, title=("Draft bill" if draft else f"{'Credit note' if credit else 'Invoice'} {inv['number']}")
+                      ).build(story, onFirstPage=watermark, onLaterPages=watermark)
     return buf.getvalue()
 
 

@@ -1200,3 +1200,21 @@ td.rag-red { box-shadow: inset 3px 0 0 var(--bad); background: rgba(163, 48, 42,
 .sigrec .kv > span { min-width: 175px; }
 .sigrec .mono { font-family: var(--mono); font-size: 11.5px; word-break: break-all; }
 #askind { grid-template-columns: repeat(3, 1fr); }
+
+/* ---------- bills ---------- */
+.billlines { width: 100%; border-collapse: collapse; }
+.billlines th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+.billlines td { padding: 5px 6px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+.billlines td input[data-f=description] { width: 100%; }
+.billlines .num { text-align: right; }
+.billtot { display: grid; gap: 4px; margin: 6px 0 4px auto; max-width: 320px; }
+.billtot div { display: flex; justify-content: space-between; gap: 16px; font-size: 14px; }
+.billtot .grand { border-top: 1px solid var(--line-3); padding-top: 6px; font-size: 16px; }
+.stmt-line { display: grid; grid-template-columns: 92px 1fr 110px 260px; gap: 12px; align-items: center; padding: 9px 4px; border-bottom: 1px solid var(--line); }
+.stmt-line .amt { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+.stmt-line .amt.in { color: var(--good); }
+.stmt-line .acts { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
+.stmt-line .why { font-size: 12.5px; color: var(--muted); }
+.daterange { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; margin: 6px 0 14px; }
+.daterange .seg button { padding: 0 10px; }
+h2 .dl, .dl { font-size: 13px; font-weight: 500; margin-left: 10px; }

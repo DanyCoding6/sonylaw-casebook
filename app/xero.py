@@ -200,10 +200,15 @@ def _invoice_xero_id(invoice_id):
 
 def send_invoice(inv):
     contact, ref = _contact(inv["matter_id"])
+    vat_disb = inv.get("vat_disb_pence") or 0
+    fee_vat = inv.get("fee_vat") if inv.get("fee_vat") is not None else bool(inv["vat_pence"])
     lines = [{"Description": f"Professional charges, matter {ref}", "Quantity": 1, "UnitAmount": _money(inv["net_pence"]),
-              "AccountCode": db.setting("xero_code_fees"), "TaxType": "OUTPUT2" if inv["vat_pence"] else "NONE"}]
-    if inv["disb_pence"]:
-        lines.append({"Description": "Disbursements", "Quantity": 1, "UnitAmount": _money(inv["disb_pence"]),
+              "AccountCode": db.setting("xero_code_fees"), "TaxType": "OUTPUT2" if fee_vat else "NONE"}]
+    if vat_disb:
+        lines.append({"Description": "Expenses (VAT charged)", "Quantity": 1, "UnitAmount": _money(vat_disb),
+                      "AccountCode": db.setting("xero_code_disb"), "TaxType": "OUTPUT2"})
+    if inv["disb_pence"] - vat_disb:
+        lines.append({"Description": "Disbursements", "Quantity": 1, "UnitAmount": _money(inv["disb_pence"] - vat_disb),
                       "AccountCode": db.setting("xero_code_disb"), "TaxType": "NONE"})
     due = (datetime.date.fromisoformat(inv["issue_date"]) + datetime.timedelta(days=30)).isoformat()
     r = _call("PUT", "/Invoices", {"Invoices": [{"Type": "ACCREC", "Contact": contact, "Date": inv["issue_date"], "DueDate": due,
@@ -277,7 +282,7 @@ def sync() -> dict:
     since = db.setting("xero_since") or datetime.date.today().isoformat()
     sent = failed = 0
     with _lock:
-        for inv in db.rows("""SELECT * FROM invoices WHERE issue_date>=? AND id NOT IN
+        for inv in db.rows("""SELECT * FROM invoices WHERE issue_date>=? AND status='issued' AND COALESCE(kind,'bill')='bill' AND id NOT IN
                               (SELECT local_id FROM xero_sync WHERE kind='invoice' AND status IN ('sent','skip','manual'))""", since):
             try:
                 _mark("invoice", inv["id"], "sent", send_invoice(inv))

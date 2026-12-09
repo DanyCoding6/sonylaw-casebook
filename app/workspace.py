@@ -266,10 +266,11 @@ def suggest_time(user, day: str):
 
 # ---------- reports ----------
 
-def reports(user_rate):
+def reports(user_rate, start: str | None = None, end: str | None = None):
+    """The firm's figures for a period (default: this year so far). Unbilled time and money held are as at today."""
     today = datetime.date.today()
-    year_start = today.replace(month=1, day=1).isoformat()
-    month_start = today.replace(day=1).isoformat()
+    start = start or today.replace(month=1, day=1).isoformat()
+    end = end or today.isoformat()
     wip = db.rows("""SELECT t.matter_id, t.user_name, t.minutes, t.rate_pence, m.ref, m.title, c.name AS client
                      FROM time_entries t JOIN matters m ON m.id=t.matter_id JOIN clients c ON c.id=m.client_id
                      WHERE t.invoice_id IS NULL""")
@@ -283,19 +284,35 @@ def reports(user_rate):
         bp = by_person.setdefault(t["user_name"] or "?", {"name": t["user_name"] or "?", "minutes": 0, "value": 0})
         bp["minutes"] += t["minutes"]
         bp["value"] += v
+    bills = db.rows("""SELECT i.id, i.number, i.issue_date, i.kind, i.credit_of, i.net_pence, i.vat_pence, i.disb_pence, i.sent_at,
+                       i.created_by, i.matter_id, m.ref, c.name AS client, o.number AS credit_of_number
+                       FROM invoices i JOIN matters m ON m.id=i.matter_id JOIN clients c ON c.id=m.client_id
+                       LEFT JOIN invoices o ON o.id=i.credit_of
+                       WHERE i.status='issued' AND i.issue_date BETWEEN ? AND ? ORDER BY i.issue_date, i.number""", start, end)
     return {
+        "start": start, "end": end,
         "wip_matters": sorted(by_matter.values(), key=lambda r: -r["value"]),
         "wip_people": sorted(by_person.values(), key=lambda r: -r["value"]),
-        "billed_people": db.rows("""SELECT COALESCE(created_by,'?') AS name,
-                 SUM(CASE WHEN issue_date>=? THEN net_pence ELSE 0 END) AS month, SUM(net_pence) AS year
-                 FROM invoices WHERE issue_date>=? GROUP BY created_by ORDER BY year DESC""", month_start, year_start),
-        "time_people": db.rows("""SELECT user_name AS name, SUM(CASE WHEN entry_date>=? THEN minutes ELSE 0 END) AS month,
-                 SUM(minutes) AS year FROM time_entries WHERE entry_date>=? GROUP BY user_name ORDER BY year DESC""",
-                               month_start, year_start),
+        "bills": bills,
+        "billed_people": db.rows("""SELECT COALESCE(created_by,'?') AS name, SUM(net_pence) AS billed FROM invoices
+                 WHERE status='issued' AND issue_date BETWEEN ? AND ? GROUP BY created_by ORDER BY billed DESC""", start, end),
+        "time_people": db.rows("""SELECT user_name AS name, SUM(minutes) AS minutes FROM time_entries
+                 WHERE entry_date BETWEEN ? AND ? GROUP BY user_name ORDER BY minutes DESC""", start, end),
+        "payments": db.rows("""SELECT t.tx_date, t.kind, t.amount_pence, t.reference, t.method, i.number AS bill, m.ref, c.name AS client, t.matter_id
+                 FROM transactions t JOIN bank_accounts a ON a.id=t.bank_account_id LEFT JOIN invoices i ON i.id=t.invoice_id
+                 LEFT JOIN matters m ON m.id=t.matter_id LEFT JOIN clients c ON c.id=m.client_id
+                 WHERE a.kind='office' AND t.kind IN ('office_receipt','transfer_in') AND t.tx_date BETWEEN ? AND ?
+                 AND t.id NOT IN (SELECT reverses_id FROM transactions WHERE reverses_id IS NOT NULL)
+                 ORDER BY t.tx_date, t.id""", start, end),
+        "writeoffs": db.rows("""SELECT w.on_date, w.amount_pence, w.reason, w.written_off_by, i.number AS bill, m.ref, c.name AS client, w.matter_id
+                 FROM bill_writeoffs w JOIN invoices i ON i.id=w.invoice_id JOIN matters m ON m.id=w.matter_id
+                 JOIN clients c ON c.id=m.client_id WHERE w.on_date BETWEEN ? AND ? ORDER BY w.on_date""", start, end),
+        "vat": {"sales_net": sum(b["net_pence"] + b["disb_pence"] for b in bills), "vat": sum(b["vat_pence"] for b in bills),
+                "bills": sum(1 for b in bills if b["kind"] != "credit"), "credits": sum(1 for b in bills if b["kind"] == "credit")},
         "opened": db.rows("""SELECT area, COALESCE(matter_type, title) AS type, COUNT(*) AS n,
                  SUM(CASE WHEN status='Open' THEN 1 ELSE 0 END) AS open FROM matters
-                 WHERE created_at>=? GROUP BY area, COALESCE(matter_type, title) ORDER BY n DESC""", year_start),
+                 WHERE substr(created_at,1,10) BETWEEN ? AND ? GROUP BY area, COALESCE(matter_type, title) ORDER BY n DESC""", start, end),
         "referrers": db.rows("""SELECT COALESCE(NULLIF(referrer,''),'Not recorded') AS referrer, COUNT(*) AS n FROM matters
-                 WHERE created_at>=? GROUP BY 1 ORDER BY n DESC""", year_start),
-        "conflicts": db.rows("SELECT * FROM conflict_checks ORDER BY id DESC LIMIT 30"),
+                 WHERE substr(created_at,1,10) BETWEEN ? AND ? GROUP BY 1 ORDER BY n DESC""", start, end),
+        "conflicts": db.rows("SELECT * FROM conflict_checks WHERE substr(checked_at,1,10) BETWEEN ? AND ? ORDER BY id DESC LIMIT 30", start, end),
     }

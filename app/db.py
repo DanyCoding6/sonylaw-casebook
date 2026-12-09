@@ -139,6 +139,24 @@ def tx():
         raise
 
 
+@contextmanager
+def write_lock():
+    """A transaction that holds the database's write lock from the start, for money: the check
+    (is there enough of this client's money?) and the entry it allows can't be split by
+    someone else's entry. Joins a transaction already open on this thread."""
+    conn = _conn()
+    if conn.in_transaction:
+        yield conn
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
 INDEXES = """
 transactions(matter_id, bank_account_id); transactions(invoice_id); transactions(bank_account_id, tx_date);
 transactions(reverses_id); documents(matter_id, deleted_at); tasks(matter_id); tasks(assigned_to, done);

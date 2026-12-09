@@ -16,7 +16,7 @@ from . import db, crypto, bundles, ai, commands, ocr, backup, search, emails, mi
 from . import ask as askv
 from . import export as exporter
 from . import currency as currency_mod
-from . import mcpserver, xero, compliance, address, calwatch, meetbot, agents, review, workflows, access, portal
+from . import mcpserver, xero, compliance, address, calwatch, meetbot, agents, review, workflows, access, portal, billing, bankimport
 import urllib.parse
 
 app = FastAPI(openapi_url=None, title="Vellum", docs_url=None, redoc_url=None)
@@ -104,6 +104,8 @@ def _startup():
     db.init()
     search.init()
     accounts.init()
+    billing.init()
+    bankimport.init()
     lawupdates.init()
     currency.init()
     deadlines.init()
@@ -866,6 +868,7 @@ def del_time(tid: int, u=Depends(user)):
 class Disb(BaseModel):
     description: str
     amount: float
+    vat: bool = False
 
 
 class InvoiceIn(BaseModel):
@@ -874,46 +877,134 @@ class InvoiceIn(BaseModel):
     fixed_description: str = ""
     disbursements: list[Disb] = []
     vat: bool = True
+    draft: bool = False
+
+
+def _bill_call(fn, *a, **k):
+    try:
+        return fn(*a, **k)
+    except (billing.BillError, accounts.RuleError) as e:
+        raise HTTPException(400, str(e))
+
+
+def _bill(iid: int) -> dict:
+    _guard_row("SELECT matter_id AS mid FROM invoices WHERE id=?", iid)
+    return _bill_call(billing.get, iid)
+
+
+def _bill_pdf(inv: dict, draft: bool = False) -> bytes:
+    m = db.one("SELECT * FROM matters WHERE id=?", inv["matter_id"])
+    c = db.one("SELECT * FROM clients WHERE id=?", m["client_id"])
+    return practice.invoice_pdf(inv, m, c, None, draft=draft)
+
+
+def _bill_store(u):
+    def store(mid, filename, pdf):
+        d = store_document(mid, filename, pdf, "application/pdf", u["name"], u["username"], "Bills and accounts", audit=False)
+        search.index_document(d["id"])
+        return d["id"]
+    return store
+
+
+def _bill_out(inv: dict) -> dict:
+    inv["unpaid"] = accounts.invoice_unpaid(inv["id"])
+    inv["total"] = inv["net_pence"] + inv["vat_pence"] + inv["disb_pence"]
+    return inv
 
 
 @app.post("/api/matters/{mid}/invoices")
 def make_invoice(mid: int, body: InvoiceIn, u=Depends(user)):
-    m = matter_or_404(mid)
-    c = db.one("SELECT * FROM clients WHERE id=?", m["client_id"])
-    lines = []
-    time_rows = db.rows("SELECT * FROM time_entries WHERE matter_id=? AND invoice_id IS NULL ORDER BY entry_date", mid) \
-        if body.include_time else []
-    for t in time_rows:
-        amt = round(t["minutes"] / 60 * (t["rate_pence"] or user_rate(t["user_name"])))
-        lines.append({"date": date.fromisoformat(t["entry_date"]).strftime("%d/%m/%Y"), "description": t["description"],
-                      "time": f"{t['minutes'] // 60}h {t['minutes'] % 60:02d}m", "amount": amt})
-    if body.fixed_fee:
-        lines.append({"description": body.fixed_description or "Agreed fixed fee", "amount": round(body.fixed_fee * 100)})
-    net = sum(l["amount"] for l in lines)
-    disb = round(sum(d.amount for d in body.disbursements) * 100)
-    for d in body.disbursements:
-        lines.append({"description": f"Disbursement: {d.description}", "amount": round(d.amount * 100)})
-    if not net and not disb:
-        raise HTTPException(400, "There's nothing to bill: no unbilled time, fee or disbursements. "
-                                 "If you've recorded time, check the hourly rate is set in Settings.")
-    vat = round(net * 0.2) if body.vat else 0
-    inv = {"number": practice.next_invoice_number(), "issue_date": date.today().isoformat(),
-           "net_pence": net, "vat_pence": vat, "disb_pence": disb}
-    fee_lines = [l for l in lines if not l["description"].startswith("Disbursement: ")]
-    pdf = practice.invoice_pdf(inv, m, c, fee_lines + [l for l in lines if l not in fee_lines])
-    doc = store_document(mid, f"Invoice {inv['number']}.pdf", pdf, "application/pdf", u["name"], u["username"])
-    iid = db.run("INSERT INTO invoices(matter_id, number, issue_date, net_pence, vat_pence, disb_pence, document_id, created_by) VALUES (?,?,?,?,?,?,?,?)",
-                 mid, inv["number"], inv["issue_date"], net, vat, disb, doc["id"], u["name"])
-    for t in time_rows:
-        db.run("UPDATE time_entries SET invoice_id=? WHERE id=?", iid, t["id"])
-    search.index_document(doc["id"])
-    db.audit(u["username"], "invoice_created", mid, inv["number"])
-    return {"number": inv["number"], "document_id": doc["id"], "total": (net + vat + disb) / 100}
+    """A draft bill; issued straight away if asked and the person may issue bills."""
+    matter_or_404(mid)
+    inv = _bill_call(billing.draft, mid, u, user_rate, body.include_time, round(body.fixed_fee * 100), body.fixed_description,
+                     [{"description": d.description, "amount": round(d.amount * 100), "vat": d.vat} for d in body.disbursements if d.amount],
+                     body.vat)
+    if not body.draft and billing.can_issue(u)[0]:
+        inv = _bill_call(billing.issue, inv["id"], u, _bill_pdf, _bill_store(u))
+        return {"id": inv["id"], "status": "issued", "number": inv["number"], "document_id": inv["document_id"], "total": inv["total"] / 100}
+    return {"id": inv["id"], "status": "draft", "number": None, "document_id": None, "total": inv["total"] / 100}
+
+
+@app.get("/api/invoices/{iid}")
+def get_bill(iid: int, u=Depends(user)):
+    inv = _bill_out(_bill(iid))
+    inv["can_issue"], inv["why_not"] = billing.can_issue(u)
+    if inv["status"] == "draft":
+        inv["unbilled_time"] = [billing.time_line(t, user_rate) for t in
+                                db.rows("SELECT * FROM time_entries WHERE matter_id=? AND invoice_id IS NULL ORDER BY entry_date", inv["matter_id"])]
+    return inv
+
+
+@app.patch("/api/invoices/{iid}")
+def change_bill(iid: int, body: dict, u=Depends(user)):
+    """Change a draft: new lines (time lines can be taken out), VAT on fees, or add_time: unbilled time entry ids."""
+    inv = _bill(iid)
+    lines = body.get("lines", inv["lines"])
+    add = [int(x) for x in body.get("add_time") or []]
+    if add:
+        if inv["status"] != "draft":
+            raise HTTPException(400, "This bill has been issued, so it can't be changed.")
+        with db.write_lock():
+            for t in db.rows(f"SELECT * FROM time_entries WHERE matter_id=? AND invoice_id IS NULL AND id IN ({','.join('?' * len(add))})",
+                             inv["matter_id"], *add):
+                db.run("UPDATE time_entries SET invoice_id=? WHERE id=?", iid, t["id"])
+                inv["lines"].append(billing.time_line(t, user_rate))
+            db.run("UPDATE invoices SET lines_json=? WHERE id=?", json.dumps(inv["lines"]), iid)
+        lines = inv["lines"]
+    return _bill_out(_bill_call(billing.update_draft, iid, lines, bool(body.get("vat", inv["fee_vat"])), u))
+
+
+@app.delete("/api/invoices/{iid}")
+def discard_bill(iid: int, u=Depends(user)):
+    _bill(iid)
+    _bill_call(billing.discard, iid, u)
+    return {"ok": True}
+
+
+@app.get("/api/invoices/{iid}/preview")
+def preview_bill(iid: int, u=Depends(user)):
+    inv = _bill(iid)
+    return Response(_bill_pdf(inv, draft=inv["status"] == "draft"), media_type="application/pdf",
+                    headers={"Content-Disposition": 'inline; filename="Draft bill.pdf"', "Cache-Control": "no-store"})
+
+
+@app.post("/api/invoices/{iid}/issue")
+def issue_bill(iid: int, u=Depends(user)):
+    _bill(iid)
+    return _bill_out(_bill_call(billing.issue, iid, u, _bill_pdf, _bill_store(u)))
+
+
+@app.post("/api/invoices/{iid}/sent")
+def bill_sent(iid: int, body: dict, u=Depends(user)):
+    _bill(iid)
+    return _bill_out(_bill_call(billing.mark_sent, iid, body.get("date") or "", u))
+
+
+@app.post("/api/invoices/{iid}/credit")
+def credit_bill(iid: int, body: dict, u=Depends(user)):
+    _bill(iid)
+    try:
+        amount = round(float(body.get("amount")) * 100)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Enter the amount to take off the bill.")
+    def pdf(cn):
+        return _bill_pdf(cn)
+    return _bill_out(_bill_call(billing.credit, iid, amount, body.get("reason") or "", u, accounts.invoice_unpaid, pdf, _bill_store(u)))
+
+
+@app.post("/api/invoices/{iid}/write-off")
+def write_off_bill(iid: int, body: dict, u=Depends(user)):
+    _bill(iid)
+    try:
+        amount = round(float(body.get("amount")) * 100)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Enter the amount to write off.")
+    return _bill_out(_bill_call(billing.write_off, iid, amount, body.get("reason") or "", u, accounts.invoice_unpaid))
 
 
 # ---------- firm settings & letter templates ----------
 
-SETTING_KEYS = ("firm_name", "firm_address", "firm_sra", "firm_vat", "firm_bank", "hourly_rate", "invoice_start", "phone_url", "bookings_ics_url", "oanda_api_key", "retention_years", "address_api_key", "idle_minutes", "payment_approval_over", "firm_phone", "firm_email")
+SETTING_KEYS = ("firm_name", "firm_address", "firm_sra", "firm_vat", "firm_bank", "hourly_rate", "invoice_start", "phone_url", "bookings_ics_url", "oanda_api_key", "retention_years", "address_api_key", "idle_minutes", "payment_approval_over", "firm_phone", "firm_email", "bills_need_approval")
 
 
 @app.get("/api/admin/settings")
@@ -1532,8 +1623,12 @@ def get_matter(mid: int, u=Depends(user)):
     m["time"] = db.rows("SELECT * FROM time_entries WHERE matter_id=? ORDER BY entry_date DESC, id DESC", mid)
     m["invoices"] = db.rows("SELECT * FROM invoices WHERE matter_id=? ORDER BY id DESC", mid)
     m["funds_requests"] = db.rows("SELECT * FROM funds_requests WHERE matter_id=? ORDER BY id DESC", mid)
+    m["writeoffs"] = db.rows("SELECT * FROM bill_writeoffs WHERE matter_id=? ORDER BY id DESC", mid)
     for i in m["invoices"]:
         i["unpaid"] = accounts.invoice_unpaid(i["id"])
+        i["written_off"] = sum(w["amount_pence"] for w in m["writeoffs"] if w["invoice_id"] == i["id"])
+        i.pop("lines_json", None)
+    m["can_issue_bills"] = billing.can_issue(access.current() or {})[0]
     m.update(accounts.matter_summary(mid))
     m["banks"] = db.rows("SELECT id, name, kind FROM bank_accounts ORDER BY kind, id")
     m["id_check"] = compliance.id_status(m["client_id"])
@@ -2161,15 +2256,32 @@ def timesheet(day: str = "", u=Depends(user)):
 
 # ---------------- reports ----------------
 
+def _period(start: str, end: str) -> tuple[str, str]:
+    try:
+        s = date.fromisoformat(start).isoformat() if start else date.today().replace(month=1, day=1).isoformat()
+        e = date.fromisoformat(end).isoformat() if end else date.today().isoformat()
+    except ValueError:
+        raise HTTPException(400, "Dates should look like 2026-12-31")
+    if s > e:
+        raise HTTPException(400, "The start date is after the end date.")
+    return s, e
+
+
 @app.get("/api/reports")
-def reports(u=Depends(admin)):
-    r = workspace.reports(user_rate)
+def reports(start: str = "", end: str = "", u=Depends(admin)):
+    r = workspace.reports(user_rate, *_period(start, end))
+    unpaid_now = accounts.all_unpaid()
+    off = {x["iid"]: x["w"] for x in db.rows("SELECT invoice_id AS iid, SUM(amount_pence) AS w FROM bill_writeoffs GROUP BY invoice_id")}
+    for b in r["bills"]:
+        b["total"] = b["net_pence"] + b["vat_pence"] + b["disb_pence"]
+        b["unpaid"] = unpaid_now.get(b["id"], 0)
+        b["written_off"] = off.get(b["id"], 0)
     today = date.today()
     aged = {"0-30": 0, "31-60": 0, "61-90": 0, "Over 90": 0}
     debtors = []
     all_unpaid = accounts.all_unpaid()
     for i in db.rows("""SELECT i.*, m.ref, c.name AS client FROM invoices i JOIN matters m ON m.id=i.matter_id
-                        JOIN clients c ON c.id=m.client_id"""):
+                        JOIN clients c ON c.id=m.client_id WHERE i.status='issued' AND COALESCE(i.kind,'bill')='bill'"""):
         unpaid = all_unpaid.get(i["id"], 0)
         if unpaid <= 0:
             continue
@@ -2186,6 +2298,48 @@ def reports(u=Depends(admin)):
                                      for m in db.rows("SELECT m.id, m.ref, c.name AS client FROM matters m JOIN clients c ON c.id=m.client_id"))
                          if x["held"]]
     return r
+
+
+REPORT_CSV = {
+    "bills": ("Bills and credit notes", ["Date", "Number", "Type", "Against", "Client", "Matter", "Fees", "VAT", "Disbursements", "Total",
+                                         "Unpaid now", "Sent to client", "By"],
+              lambda b: [b["issue_date"], b["number"], "Credit note" if b["kind"] == "credit" else "Bill", b.get("credit_of_number") or "",
+                         b["client"], b["ref"], b["net_pence"], b["vat_pence"], b["disb_pence"], b["total"], b["unpaid"], b.get("sent_at") or "",
+                         b["created_by"] or ""]),
+    "payments": ("Payments received", ["Date", "Client", "Matter", "Bill", "How", "From client account", "Amount", "Reference"],
+                 lambda p: [p["tx_date"], p["client"] or "", p["ref"] or "", p["bill"] or "", p["method"] or "",
+                            "Yes" if p["kind"] == "transfer_in" else "No", p["amount_pence"], p["reference"] or ""]),
+    "debtors": ("Who owes us", ["Client", "Matter", "Bill", "Bill date", "Days", "Unpaid"],
+                lambda d: [d["client"], d["ref"], d["number"], d["issue_date"], d["days"], d["unpaid"]]),
+    "wip": ("Unbilled time", ["Client", "Matter", "Minutes", "Value"], lambda w: [w["client"], w["ref"], w["minutes"], w["value"]]),
+    "time": ("Time recorded", ["Person", "Minutes"], lambda t: [t["name"], t["minutes"]]),
+    "writeoffs": ("Write-offs", ["Date", "Client", "Matter", "Bill", "Amount", "Reason", "By"],
+                  lambda w: [w["on_date"], w["client"], w["ref"], w["bill"], w["amount_pence"], w["reason"], w["written_off_by"]]),
+    "client_money": ("Client money held", ["Client", "Matter", "Held"], lambda c: [c["client"], c["ref"], c["held"]]),
+}
+_MONEY_COLS = {"Fees", "VAT", "Disbursements", "Total", "Unpaid now", "Amount", "Unpaid", "Value", "Held"}
+
+
+@app.get("/api/reports/export")
+def report_csv(what: str, start: str = "", end: str = "", u=Depends(admin)):
+    """One report as a spreadsheet (CSV opens in Excel). Money in pounds."""
+    import csv
+    if what not in REPORT_CSV:
+        raise HTTPException(404, "Unknown report")
+    r = reports(start, end, u)
+    title, head, row = REPORT_CSV[what]
+    data = {"wip": r["wip_matters"], "time": r["time_people"], "client_money": r["client_money"]}.get(what, r.get(what))
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(head)
+    for x in data:
+        vals = row(x)
+        w.writerow([f"{v / 100:.2f}" if h in _MONEY_COLS and isinstance(v, int) else
+                    ("'" + v if isinstance(v, str) and v[:1] in ("=", "+", "-", "@") else v) for h, v in zip(head, vals)])
+    db.audit(u["username"], "report_downloaded", None, f"{title} {r['start']} to {r['end']}")
+    name = f"{title} {r['start']} to {r['end']}.csv"
+    return Response("\ufeff" + buf.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "no-store"})
 
 
 # ---------------- accounts ----------------
@@ -2379,16 +2533,19 @@ def accounts_overview(u=Depends(user)):
         b["transactions"] = db.rows("""SELECT t.*, m.ref, c.name AS client FROM transactions t LEFT JOIN matters m ON m.id=t.matter_id
                                        LEFT JOIN clients c ON c.id=m.client_id WHERE t.bank_account_id=? ORDER BY t.tx_date DESC, t.id DESC LIMIT 100""", b["id"])
     bills = db.rows("""SELECT i.*, m.ref, c.name AS client FROM invoices i JOIN matters m ON m.id=i.matter_id
-                       JOIN clients c ON c.id=m.client_id ORDER BY i.issue_date DESC, i.id DESC""")
+                       JOIN clients c ON c.id=m.client_id ORDER BY i.status='draft' DESC, i.issue_date DESC, i.id DESC""")
     unpaid = accounts.all_unpaid()
+    off = {r["iid"]: r["w"] for r in db.rows("SELECT invoice_id AS iid, SUM(amount_pence) AS w FROM bill_writeoffs GROUP BY invoice_id")}
     for i in bills:
         i["unpaid"] = unpaid.get(i["id"], 0)
+        i["written_off"] = off.get(i["id"], 0)
+        i.pop("lines_json", None)
     for b in banks:
         _mask_hidden(b["transactions"], u)
     return {"banks": banks, "ledgers": _mask_hidden(accounts.client_ledgers(), u, "id"), "bills": _mask_hidden(bills, u),
             "reconciliations": db.rows("""SELECT r.*, a.name AS bank FROM reconciliations r JOIN bank_accounts a ON a.id=r.bank_account_id
                                           ORDER BY r.id DESC LIMIT 20"""),
-            "due": accounts.reconciliation_due()}
+            "due": accounts.reconciliation_due(), "bills_need_approval": billing.approval_needed()}
 
 
 class RecIn(BaseModel):
@@ -2410,8 +2567,55 @@ def sign_off(rid: int, u=Depends(admin)):
         raise HTTPException(404)
     if r["difference_pence"] and not (r["explanation"] or "").strip():
         raise HTTPException(400, "This reconciliation doesn't balance. Add an explanation of the difference before signing off.")
+    if r["signed_off_at"]:
+        raise HTTPException(400, f"Already signed off by {r['signed_off_by']}.")
+    others = db.one("SELECT COUNT(*) n FROM users WHERE role='admin' AND name!=?", u["name"])["n"]
+    if r["prepared_by"] == u["name"] and others:
+        raise HTTPException(400, "Another manager needs to sign this off: it shouldn't be checked by the person who prepared it.")
     db.run("UPDATE reconciliations SET signed_off_by=?, signed_off_at=CURRENT_TIMESTAMP WHERE id=?", u["name"], rid)
     db.audit(u["username"], "reconciliation_signed_off", None, str(rid))
+    return {"ok": True}
+
+
+def _bank_call(fn, *a, **k):
+    try:
+        return fn(*a, **k)
+    except (bankimport.ImportError_, accounts.RuleError) as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/accounts/banks/{bid}/statement")
+async def import_statement(bid: int, file: UploadFile = File(...), u=Depends(admin)):
+    data = await file.read(bankimport.MAX_BYTES + 1)
+    return _bank_call(bankimport.import_file, bid, file.filename, data, u)
+
+
+@app.get("/api/accounts/banks/{bid}/lines")
+def statement_lines(bid: int, show: str = "open", u=Depends(admin)):
+    b = db.one("SELECT * FROM bank_accounts WHERE id=?", bid)
+    if not b:
+        raise HTTPException(404, "Not found")
+    last = bankimport.latest(bid)
+    if last:
+        last["cashbook_pence"] = accounts.cashbook_balance(bid, last["last_date"])
+    return {"bank": b, "lines": bankimport.lines(bid, show), "latest": last,
+            "counts": {r["status"]: r["n"] for r in db.rows("SELECT status, COUNT(*) n FROM statement_lines WHERE bank_account_id=? GROUP BY status", bid)}}
+
+
+@app.post("/api/accounts/banks/{bid}/match")
+def rematch_statement(bid: int, u=Depends(admin)):
+    return _bank_call(bankimport.match, bid)
+
+
+@app.post("/api/bank-lines/{lid}/record")
+def record_statement_line(lid: int, body: dict, u=Depends(admin)):
+    return _bank_call(bankimport.record_line, lid, body.get("kind") or "", body.get("matter_id") or None,
+                      body.get("invoice_id") or None, body.get("description") or "", u)
+
+
+@app.post("/api/bank-lines/{lid}/ignore")
+def ignore_statement_line(lid: int, body: dict, u=Depends(admin)):
+    _bank_call(bankimport.ignore_line, lid, body.get("note") or "", u)
     return {"ok": True}
 
 

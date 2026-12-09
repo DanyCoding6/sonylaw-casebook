@@ -199,8 +199,9 @@ def run(kind: str, header, body, mapping: dict, username: str) -> dict:
                 owed, cm = _money(_get(row, mapping, "owed")), _money(_get(row, mapping, "client_money"))
                 today = date.today().isoformat()
                 if owed > 0:   # unpaid bills carried over as one opening bill, so payments can be set against it
-                    db.run("INSERT INTO invoices(matter_id, number, issue_date, net_pence, vat_pence, disb_pence, created_by) VALUES (?,?,?,?,?,?,?)",
-                           m["id"], f"OPEN-{ref}", today, owed, 0, 0, "Import")
+                    db.run("""INSERT INTO invoices(matter_id, number, issue_date, net_pence, vat_pence, disb_pence, created_by, status, kind,
+                              sent_at, fee_vat) VALUES (?,?,?,?,?,?,?,'issued','bill',?,0)""",
+                           m["id"], f"OPEN-{ref}", today, owed, 0, 0, "Import", today)
                 if cm > 0:
                     from . import accounts
                     accounts.record("client_receipt", m["id"], cm, today, "Opening balance from the previous system", "Import")
