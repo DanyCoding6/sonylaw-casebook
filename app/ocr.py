@@ -54,6 +54,9 @@ def make_searchable(pdf: bytes) -> bytes:
     return buf.getvalue()
 
 
+PENDING: set = set()      # documents waiting to be read; the case summary waits for these
+
+
 def process(doc_id: int, scan: bool = False):
     from . import search, voice
     d = db.one("SELECT filename, mime FROM documents WHERE id=?", doc_id)
@@ -69,11 +72,16 @@ def process(doc_id: int, scan: bool = False):
         except Exception:
             pass
         if scan:
-            try:
-                from . import deadlines
-                deadlines.scan(doc_id)      # put any deadlines or hearings on the to-do list
-            except Exception:
-                pass
+            from . import benefits, casesummary, deadlines, payslips
+            for step in (deadlines.scan,          # put any deadlines or hearings on the to-do list
+                         benefits.scan,           # PIP and other benefits that change the income rule
+                         payslips.scan,           # missing payslip months, Category A or B
+                         casesummary.document_arrived):   # the case summary at the top of the matter
+                try:
+                    step(doc_id)
+                except Exception:
+                    pass
+        PENDING.discard(doc_id)
 
 
 def _ocr(doc_id: int):
@@ -99,8 +107,14 @@ _lock = threading.Lock()
 
 def process_later(doc_ids, scan: bool = False):
     """scan=True: also look for deadlines (new emails and uploads, not imports or our own drafts)."""
+    doc_ids = list(doc_ids)
+    PENDING.update(doc_ids)
+
     def run():
         with _lock:               # one at a time so the office PC stays responsive
             for i in doc_ids:
-                process(i, scan)
+                try:
+                    process(i, scan)
+                finally:
+                    PENDING.discard(i)
     threading.Thread(target=run, daemon=True).start()

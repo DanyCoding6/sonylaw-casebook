@@ -684,8 +684,8 @@ async function viewMail() {
       <td class="num"><button class="secondary small" data-rmbox="${b.id}">Disconnect</button></td></tr>`).join("")}</table>
       <p><button class="secondary" id="checknow">Check for new emails now</button></p>` : ""}
     ${mine.length ? "" : `<form id="mbf" class="form" autocomplete="off">
-      <p class="muted" style="margin-top:0">Connect your work email once. Vellum only reads it, never sends or deletes, and never marks emails as read.
-      Your email password is stored encrypted.</p>
+      <p class="muted" style="margin-top:0">Connect your work email once. Vellum reads it to file emails, and sends from it only when you press Send on an
+      email you've checked in Vellum. It never deletes anything or marks emails as read. Your email password is stored encrypted.</p>
       <div class="row"><div><label>Email address</label><input name="address" type="email" required placeholder="e.g. name@yourfirm.co.uk"></div>
       <div><label>Email password</label><input name="password" type="password" required autocomplete="new-password"></div></div>
       <div class="row"><div><label>File emails from the last</label><select name="days_back"><option value="7">7 days</option><option value="30" selected>30 days</option><option value="90">3 months</option><option value="365">12 months</option></select></div>
@@ -1592,6 +1592,132 @@ async function downloadPost(url, body, filename) {
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 
+// ---------- case summary at the top of the matter ----------
+const KIND_LABEL = { deadline: "Deadline", expiry: "Expires", hearing: "Hearing", milestone: "Milestone", missed: "Missed" };
+const PROSPECT = { strong: "good", arguable: "wait", weak: "bad", unclear: "" };
+function caseSummaryHtml(m) {
+  const v = m.case_summary || {}, s = v.summary, d = s && s.data;
+  const busy = s && (s.status === "working" || (s.now && s.now.status === "working"));
+  const failed = s && (s.status === "failed" || (s.now && s.now.status === "failed")) ? (s.now ? s.now.error : s.error) : "";
+  const hist = m.area === "immigration" ? "Immigration history" : "History";
+  if (!d) {
+    if (v.ask_takeover) return `<section class="csum csum-empty" id="csum"><div class="csum-q"><b>New client.</b> Have you taken this file over from another firm or adviser?
+      <div class="csum-qb"><button class="small" data-takeover="1">Yes, taken over</button><button class="small secondary" data-takeover="0">No, new instructions</button></div></div>
+      <p class="muted small" style="margin:8px 0 0">Either way, add the documents and Vellum reads them all: a case summary, the ${hist.toLowerCase()}, every key date and the options appear here.</p></section>`;
+    if (busy) return `<section class="csum csum-empty" id="csum"><div class="csum-busy"><span class="spin"></span> Reading ${v.docs} document${v.docs === 1 ? "" : "s"} and writing the case summary. This takes a few minutes: carry on working.</div></section>`;
+    if (failed) return `<section class="csum csum-empty" id="csum"><p class="small" style="margin:0"><b>The case summary couldn't be written.</b> ${esc(failed)} <button class="link" id="csgo">Try again</button></p></section>`;
+    if (!v.docs || m.status !== "Open") return m.taken_over === 1 ? `<section class="csum csum-empty" id="csum"><p class="small" style="margin:0"><b>Taken over from another firm.</b> Drag the whole old file into the documents on the right. Vellum reads all of it and writes the case summary, key dates, options and what's missing.</p></section>` : "";
+    return `<section class="csum csum-empty" id="csum"><p class="small" style="margin:0">${v.ai ? `<button class="small" id="csgo">Write a case summary</button> <span class="muted">Vellum reads all ${v.docs} documents: a summary, the ${hist.toLowerCase()}, key dates, the options and what's missing.</span>` : `<span class="muted">Case summaries need AI, which is switched off on this server.</span>`}</p></section>`;
+  }
+  const today0 = today();
+  const dates = d.key_dates.filter((k) => k.date || k.kind === "missed").sort((a, b) => (a.date || "").localeCompare(b.date || ""));
+  const soon = dates.filter((k) => k.kind === "missed" || (k.date >= today0 && k.kind !== "milestone"));
+  const dateRow = (k) => { const days = k.date ? Math.round((new Date(k.date) - new Date(today0)) / 864e5) : null;
+    const cls = k.kind === "missed" ? "bad" : days !== null && days <= 14 && days >= 0 ? "warn" : "";
+    return `<li class="${cls ? "csd-" + cls : ""}"><span class="csd-date">${k.date ? ukDate(k.date) : "Date unclear"}</span><span class="csd-what"><span class="pill ${cls === "warn" ? "wait" : cls}">${KIND_LABEL[k.kind] || ""}</span> ${esc(k.what)}${days !== null && days >= 0 && k.kind !== "milestone" ? ` <span class="muted small">${days === 0 ? "today" : days === 1 ? "tomorrow" : "in " + days + " days"}</span>` : ""}
+      <span class="muted small csd-how">${esc(k.how_worked_out)}${k.source ? " · " + esc(k.source) : ""}</span></span></li>`; };
+  const rec = d.options.find((o) => o.title === d.recommended.option);
+  const checked = s.checked_by ? `checked by ${esc(s.checked_by)} on ${ukDate(s.checked_at.slice(0, 10))}` : `<b class="warntext">not checked yet</b>`;
+  return `<section class="csum" id="csum">
+    <header class="csum-head"><div class="grow"><h2>Case summary</h2>
+      <div class="muted small">Written by AI from ${s.docs_count} document${s.docs_count === 1 ? "" : "s"} on ${ukDate(s.finished_at.slice(0, 10))} · ${checked}${s.cost_gbp ? ` · £${s.cost_gbp.toFixed(2)}` : ""}</div></div>
+      <div class="csum-actions">${busy ? `<span class="muted small"><span class="spin"></span> Updating…</span>` : s.new_docs ? `<button class="small" id="csgo">Update: ${s.new_docs} new document${s.new_docs === 1 ? "" : "s"}</button>` : ""}
+        ${!s.checked_by ? `<button class="small secondary" id="cscheck">I've checked it</button>` : ""}<button class="icon" id="csmore" title="More"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg></button></div></header>
+    ${failed && !busy ? `<p class="small bad-text">The last update failed: ${esc(failed)}</p>` : ""}
+    <p class="csum-route">${esc(d.route)}</p>
+    ${d.type_check && d.type_check.fits === "no" ? `<div class="csum-mismatch"><b>Check the matter type.</b> This matter is set up as ${esc(m.matter_type || m.title)}, but ${esc(d.type_check.note)} <button class="link small" id="cstype">Change the matter type</button></div>` : ""}
+    <p class="csum-text">${esc(d.summary)}</p>
+    <div class="csum-grid">
+      <div><h4>Key dates</h4>${soon.length ? `<ul class="csd">${soon.slice(0, 6).map(dateRow).join("")}</ul>` : `<p class="muted small">No deadlines found.</p>`}
+        ${soon.length > 6 ? `<p class="muted small">${soon.length - 6} more below.</p>` : ""}</div>
+      <div><h4>Position today</h4><p class="small">${esc(d.current_status)}</p>
+        ${d.route_detail ? `<h4>Route</h4><p class="small"><b>${esc(d.route_detail.route)}.</b> ${esc(d.route_detail.stage)}</p>${d.route_detail.requirements.length ? `<ul class="small csreq">${d.route_detail.requirements.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>` : ""}<p class="muted small">From: ${esc(d.route_detail.basis)}</p>` : ""}
+        <h4>Rules applied</h4><p class="small${d.rule_changes ? " csum-rules" : ""}">${d.advice_date && d.advice_date > today0 ? `For an application made on <b>${ukDate(d.advice_date)}</b>.` : "For an application made now."}${d.rule_changes ? " " + esc(d.rule_changes) : ""}
+          <button class="link small" id="csapply">${m.apply_on ? "Change the application date" : "Applying later?"}</button></p>
+        <h4>Best option on the file</h4><p class="small"><b>${esc(d.recommended.option)}</b>${rec ? ` <span class="pill ${PROSPECT[rec.prospects]}">${esc(rec.prospects)}</span>` : ""}<br>${esc(d.recommended.why)}</p></div>
+    </div>
+    <details class="csum-more"${m.taken_over === 1 && d.missing.length ? " open" : ""}><summary>Full summary: ${esc(hist.toLowerCase())}, ${d.options.length} option${d.options.length === 1 ? "" : "s"}, ${d.missing.length} thing${d.missing.length === 1 ? "" : "s"} missing</summary>
+      ${dates.length > soon.length || soon.length > 6 ? `<h4>All dates</h4><ul class="csd">${dates.map(dateRow).join("")}</ul>` : ""}
+      <h4>${hist}</h4>${d.history.length ? `<table class="cstable"><tbody>${d.history.map((h) => `<tr><td class="nowrap">${esc(h.date)}</td><td>${esc(h.event)}</td><td class="muted small">${esc(h.source)}</td></tr>`).join("")}</tbody></table>` : `<p class="muted small">Nothing found.</p>`}
+      <h4>Options</h4>${d.options.map((o) => `<div class="csopt${o.title === d.recommended.option ? " best" : ""}"><div class="csopt-h"><b>${esc(o.title)}</b> <span class="pill ${PROSPECT[o.prospects]}">${esc(o.prospects)}</span>${o.title === d.recommended.option ? ` <span class="pill good">Best on the file</span>` : ""}${o.deadline ? ` <span class="muted small">By ${esc(o.deadline)}</span>` : ""}</div>
+        <p class="small">${esc(o.what_it_involves)}</p><p class="small"><span class="muted">Requirements:</span> ${esc(o.requirements)}</p><p class="small"><span class="muted">Risks:</span> ${esc(o.risks)}</p></div>`).join("")}
+      ${d.worth_checking.length ? `<h4>Worth checking</h4><ul class="small">${d.worth_checking.map((w) => `<li><b>${esc(w.point)}</b> ${esc(w.why)}${w.source ? ` <span class="muted">(${esc(w.source)})</span>` : ""}</li>`).join("")}</ul>` : ""}
+      ${d.missing.length ? `<h4>Missing for a full review</h4><ul class="small csmiss">${d.missing.map((x) => `<li>${esc(x.item)} <span class="muted">· ask ${esc(x.ask)}</span><div class="muted">${esc(x.why)}</div></li>`).join("")}</ul>
+        <div class="csum-qb">${d.missing.some((x) => x.ask === "client") ? `<button class="small" data-askmiss="client">Email the client for these</button>` : ""}${d.missing.some((x) => x.ask === "previous representatives") ? `<button class="small secondary" data-askmiss="previous representatives">Ask the previous firm for the file</button>` : ""}</div>` : ""}
+      <p class="small"><span class="muted">Is this the whole file?</span> ${esc(d.file_complete)}. ${esc(d.file_complete_note)}</p>
+      ${(d.not_fully_read || []).length ? `<p class="muted small">Some long documents were only partly read: ${esc(d.not_fully_read.join(", "))}.</p>` : ""}
+      <p class="muted small">A draft for the solicitor: check it before relying on it. Key dates are already on the to-do list.</p>
+    </details></section>`;
+}
+function wireCaseSummary(el, m) {
+  const v = m.case_summary || {}, s = v.summary;
+  el.querySelectorAll("[data-takeover]").forEach((b) => (b.onclick = async () => {
+    const yes = b.dataset.takeover === "1";
+    const r = await api(`/api/matters/${m.id}/taken-over`, { method: "POST", body: { yes } });
+    toast(yes ? (r.started ? "Noted. Vellum will read the file in a moment." : "Noted. Add the whole old file and Vellum will read it.") : "Noted.");
+    route(); }));
+  const go = el.querySelector("#csgo");
+  if (go) go.onclick = async () => { go.disabled = true;
+    try { await api(`/api/matters/${m.id}/case-summary`, { method: "POST" }); toast("Reading the file. The summary appears here in a few minutes."); route(); }
+    catch (e) { toast(e.message, true); go.disabled = false; } };
+  const ty = el.querySelector("#cstype"); if (ty) ty.onclick = () => editMatter(m);
+  const ap = el.querySelector("#csapply");
+  if (ap) ap.onclick = () => {
+    const b = openModal("When will the application go in?", `<form class="form" id="apf"><p class="muted" style="margin-top:0">If the client won't apply straight away, give the date. The case summary then applies the rules that will be in force on that date, including any changes coming in before then.</p>
+      <label>Application planned for</label><input type="date" name="apply_on" value="${esc(m.apply_on || "")}" min="${today()}">
+      <div class="modal-foot">${m.apply_on ? `<button type="button" class="secondary" id="apnow">They're applying now</button>` : ""}<button>Save and update the summary</button></div></form>`);
+    const save = async (val) => { await api(`/api/matters/${m.id}`, { method: "PATCH", body: { apply_on: val } }); closeModal();
+      try { await api(`/api/matters/${m.id}/case-summary`, { method: "POST" }); toast("Saved. Updating the summary for that date."); } catch (e) { toast(e.message, true); } route(); };
+    b.querySelector("#apf").onsubmit = (e) => { e.preventDefault(); const v = new FormData(e.target).get("apply_on"); if (!v) return toast("Pick a date", true); save(v); };
+    const now = b.querySelector("#apnow"); if (now) now.onclick = () => save("");
+  };
+  const ck = el.querySelector("#cscheck");
+  if (ck) ck.onclick = async () => { await api(`/api/case-summaries/${s.id}/checked`, { method: "POST" }); toast("Marked as checked by you"); route(); };
+  const more = el.querySelector("#csmore");
+  if (more) more.onclick = (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); showMenu(r.right - 250, r.bottom + 6, [
+    { label: "Save it to the file (Word)", fn: async () => { const x = await api(`/api/case-summaries/${s.id}/save`, { method: "POST" }); toast(`Saved to Drafts as ${x.filename}`); route(); } },
+    { label: "Email the client the options", fn: () => askAssistant(m.id, OPTIONS_PROMPT(0, "")) },
+    { label: "Write it again from the whole file", fn: async () => { try { await api(`/api/matters/${m.id}/case-summary`, { method: "POST" }); toast("Reading the file again"); route(); } catch (err) { toast(err.message, true); } } }]); };
+  el.querySelectorAll("[data-askmiss]").forEach((b) => (b.onclick = () => {
+    const who = b.dataset.askmiss;
+    askForMissing(m, s.data.missing.filter((x) => x.ask === who).map((x) => x.item), { who, why: "So that we can review your case fully" }); }));
+  if (s && (s.status === "working" || (s.now && s.now.status === "working")) || (!s && v.docs && v.automatic && !v.ask_takeover)) pollSummary(m);
+}
+let SUMTIMER = null;
+function pollSummary(m) {
+  clearTimeout(SUMTIMER);
+  SUMTIMER = setTimeout(async () => {
+    if (!location.hash.startsWith(`#/matter/${m.id}`) || !document.getElementById("csum") && !document.querySelector(".lp")) return;
+    const v = await api(`/api/matters/${m.id}/case-summary`).catch(() => null);
+    if (!v) return;
+    const was = JSON.stringify(m.case_summary && m.case_summary.summary && [m.case_summary.summary.id, m.case_summary.summary.status, (m.case_summary.summary.now || {}).status]);
+    const now = JSON.stringify(v.summary && [v.summary.id, v.summary.status, (v.summary.now || {}).status]);
+    if (was !== now) route(); else pollSummary(m);
+  }, 8000);
+}
+
+// ---------- what Vellum spotted on the file ----------
+function flagsHtml(m) {
+  const f = m.flags || [];
+  if (!f.length) return "";
+  return `<section class="flags" id="flags"><h4>Worth checking</h4>${f.map((x) => `<div class="flag" data-flag="${x.id}">
+    <div class="flag-t"><b>${esc(x.title)}</b></div>
+    <p class="small flag-d">${esc(x.detail)}</p><button class="link small flag-more" type="button">Read all</button>
+    ${x.sources.length ? `<p class="muted small">Seen in: ${x.sources.map((s) => `<a href="/api/documents/${s.doc_id}/file" target="_blank" rel="noopener">${esc(s.filename)}</a>${s.lines && s.lines.length ? ` <span class="quote">“${esc(s.lines[0])}”</span>` : ""}`).join(" · ")}</p>` : ""}
+    <div class="flag-b">${x.ask.length ? `<button class="small" data-flagask="${x.id}">Ask the client for these</button>` : ""}<button class="small secondary" data-flagset="checked">I've checked this</button><button class="link small" data-flagset="not_relevant">Not relevant</button></div></div>`).join("")}</section>`;
+}
+function wireFlags(el, m) {
+  el.querySelectorAll(".flag-d").forEach((p) => { if (p.scrollHeight <= p.clientHeight + 2) p.nextElementSibling.remove(); });
+  el.querySelectorAll(".flag-more").forEach((b) => (b.onclick = () => { const p = b.previousElementSibling; p.classList.toggle("open"); b.textContent = p.classList.contains("open") ? "Show less" : "Read all"; }));
+  el.querySelectorAll("[data-flagset]").forEach((b) => (b.onclick = async () => {
+    const id = b.closest("[data-flag]").dataset.flag;
+    await api(`/api/flags/${id}`, { method: "POST", body: { status: b.dataset.flagset } });
+    toast(b.dataset.flagset === "checked" ? "Marked as checked" : "Hidden: marked not relevant"); route(); }));
+  el.querySelectorAll("[data-flagask]").forEach((b) => (b.onclick = () => {
+    const f = m.flags.find((x) => x.id === +b.dataset.flagask);
+    askForMissing(m, f.ask, { why: "So that your application has everything it needs" }); }));
+}
+
 // ---------- the matter: details on the left, correspondence on the right ----------
 let CORR = { folder: "", type: "", sort: "new", q: "", deleted: false, nav: true };
 const ICONS = {
@@ -1639,7 +1765,7 @@ async function tabOverview(el, m) {
   const c = m.client;
   const byRole = {};
   m.cards.forEach((k) => (byRole[k.role] = byRole[k.role] || []).push(k));
-  el.innerHTML = `${m.status === "Open" ? progressStrip(m) : ""}<div class="lp">
+  el.innerHTML = `${m.status === "Open" ? progressStrip(m) : ""}${caseSummaryHtml(m)}${flagsHtml(m)}<div class="lp">
   <aside class="lp-details">
     ${moneyStrip(m)}
     <section class="dsec"><header><h4>Matter</h4><button class="link" id="editm">Edit</button></header>
@@ -1692,6 +1818,8 @@ async function tabOverview(el, m) {
   $("#addcomp").onclick = () => addComplaint(m);
   if ($("#addrev")) $("#addrev").onclick = () => reviewFile(m);
   if (m.status === "Open") wireProgress(el, m);
+  wireCaseSummary(el, m);
+  wireFlags(el, m);
   wireNeeds(el, m);
   wirePortal(el, m);
   el.querySelector("[data-client]").onclick = (e) => showMenu(e.clientX, e.clientY, [
@@ -1996,34 +2124,65 @@ function recipientsHtml(m, name = "to", checked = []) {
   const opts = [{ label: `${m.client.name} (client)`, email: m.client.email }, ...m.cards.map((k) => ({ label: `${k.name}${k.organisation ? ", " + k.organisation : ""} (${k.role})`, email: k.email }))].filter((o) => o.email);
   return opts.map((o) => `<label class="tick"><input type="checkbox" name="${name}" value="${esc(o.email)}" ${checked.includes(o.email) ? "checked" : ""}> ${esc(o.label)} <span class="muted small">${esc(o.email)}</span></label>`).join("") || `<p class="muted small">No email addresses on this matter yet. Type one below.</p>`;
 }
-function newEmail(m, { to = [], docs = [] } = {}) {
-  const b = openModal("New email", `<form class="form" id="ef">
+function newEmail(m, { to = [], docs = [], subject = "", body = "", ask = [], note = "" } = {}) {
+  const send = !!ME.can_send;
+  const b = openModal(ask.length ? "Ask for what's missing" : "New email", `<form class="form" id="ef">
+    ${note ? `<p class="muted" style="margin-top:0">${esc(note)}</p>` : ""}
     <label>To</label>${recipientsHtml(m, "to", to)}<input name="extra" placeholder="Other addresses, separated by commas">
-    <label>Subject</label><input name="subject" value="${esc(m.title)}">
+    <label>Subject</label><input name="subject" value="${esc(subject || m.title)}">
     <label>What should it say? <span class="muted">(one line is enough for the AI)</span></label>
-    <div class="row" style="align-items:flex-end"><div style="flex:3"><input name="brief" placeholder="e.g. Ask for the last 6 months of bank statements by Friday"></div><div style="flex:0 0 auto"><button type="button" class="secondary" id="eai">Write it with AI</button></div></div>
-    <label>Email</label><textarea name="body" rows="10"></textarea>
+    <div class="row" style="align-items:flex-end"><div style="flex:3"><input name="brief" placeholder="e.g. Ask for the last 6 months of bank statements by Friday"></div><div style="flex:0 0 auto"><button type="button" class="secondary" id="eai">${body ? "Rewrite it with AI" : "Write it with AI"}</button></div></div>
+    <label>Email</label><textarea name="body" rows="${body ? 14 : 10}">${esc(body)}</textarea>
     <details ${docs.length ? "open" : ""}><summary>Attach documents from this matter</summary><div class="pick tall">${m.documents.slice(0, 80).map((d) => `<label class="tick"><input type="checkbox" name="doc" value="${d.id}" ${docs.includes(d.id) ? "checked" : ""}> ${esc(d.filename)}</label>`).join("")}</div></details>
-    <p class="muted small">Opens in Outlook as a new email, ready to check and send. The matter reference goes in the subject so replies file themselves here.</p>
-    <div class="modal-foot"><span id="espk"></span><button>Open in Outlook</button></div></form>`, { wide: true });
+    <p class="muted small">${send ? `Sends from your own mailbox, as if you'd sent it from Outlook, and a copy files itself to this matter.${ask.length ? " What it asks for goes on the matter's list of things the client still has to send." : ""}` : "Opens in Outlook as a new email, ready to check and send. The matter reference goes in the subject so replies file themselves here."}</p>
+    <div class="modal-foot"><span id="espk"></span>${send ? `<button type="button" class="secondary" id="eout">Open in Outlook instead</button><button id="esend">Send</button>` : `<button>Open in Outlook</button>`}</div></form>`, { wide: true });
   const f = b.querySelector("#ef"); b.querySelector("#espk").append(speakButton(f, "Speak"));
   const collect = () => {
     const fd = new FormData(f);
     return { to: [...fd.getAll("to"), ...(fd.get("extra") || "").split(",").map((x) => x.trim()).filter((x) => x.includes("@"))],
-      subject: fd.get("subject"), body: fd.get("body"), brief: fd.get("brief"), document_ids: fd.getAll("doc").map(Number) };
+      subject: fd.get("subject"), body: fd.get("body"), brief: fd.get("brief"), document_ids: fd.getAll("doc").map(Number), ask_items: ask };
   };
   b.querySelector("#eai").onclick = async (e) => {
-    const v = collect(); if (!v.brief.trim() && !v.document_ids.length) return toast("Say in a line what it should say", true);
+    const v = collect(); if (!v.brief.trim() && !v.document_ids.length && !v.body.trim()) return toast("Say in a line what it should say", true);
+    if (!v.brief.trim()) v.brief = "Rewrite this email in our style, keeping every item it asks for: " + v.body;
     e.target.disabled = true; e.target.textContent = "Writing…";
     try { const r = await api(`/api/matters/${m.id}/email-ai`, { method: "POST", body: v }); f.subject.value = r.subject; f.body.value = r.body; toast(`Drafted (about £${r.cost_gbp.toFixed(2)}). Check it before sending.`); }
     catch (err) { toast(err.message, true); }
-    e.target.disabled = false; e.target.textContent = "Write it with AI";
+    e.target.disabled = false; e.target.textContent = "Rewrite it with AI";
   };
-  f.onsubmit = async (e) => {
-    e.preventDefault(); const v = collect();
+  const outlook = async () => {
+    const v = collect();
     try { await downloadPost(`/api/matters/${m.id}/email.eml`, v, (v.subject || "email").replace(/[\\/:*?"<>|]/g, " ").slice(0, 60) + ".eml"); closeModal(); toast("Opening in Outlook. Once sent, it files itself to this matter."); }
     catch (err) { toast(err.message, true); }
   };
+  if (b.querySelector("#eout")) b.querySelector("#eout").onclick = outlook;
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    if (!send) return outlook();
+    const v = collect();
+    if (!v.to.length) return toast("Who is it to? Tick someone or type an address.", true);
+    if (!confirm(`Send this email to ${v.to.join(", ")}?`)) return;
+    const btn = b.querySelector("#esend"); btn.disabled = true; btn.textContent = "Sending…";
+    try { const r = await api(`/api/matters/${m.id}/email/send`, { method: "POST", body: v }); closeModal();
+      toast(`Sent from ${r.from}. A copy is filed on this matter${r.asked ? `, and ${r.asked} item${r.asked === 1 ? "" : "s"} added to what the client still has to send` : ""}.`); route(); }
+    catch (err) { toast(err.message, true); btn.disabled = false; btn.textContent = "Send"; }
+  };
+}
+// one click: an email asking for exactly what's missing, ready to check and send
+function askForMissing(m, items, { who = "client", why = "" } = {}) {
+  items = [...new Set(items.filter(Boolean))];
+  if (!items.length) return toast("Nothing to ask for", true);
+  const firm = ME.firm || "";
+  const sign = `Kind regards,\n\n${ME.name}${firm ? "\n" + firm : ""}`;
+  if (who === "previous representatives") {
+    const prev = m.cards.filter((k) => /previous|former/i.test(k.role) && k.email);
+    return newEmail(m, { to: prev.map((k) => k.email), subject: `${m.client.name}: request for file`,
+      note: "Add the previous firm's email address if it isn't ticked. Attach the client's signed authority.",
+      body: `Dear colleagues,\n\nWe now act for ${m.client.name}${m.client.dob ? ` (date of birth ${ukDate(m.client.dob)})` : ""} and enclose their signed authority. Please could you send us their complete file, and in particular:\n\n${items.map((x) => "- " + x).join("\n")}\n\nIf you are holding any original documents, please let us know how you would like to return them.\n\n${sign}` });
+  }
+  const name = firstName(m);
+  newEmail(m, { to: [m.client.email].filter(Boolean), subject: `Documents we need from you`, ask: items,
+    body: `Dear ${name},\n\n${why || "So that we can move your case forward"}, please could you send us the following:\n\n${items.map((x) => "- " + x).join("\n")}\n\nYou can reply to this email with photos or scans. If anything is hard to get, let us know and we will talk it through with you.\n\n${sign}` });
 }
 function newAIDocument(m, { kind = "", to = "" } = {}) {
   const b = openModal("New document with AI", `<form class="form" id="af">

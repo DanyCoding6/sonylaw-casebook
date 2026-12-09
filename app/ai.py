@@ -77,13 +77,13 @@ TASKS = {
 Produce:
 1. Summary of the decision: application type, date, which Immigration Rules / Appendix / Article 8 / Refugee Convention / humanitarian protection limbs were refused, and the appeal or review route and deadline stated in the letter.
 2. A numbered table of EVERY reason for refusal, in the order the letter gives them, with: the letter's paragraph number, what the Home Office says, the legal test that applies, what evidence would answer it, and how strong the point looks for the client (weak / arguable / strong) with one line why.
-3. Credibility findings, if any, and each specific inconsistency alleged.
+3. Credibility findings, if any, and each specific inconsistency alleged. Where the letter cites interview questions, read the record at those questions and the ones before and after, and say what the client actually said and the likely reason for the apparent inconsistency (e.g. a mistranslation or a word with two meanings such as 'separated' and 'divorced', a misunderstood question, a different calendar), with a suggested answer marked [SUGGESTED: check with the client].
 4. Points the Home Office did NOT consider, or misapplied (e.g. section 55 best interests of children, Article 8 outside the Rules, policy guidance ignored, evidence overlooked).
 5. Country information questions: a list of specific factual questions about the country of origin that the appeal will need answered (these feed the country research tool).
 6. Evidence checklist for the client: what documents to gather.
 Be exhaustive: missing a point is worse than including a weak one.""",
     "skeleton": """Draft a skeleton argument for the appellant for the solicitor/counsel to review, using the documents given.
-Follow the structure expected by the First-tier Tribunal (IAC) / Upper Tribunal practice directions: heading, introduction, issues, brief relevant facts with bundle page references where visible, the law (only authorities you are certain of, otherwise [authority needed]), submissions on each issue, and conclusion. Keep it concise (the Tribunal expects focus, not length). Number every paragraph.""",
+Follow the structure expected by the First-tier Tribunal (IAC) / Upper Tribunal practice directions: heading, introduction, issues, brief relevant facts with bundle page references where visible, the law (only authorities you are certain of, otherwise [authority needed]), submissions on each issue, and conclusion. Answer every point in the refusal; where it relies on interview answers, read the record around the questions cited and explain what the client meant (e.g. a mistranslation), referring to the client's witness statement where it deals with it. Keep it concise (the Tribunal expects focus, not length). Number every paragraph.""",
     "matter_summary": "Write a summary of the whole matter for the solicitor, from the first contact to today, using the matter record and every document provided. Use these headings: 1. The client and what they want (one paragraph). 2. Timeline: a dated list of every event, application, decision, letter and hearing, oldest first, naming the document each comes from. 3. Applications and appeals made, with their current status. 4. Money: what has been billed, paid, owed and held in client account. 5. Outstanding: deadlines, tasks and anything missing or inconsistent. 6. Next steps. Only state facts found in the material; where something is unclear write [CHECK].",
     "cover_letter": "Draft a cover letter to the Home Office (or the tribunal, if the matter is an appeal) to go with the application or bundle, using the matter record and the documents provided. Set out: what is being applied for and under which part of the Immigration Rules or appendix (only if you are certain; otherwise [CHECK: rule]), the applicant's circumstances, how each requirement is met with a list of the supporting documents by name, and the financial position with exact figures from the documents. Use UK formal letter style. Keep CLIENT_NAME and other placeholders as they are. Mark anything you could not confirm from the documents with [CHECK].",
     "bank_statements": "Go through these bank statements line by line. Produce: (1) a table of every deposit with date, description, amount and a column 'Explanation' left as [explain] unless the description makes it obvious (e.g. salary from a named employer); (2) the same for every withdrawal over £500 and anything unusual (cash deposits, transfers between accounts, large one-off payments); (3) totals per month, the opening and closing balance and the lowest balance; (4) if it is relevant to an immigration financial requirement, the figures that matter (e.g. average balance, salary received per month) with the exact amounts. Never guess amounts: copy them exactly. Note any pages that look missing.",
@@ -155,13 +155,8 @@ def available() -> bool:
     return bool(os.environ.get("ANTHROPIC_API_KEY"))
 
 
-def run(task: str, docs: list[dict], client: dict, extra: str = "", research: bool = False, house: str = "",
-        model: str | None = None, area: str = "") -> dict:
-    """docs: [{filename, text, image: (bytes, mime) | None, pdf: bytes | None}]"""
-    if not available():
-        raise RuntimeError("AI is switched off: no ANTHROPIC_API_KEY set on the server.")
-    import anthropic
-
+def doc_blocks(docs: list[dict], client: dict) -> list[dict]:
+    """The documents as message content: text with the client's details hidden, scans as PDFs or images."""
     content = []
     for d in docs:
         if d.get("pdf") is not None and not d.get("text"):
@@ -175,6 +170,17 @@ def run(task: str, docs: list[dict], client: dict, extra: str = "", research: bo
                                                          "data": base64.b64encode(data).decode()}})
         else:
             content.append({"type": "text", "text": f"<document name=\"{d['filename']}\">\n{redact(d.get('text') or '', client)}\n</document>"})
+    return content
+
+
+def run(task: str, docs: list[dict], client: dict, extra: str = "", research: bool = False, house: str = "",
+        model: str | None = None, area: str = "") -> dict:
+    """docs: [{filename, text, image: (bytes, mime) | None, pdf: bytes | None}]"""
+    if not available():
+        raise RuntimeError("AI is switched off: no ANTHROPIC_API_KEY set on the server.")
+    import anthropic
+
+    content = doc_blocks(docs, client)
     instruction = TASKS[task] if task in TASKS else task
     if extra:
         instruction += "\n\n" + redact(extra, client)

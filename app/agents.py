@@ -98,10 +98,21 @@ PREBUILT = [
     {"key": "statement", "name": "Draft a witness statement", "areas": ["family", "immigration"], "careful": True,
      "description": "A first draft in the client's own words from the attendance notes and documents, with gaps marked for the client to fill.",
      "instructions": "Read the attendance notes, meeting notes, the client's own documents and any directions about statements. "
-                     "Draft a witness statement for the client (write_document) in the first person, in numbered paragraphs, in the "
-                     "order the court or tribunal will need, using only facts from the file. Mark every gap or uncertain fact "
-                     "[CLIENT TO CONFIRM: ...]. End with the correct statement of truth for the court or tribunal. Add a to-do to go "
-                     "through it with the client before the deadline."},
+                     "If there is a Home Office refusal, a review or a judge's decision, list every point held against the client, "
+                     "above all credibility points and alleged inconsistencies. For each point that relies on an interview (screening "
+                     "or substantive) or an earlier statement, read the record at the questions cited AND the questions before and "
+                     "after them (use review_documents on the interview record), and what the client has said about it elsewhere "
+                     "(attendance notes, earlier statements, letters). Work out the most likely reason for the apparent problem: a "
+                     "mistranslation or a word with two meanings (e.g. 'separated' when the client meant 'divorced'), an interpreter's "
+                     "dialect, a question the client misunderstood or answered differently, a date in another calendar, or a point "
+                     "taken out of context. Then draft the witness statement for the client (write_document) in the first person, in "
+                     "numbered paragraphs, in the order the court or tribunal will need: the client's account, then an answer to each "
+                     "point in turn, quoting the refusal paragraph and the interview question numbers, with the suggested answer the "
+                     "file supports written in, not left blank. Mark each suggested explanation [SUGGESTED: check with the client] and "
+                     "every other gap or uncertain fact [CLIENT TO CONFIRM: ...]. Use only facts from the file. End with the correct "
+                     "statement of truth. After the statement, for the solicitor only, add a table: refusal paragraph | the point | "
+                     "interview questions | what the record actually says | suggested answer | evidence that would back it up. Add a "
+                     "to-do to go through it with the client before the deadline."},
     {"key": "article8", "name": "Build the human rights case", "areas": ["immigration"], "careful": True,
      "description": "Family and private life, the children's best interests and every public interest factor, set out from the evidence, with the gaps.",
      "instructions": "Build the Article 8 case from the file. Set out the family life and private life relied on, with the evidence for each "

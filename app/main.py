@@ -17,6 +17,7 @@ from . import ask as askv
 from . import export as exporter
 from . import currency as currency_mod
 from . import mcpserver, xero, compliance, address, calwatch, meetbot, agents, review, workflows, access, portal, billing, bankimport, forms
+from . import benefits, casesummary, payslips
 import urllib.parse
 
 app = FastAPI(openapi_url=None, title="Vellum", docs_url=None, redoc_url=None)
@@ -107,6 +108,9 @@ def _startup():
     billing.init()
     bankimport.init()
     forms.init()
+    benefits.init()
+    payslips.init()
+    casesummary.init()
     lawupdates.init()
     currency.init()
     deadlines.init()
@@ -142,6 +146,7 @@ def _startup():
     askv.H.update(dashboard=lambda u: dashboard(u), rate=user_rate, enquiry_add=lambda body, u: add_enquiry(body, u),
                   matter_money=_ask_money)
     review.H.update(payload=lambda d: _doc_payload(d))
+    casesummary.matter_record = lambda mid: _matter_record(mid)
     agents.H.update(store_document=_agent_store)
     for d in db.rows("SELECT id, filename, mime FROM documents WHERE category IS NULL OR category=''"):
         db.run("UPDATE documents SET category=? WHERE id=?", guess_folder(d["filename"], d["mime"]), d["id"])
@@ -1109,7 +1114,8 @@ def make_letter(mid: int, body: LetterIn, u=Depends(user)):
 
 @app.get("/api/me")
 def me(u=Depends(user)):
-    return {**_public(u), "ai": ai.available(), "firm": db.setting("firm_name", ""), "idle_minutes": idle_minutes()}
+    return {**_public(u), "ai": ai.available(), "firm": db.setting("firm_name", ""), "idle_minutes": idle_minutes(),
+            "can_send": bool(mailsync.mailbox_for(u["id"]))}
 
 
 # ---------------- dashboard ----------------
@@ -1621,6 +1627,8 @@ def get_matter(mid: int, u=Depends(user)):
     m["file_notes"] = m.get("notes")
     m["notes"] = db.rows("SELECT * FROM notes WHERE matter_id=? ORDER BY id DESC", mid)
     m["tasks"] = db.rows("SELECT * FROM tasks WHERE matter_id=? ORDER BY done, due_date IS NULL, due_date", mid)
+    m["flags"] = _flags(mid)
+    m["case_summary"] = casesummary.view(mid)
     m["time"] = db.rows("SELECT * FROM time_entries WHERE matter_id=? ORDER BY entry_date DESC, id DESC", mid)
     m["invoices"] = db.rows("SELECT * FROM invoices WHERE matter_id=? ORDER BY id DESC", mid)
     m["funds_requests"] = db.rows("SELECT * FROM funds_requests WHERE matter_id=? ORDER BY id DESC", mid)
@@ -1657,8 +1665,15 @@ def get_matter(mid: int, u=Depends(user)):
 def update_matter(mid: int, body: dict, u=Depends(user)):
     matter_or_404(mid)
     allowed = {"title", "forum", "court_ref", "fee_earner", "status", "next_date", "next_date_note", "notes", "matter_type", "funding",
-               "person_responsible", "person_acting", "person_assisting", "referrer"}
+               "person_responsible", "person_acting", "person_assisting", "referrer", "apply_on"}
     sets = {k: v for k, v in body.items() if k in allowed}
+    if "apply_on" in sets:
+        sets["apply_on"] = (sets["apply_on"] or "")[:10] or None
+        if sets["apply_on"]:
+            try:
+                date.fromisoformat(sets["apply_on"])
+            except ValueError:
+                raise HTTPException(400, "Give the date the application will go in")
     if "fee_estimate" in body:
         try:
             sets["fee_estimate_pence"] = round(float(body["fee_estimate"]) * 100) if body["fee_estimate"] not in (None, "") else None
@@ -1972,6 +1987,7 @@ class EmailDraftIn(BaseModel):
     body: str = ""
     document_ids: list[int] = []
     brief: str = ""
+    ask_items: list[str] = []
 
 
 @app.post("/api/matters/{mid}/email-ai")
@@ -2002,12 +2018,11 @@ def email_ai(mid: int, body: EmailDraftIn, u=Depends(user)):
     return {"subject": subject, "body": text, "cost_gbp": res["cost_gbp"], "citations": res.get("verified") or []}
 
 
-@app.post("/api/matters/{mid}/email.eml")
-def email_eml(mid: int, body: EmailDraftIn, u=Depends(user)):
+def _build_email(mid: int, m: dict, body: "EmailDraftIn", u: dict, unsent: bool):
     from email.message import EmailMessage
-    m = matter_or_404(mid)
     msg = EmailMessage()
-    msg["X-Unsent"] = "1"            # Outlook opens it as a new email ready to send
+    if unsent:
+        msg["X-Unsent"] = "1"            # Outlook opens it as a new email ready to send
     if body.to:
         msg["To"] = ", ".join(body.to)
     if body.cc:
@@ -2024,9 +2039,131 @@ def email_eml(mid: int, body: EmailDraftIn, u=Depends(user)):
         mt = (d["mime"] or "application/octet-stream").split("/", 1)
         msg.add_attachment(crypto.load(d["stored_name"]), maintype=mt[0], subtype=mt[1] if len(mt) > 1 else "octet-stream",
                            filename=d["filename"])
+    return msg, subj
+
+
+@app.post("/api/matters/{mid}/email.eml")
+def email_eml(mid: int, body: EmailDraftIn, u=Depends(user)):
+    m = matter_or_404(mid)
+    msg, subj = _build_email(mid, m, body, u, unsent=True)
     db.audit(u["username"], "email_drafted", mid, subj[:150])
     return Response(msg.as_bytes(), media_type="message/rfc822",
                     headers={"Content-Disposition": _disp("attachment", f'{_safe_name(subj)[:60] or "email"}.eml')})
+
+
+EMAIL_RE = re.compile(r"^[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+$")
+
+
+@app.post("/api/matters/{mid}/email/send")
+def email_send(mid: int, body: EmailDraftIn, u=Depends(user)):
+    """Send from the person's own mailbox, when they press Send. Nothing is ever sent without that."""
+    from email.utils import formataddr, formatdate, make_msgid
+    m = matter_or_404(mid)
+    mb = mailsync.mailbox_for(u["id"])
+    if not mb:
+        raise HTTPException(400, "Your mailbox isn't connected to Vellum yet, so this can only open in Outlook. "
+                                 "Connect it under Emails to file › Your mailbox.")
+    to = [a.strip() for a in body.to if a.strip()]
+    if not to:
+        raise HTTPException(400, "Who is it to? Add at least one address.")
+    bad = [a for a in to + body.cc if not EMAIL_RE.match(a.strip())]
+    if bad:
+        raise HTTPException(400, f"This doesn't look like an email address: {bad[0]}")
+    if not body.body.strip():
+        raise HTTPException(400, "The email is empty")
+    msg, subj = _build_email(mid, m, body, u, unsent=False)
+    msg["From"] = formataddr((u["name"], mb["address"]))
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid(domain=mb["address"].split("@")[-1])
+    try:
+        raw = mailsync.send(mb, msg, mid, u["name"])
+    except Exception as e:
+        db.audit(u["username"], "email_send_failed", mid, f"{subj[:100]}: {e.__class__.__name__}")
+        raise HTTPException(400, f"The email didn't send ({e.__class__.__name__}: {str(e)[:120]}). Nothing went out. "
+                                 "Try again, or open it in Outlook instead.")
+    docs = _file_email(mid, raw, "out", u["name"])
+    asked = 0
+    if body.ask_items:       # what the email asks the client for goes on the matter's list, dated today
+        have = {n["item"].lower(): n for n in clientcare.needs(mid, open_only=True)}
+        for it in body.ask_items[:30]:
+            it = str(it).strip()[:200]
+            if not it:
+                continue
+            if it.lower() in have:
+                db.run("UPDATE client_needs SET requested_at=date('now') WHERE id=?", have[it.lower()]["id"])
+            else:
+                db.run("INSERT INTO client_needs(matter_id, item, created_by) VALUES (?,?,?)", mid, it, u["name"])
+                asked += 1
+    db.audit(u["username"], "email_sent", mid, f"To {', '.join(to)[:120]}: {subj[:120]}")
+    return {"ok": True, "filed": [d["id"] for d in docs], "asked": asked, "from": mb["address"]}
+
+
+# ---------------- what Vellum spots on a file ----------------
+
+def _flags(mid: int) -> list[dict]:
+    out = []
+    for f in benefits.flags(mid):
+        d = f.get("detail") or ""
+        if d.startswith("{"):
+            j = json.loads(d)
+            f["detail"], f["ask"] = j.get("text", ""), j.get("ask", [])
+        else:
+            f["ask"] = []
+        out.append(f)
+    return out
+
+
+@app.post("/api/flags/{fid}")
+def flag_close(fid: int, body: dict, u=Depends(user)):
+    _guard_row("SELECT matter_id AS mid FROM matter_flags WHERE id=?", fid)
+    try:
+        return benefits.close(fid, body.get("status") or "", u["name"])
+    except (ValueError, LookupError) as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/matters/{mid}/case-summary")
+def case_summary_get(mid: int, u=Depends(user)):
+    matter_or_404(mid)
+    return casesummary.view(mid)
+
+
+@app.post("/api/matters/{mid}/case-summary")
+def case_summary_start(mid: int, u=Depends(user)):
+    matter_or_404(mid)
+    try:
+        sid = casesummary.start(mid, "asked", u["name"])
+    except (RuntimeError, ValueError) as e:
+        raise HTTPException(400, str(e))
+    db.audit(u["username"], "case_summary_requested", mid, "")
+    return {"id": sid}
+
+
+@app.post("/api/matters/{mid}/taken-over")
+def case_taken_over(mid: int, body: dict, u=Depends(user)):
+    matter_or_404(mid)
+    return casesummary.set_taken_over(mid, bool(body.get("yes")), u["username"])
+
+
+@app.post("/api/case-summaries/{sid}/checked")
+def case_summary_checked(sid: int, u=Depends(user)):
+    _guard_row("SELECT matter_id AS mid FROM case_summaries WHERE id=?", sid)
+    return casesummary.mark_checked(sid, u["name"])
+
+
+@app.post("/api/case-summaries/{sid}/save")
+def case_summary_save(sid: int, u=Depends(user)):
+    r = _guard_row("SELECT matter_id AS mid FROM case_summaries WHERE id=?", sid)
+    s = casesummary.latest(r["mid"])
+    if not s or s["id"] != sid or s["status"] != "done":
+        raise HTTPException(400, "Save the latest summary")
+    m = matter_or_404(r["mid"])
+    c = db.one("SELECT name FROM clients WHERE id=?", m["client_id"])
+    fn = f"Case summary {date.today():%d %b %Y}.docx"
+    d = store_document(r["mid"], fn, assistant.md_to_docx(casesummary.to_markdown(s, m, c["name"])),
+                       "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                       u["name"] + " (AI draft)", u["username"], "Drafts")
+    return {"id": d["id"], "filename": fn}
 
 
 # ---------------- cards: everyone else on a matter ----------------
@@ -2980,7 +3117,8 @@ def _matter_record(mid: int) -> str:
     c = m["client"]
     out = [f"<matter_record>\nRef {m['ref']}. {m['title']} ({m.get('matter_type') or m['area']}). Status {m['status']}. "
            f"Opened {m['created_at'][:10]}. Fee earner {m.get('fee_earner') or ''}. Court/tribunal {m.get('forum') or ''} {m.get('court_ref') or ''}. "
-           f"Next date {m.get('next_date') or 'none'} {m.get('next_date_note') or ''}.",
+           f"Next date {m.get('next_date') or 'none'} {m.get('next_date_note') or ''}."
+           + (f" The next application (or appeal) is planned to be made on {m['apply_on']}." if m.get("apply_on") else ""),
            f"Client nationality {c.get('nationality') or ''}, language {c.get('language') or ''}."]
     raw = db.one("SELECT notes FROM matters WHERE id=?", mid)["notes"]
     if raw:

@@ -162,7 +162,10 @@ def mark_destroyed(mid: int, user_name: str):
                 "DELETE FROM portal_sessions WHERE link_id IN (SELECT id FROM portal_links WHERE matter_id=?)",
                 "DELETE FROM portal_links WHERE matter_id=?",
                 "DELETE FROM portal_docs WHERE matter_id=?",
-                "DELETE FROM form_fills WHERE matter_id=?"):
+                "DELETE FROM form_fills WHERE matter_id=?",
+                "DELETE FROM case_summaries WHERE matter_id=?",
+                "DELETE FROM matter_flags WHERE matter_id=?",
+                "DELETE FROM evidence_docs WHERE matter_id=?"):
         try:
             db.run(sql, mid)
         except Exception as e:

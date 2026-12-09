@@ -12,6 +12,8 @@ Sure matches are filed straight into the matter's Emails folder, attachments too
 Possible matches (the client has several open matters, or the client's name appears but
 the address doesn't) wait in the "Emails to file" tray with suggestions.
 Everything else is left alone: Vellum keeps no copy of unrelated email.
+
+The same login sends an email written in Vellum, only when the person presses Send on it.
 """
 import datetime
 import email
@@ -49,6 +51,10 @@ _lock = threading.Lock()
 def init():
     with db.tx() as c:
         c.executescript(SCHEMA)
+        cols = [r[1] for r in c.execute("PRAGMA table_info(mailboxes)")]
+        for col, typ in (("smtp_host", "TEXT"), ("smtp_port", "INTEGER")):
+            if col not in cols:
+                c.execute(f"ALTER TABLE mailboxes ADD COLUMN {col} {typ}")
 
 
 # ---------- secrets ----------
@@ -104,6 +110,56 @@ def test(host, port, login, password):
             m.logout()
         except Exception:
             pass
+
+
+# ---------- sending ----------
+
+def mailbox_for(user_id: int) -> dict | None:
+    return db.one("SELECT * FROM mailboxes WHERE user_id=? AND enabled=1 ORDER BY id LIMIT 1", user_id)
+
+
+def _smtp(mb):
+    import smtplib
+    import ssl
+    host, port = mb.get("smtp_host") or mb["host"], int(mb.get("smtp_port") or 465)
+    ctx = ssl.create_default_context()
+    if port == 465:
+        s = smtplib.SMTP_SSL(host, port, timeout=60, context=ctx)
+    else:
+        s = smtplib.SMTP(host, port, timeout=60)
+        s.starttls(context=ctx)
+    s.login(mb["login"], _dec(mb["secret"]))
+    return s
+
+
+def send(mb: dict, msg, matter_id: int | None, who: str) -> bytes:
+    """Send from the person's own mailbox (the same login Vellum reads it with), put a copy in their Sent folder so
+    it shows in Outlook, and remember it so the mailbox check doesn't file it twice. Only ever called when a person
+    presses Send."""
+    s = _smtp(mb)
+    try:
+        s.send_message(msg)
+    finally:
+        try:
+            s.quit()
+        except Exception:
+            pass
+    raw = msg.as_bytes()
+    try:
+        m = connect(mb["host"], mb["port"], mb["login"], _dec(mb["secret"]))
+        try:
+            sent = next((f for f, d in _folders(m) if d == "out"), None)
+            if sent:
+                m.append('"' + sent.replace('"', '\\"') + '"', "(\\Seen)", imaplib.Time2Internaldate(time.time()), raw)
+        finally:
+            m.logout()
+    except Exception as e:     # it has gone; only the Outlook copy is missing
+        db.audit("system", "sent_copy_failed", matter_id, str(e)[:150])
+    _insert(dict(mailbox_id=mb["id"], message_id=str(msg["Message-ID"]), direction="out", from_addr=mb["address"],
+                 to_addrs=str(msg["To"] or "")[:500], subject=str(msg["Subject"] or "")[:300],
+                 sent_on=datetime.datetime.now().isoformat(timespec="minutes"), reason="sent from Vellum"),
+            status="filed" if matter_id else "sent", matter_id=matter_id, filed_by=who)
+    return raw
 
 
 # ---------- matching ----------

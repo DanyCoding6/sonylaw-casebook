@@ -1,0 +1,598 @@
+"""The case summary at the top of every matter.
+
+As soon as documents go onto a new matter, Vellum reads the whole file and writes: what the case is, the
+client's immigration (or case) history, their position today, every key date (deadlines worked out from the
+rules, e.g. an appeal or judicial review time limit, visa expiries, hearings), the options open to them with the
+one that looks best, points worth checking, and what is missing for a full review. Key dates go on the to-do
+list straight away, so a deadline is known on the day the papers arrive, not when someone gets round to them.
+
+It runs once the documents have been read (after OCR), a minute or so after the last one arrives, so a file
+dropped in as many documents is read in one go. It runs by itself for matters opened after this feature was
+added, and for files taken over from another firm; staff can ask for it on any matter. Later documents don't
+trigger a new summary unless five or more arrive (three on a file taken over); the summary says how many
+documents have come in since, with a button to update it.
+
+The client's details are hidden from the AI as for every other AI task. A solicitor checks it before relying on it.
+"""
+import datetime
+import json
+import os
+import threading
+import time
+import traceback
+
+from . import ai, db, search, voice
+
+DELAY = 75                      # seconds after the last document is read
+REFRESH_AFTER = 5               # new documents that bring the summary up to date by itself
+REFRESH_AFTER_TAKEOVER = 3
+TEXT_BUDGET = 600_000           # characters of document text sent in one go (about 150,000 tokens)
+matter_record = None            # set by main: everything known about the matter apart from its documents
+
+_pending: dict[int, float] = {}
+_plock = threading.Lock()
+_run_lock = threading.Lock()    # one summary at a time, so the office PC stays responsive
+
+KINDS = ["deadline", "expiry", "hearing", "milestone", "missed"]
+PROSPECTS = ["strong", "arguable", "weak", "unclear"]
+ASK = ["client", "previous representatives", "Home Office", "tribunal or court", "other"]
+
+SCHEMA = {"type": "object", "additionalProperties": False,
+          "required": ["route", "summary", "history", "current_status", "key_dates", "options", "recommended",
+                       "worth_checking", "missing", "file_complete", "file_complete_note", "advice_date", "rule_changes", "route_detail", "type_check"],
+          "properties": {
+              "route": {"type": "string", "description": "One line: what kind of case this is and the stage it is at"},
+              "summary": {"type": "string", "description": "3 to 6 sentences"},
+              "history": {"type": "array", "items": {"type": "object", "additionalProperties": False,
+                                                      "required": ["date", "event", "source"],
+                                                      "properties": {"date": {"type": "string"}, "event": {"type": "string"},
+                                                                     "source": {"type": "string"}}}},
+              "current_status": {"type": "string"},
+              "key_dates": {"type": "array", "items": {"type": "object", "additionalProperties": False,
+                            "required": ["date", "what", "kind", "how_worked_out", "source", "rule", "counted_from"],
+                            "properties": {"date": {"type": "string", "description": "YYYY-MM-DD"},
+                                           "what": {"type": "string"}, "kind": {"type": "string", "enum": KINDS},
+                                           "how_worked_out": {"type": "string"}, "source": {"type": "string"},
+                                           "rule": {"type": "string", "description": "a rule key from the list, or none"},
+                                           "counted_from": {"type": "string", "description": "YYYY-MM-DD the rule counts from, or empty"}}}},
+              "options": {"type": "array", "items": {"type": "object", "additionalProperties": False,
+                          "required": ["title", "what_it_involves", "requirements", "deadline", "prospects", "risks"],
+                          "properties": {"title": {"type": "string"}, "what_it_involves": {"type": "string"},
+                                         "requirements": {"type": "string", "description": "Which requirements look met on the file and which don't"},
+                                         "deadline": {"type": "string"}, "prospects": {"type": "string", "enum": PROSPECTS},
+                                         "risks": {"type": "string"}}}},
+              "recommended": {"type": "object", "additionalProperties": False, "required": ["option", "why"],
+                              "properties": {"option": {"type": "string", "description": "The title of the option that looks best"},
+                                             "why": {"type": "string"}}},
+              "worth_checking": {"type": "array", "items": {"type": "object", "additionalProperties": False,
+                                 "required": ["point", "why", "source"],
+                                 "properties": {"point": {"type": "string"}, "why": {"type": "string"}, "source": {"type": "string"}}}},
+              "missing": {"type": "array", "items": {"type": "object", "additionalProperties": False,
+                          "required": ["item", "why", "ask"],
+                          "properties": {"item": {"type": "string"}, "why": {"type": "string"}, "ask": {"type": "string", "enum": ASK}}}},
+              "file_complete": {"type": "string", "enum": ["yes", "no", "unclear"]},
+              "file_complete_note": {"type": "string"},
+              "route_detail": {"type": "object", "additionalProperties": False, "required": ["route", "stage", "requirements", "basis"],
+                               "properties": {"route": {"type": "string", "description": "The exact route and category, e.g. 'Appendix FM partner, 5-year route'"},
+                                              "stage": {"type": "string", "description": "Where the client is on it and what the next application is"},
+                                              "requirements": {"type": "array", "items": {"type": "string"}, "description": "The main requirements of that next application"},
+                                              "basis": {"type": "string", "description": "What on the file shows this (grant letters, earlier forms, cover letters)"}}},
+              "type_check": {"type": "object", "additionalProperties": False, "required": ["fits", "note"],
+                             "properties": {"fits": {"type": "string", "enum": ["yes", "no", "unclear"]},
+                                            "note": {"type": "string", "description": "If the matter type doesn't match the file, what the file shows instead"}}},
+              "advice_date": {"type": "string", "description": "YYYY-MM-DD: the date the next application or appeal will be made, which the advice applies the rules for"},
+              "rule_changes": {"type": "string", "description": "Changes to the rules between today and advice_date that affect this case, or empty"}}}
+
+INSTRUCTION = """Review this whole file for the solicitor, as an experienced {area_word} solicitor would at the start of a case,
+and fill in the case summary. The firm has just received these documents{takeover}. Use the matter record and every
+document. Today is {today}.
+
+- route: what kind of case it is and where it stands, in one line (e.g. "Spouse visa: client has overstayed since
+  3 May 2026, nothing pending", "Asylum appeal: First-tier Tribunal hearing listed").
+- summary: who the client is, what they want, the history in brief and where things stand now. 3 to 6 sentences.
+- history: {history_word}, oldest first: {history_items}. Name the document each comes from in source.
+- current_status: {status_word}
+- route_detail: {route_word}
+- type_check: compare the matter type and title in the matter record with what the documents show. If they don't
+  match, set fits to no and say what the file shows instead (e.g. "Set up as a visa extension, but the cover letter
+  and grant letters show 5 years completed on the partner route: this is a settlement (ILR) application").
+- key_dates: EVERY date that matters from today on. Include dates the documents state (hearings, directions, decision
+  deadlines, leave and visa expiry, passport or BRP expiry) AND dates that follow from the law even though nobody has
+  written them down. {date_examples} Work them out from the rules in force today and say how in how_worked_out
+  (e.g. "Decision sent 3 December 2026 + 14 days, client in the UK"). Use kind missed for a time limit that has
+  already passed in the last 6 months (say whether it can still be done late, and how). Use kind milestone for
+  dates that change the options (e.g. 10 years' continuous lawful residence, 20 years' residence, a child turning 7
+  or 18, 5 years on a route). Where one of the rules below sets the date, give its key in rule and the date it
+  counts from in counted_from; Vellum then counts it exactly. Otherwise rule is none and counted_from is empty.
+  If the date is only approximate, give your best date and say so in how_worked_out.
+- options: every realistic option open to the client now, including doing nothing where that matters (e.g. an
+  extension application; a partner or parent route under Appendix FM; private life; a human rights claim;
+  an appeal, administrative review, judicial review or fresh claim; for family cases, negotiation, mediation or
+  an application to court). For each: what it involves, which requirements look met on the file and which don't,
+  the deadline, prospects (strong / arguable / weak / unclear) and the risks and costs.
+- recommended: the option that looks best on the file and why, in two or three sentences. This is a draft view for
+  the solicitor, not advice to the client.
+- worth_checking: points a busy solicitor could miss. For example: a sponsor receiving PIP, DLA, Carer's Allowance,
+  Attendance Allowance or another benefit listed in Appendix FM E-ECP.3.3 / E-LTRP.3.3 (then the minimum income
+  requirement doesn't apply and adequate maintenance applies instead); whether the financial requirement should be
+  met under Category A or Category B (e.g. pay that varies month to month, or under 6 months with the employer, and
+  what any employer letter or email says), and so whether 6 or 12 months of payslips are needed; other income or
+  savings on file that could be relied on; a newer or better version of a document elsewhere on the file (e.g. a
+  later English test certificate at a higher level sent in an email, a new passport) when an older one looks to be
+  the one in use; evidence used in the client's earlier applications that can be reused (e.g. an English test
+  accepted in an earlier successful application can usually be relied on again at that level even if it is more
+  than 2 years old); figures or dates that don't match between documents; children whose best interests matter;
+  time limits the previous representatives missed or got wrong; anything in a decision that looks wrong.
+- missing: what isn't on file but is needed for a full review, e.g. the Home Office decisions and the applications
+  they decided, appeal determinations, grants of leave, passports, BRP or eVisa details, previous representatives'
+  attendance notes and letters, court orders. Say who to ask for each.
+- file_complete: does this look like the whole file? Explain in file_complete_note in one or two sentences.
+- advice_date and rule_changes: the advice must be for the rules that will apply when the next application or appeal
+  is actually made. That is today unless the matter record gives a planned date, or the documents say when the client
+  will apply (e.g. "I will submit in April"). Put that date in advice_date. If the Immigration Rules, fees, forms or
+  guidance change between today and then (a statement of changes or new guidance coming into force before that date),
+  apply the rules that will be in force on that date throughout (requirements, English level, financial threshold,
+  evidence), and say in rule_changes what changes, when, and what it means for this client. If you can't confirm what
+  will be in force then, say so with [CHECK: rules in force on <date>]. Leave rule_changes empty if nothing changes.
+- The English language requirement (where the route has one): the level this route needs on the advice date, the
+  evidence used before (on this file or the client's earlier matters), whether it can be reused, whether an exemption
+  may apply (e.g. age, a physical or mental condition, or exceptional circumstances; check the route's rules), and if
+  the earlier evidence isn't on file, say so and whether to ask the client for it or for a new test. Put this in
+  worth_checking or missing as fits.
+
+Only state facts found in the material, naming the document. Where something is unclear, say so and add [CHECK].
+Rules Vellum can count exactly:
+{rules}"""
+
+TAKEOVER_EXTRA = (" from the client's previous solicitors or advisers: this is a file the firm is taking over, so also "
+                  "say what the previous representatives did, anything they left undone, and any time limit at risk")
+
+AREA_TEXT = {
+    "immigration": dict(
+        area_word="UK immigration and asylum",
+        history_word="the client's full immigration history",
+        history_items=("each entry to the UK, visa or leave granted (type and dates), application made (type and date), "
+                       "decision (date and outcome), appeal or review and its result, periods of overstaying, detention, "
+                       "removal or deportation steps, and asylum or protection claims"),
+        status_word=("the client's immigration status today in one or two sentences (e.g. leave until a date; 3C leave "
+                     "while an application or appeal is pending; overstayer since a date; appeal rights exhausted)."),
+        route_word=("the exact route and category the client is on, worked out from grant letters, earlier application forms "
+                    "and cover letters, and the next application on it. Routes that sound alike have different rules, so name "
+                    "the category: e.g. Appendix FM partner 5-year route (FLR(M) grants, then settlement after 60 months, with "
+                    "the financial, English, relationship and accommodation requirements) or the partner or parent 10-year route "
+                    "(FLR(FP), extensions every 30 months, settlement after 120 months, different requirements); parent 5-year "
+                    "vs 10-year; settlement on long residence (10 years' continuous lawful residence) vs settlement as a partner "
+                    "vs other categories, each with its own requirements; private life. Count the months completed on the route "
+                    "and say when the client can apply for the next stage. List the main requirements of that next application "
+                    "(on the advice date) and what on the file shows the route in basis."),
+        date_examples=("For example: an appeal, permission to appeal or administrative review deadline counted from a "
+                       "decision; the judicial review time limit (promptly and in any event within 3 months of the "
+                       "decision) where there is no right of appeal; the last day to apply before leave runs out (to keep "
+                       "3C leave); the 14 days to apply after leave ends so that overstaying is disregarded.")),
+    "family": dict(
+        area_word="family law",
+        history_word="the history of the relationship and the case",
+        history_items=("marriage or cohabitation, separation, births, court applications, hearings, orders, "
+                       "undertakings, MIAMs and mediation, police or social services involvement"),
+        status_word="where the case stands today in one or two sentences (e.g. proceedings issued, next hearing, order in force).",
+        route_word=("the type of proceedings and the stage (e.g. child arrangements under the Children Act 1989 s.8, at the "
+                    "FHDRA stage; financial remedy at First Appointment), the next step and what it requires, and what on the "
+                    "file shows this in basis."),
+        date_examples=("For example: deadlines in court directions, the 20 weeks before a conditional order can be "
+                       "applied for, the 6 weeks and 1 day before a final order, Form E exchange, appeal time limits, "
+                       "and when an order ends.")),
+}
+
+
+def init():
+    with db.tx() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS case_summaries (
+            id INTEGER PRIMARY KEY, matter_id INTEGER NOT NULL, status TEXT NOT NULL, trigger TEXT, started_by TEXT,
+            created_at TEXT, finished_at TEXT, docs_count INTEGER, last_doc_id INTEGER, data TEXT, cost_gbp REAL,
+            model TEXT, error TEXT, checked_by TEXT, checked_at TEXT, tasks_added INTEGER DEFAULT 0)""")
+        cols = [r[1] for r in c.execute("PRAGMA table_info(matters)")]
+        if "taken_over" not in cols:
+            c.execute("ALTER TABLE matters ADD COLUMN taken_over INTEGER")
+        if "apply_on" not in cols:      # the date the next application is planned to go in, if not straight away
+            c.execute("ALTER TABLE matters ADD COLUMN apply_on TEXT")
+        # summaries run by themselves only for matters opened from today; older ones have a button
+        c.execute("INSERT OR IGNORE INTO settings(key, value) VALUES ('case_summary_since', ?)", (_now(),))
+        c.execute("UPDATE case_summaries SET status='failed', error='Vellum restarted while this was being written. Try again.' "
+                  "WHERE status='working'")
+    if not os.environ.get("CASEBOOK_NO_AUTOSUMMARY"):
+        threading.Thread(target=_worker, daemon=True).start()
+
+
+def _now() -> str:
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+# ---------- which documents and matters ----------
+
+def _usable(d: dict) -> bool:
+    by = d.get("uploaded_by") or ""
+    return not d.get("deleted_at") and "(AI draft)" not in by and "(Assistant)" not in by \
+        and not voice.is_audio(d["filename"], d.get("mime"))
+
+
+def _docs(mid: int) -> list[dict]:
+    return [d for d in db.rows("SELECT * FROM documents WHERE matter_id=? AND deleted_at IS NULL ORDER BY uploaded_at, id", mid)
+            if _usable(d)]
+
+
+def new_client(m: dict) -> bool:
+    """No earlier matter for this client: likely a new instruction or a file taken over."""
+    return not db.one("SELECT 1 FROM matters WHERE client_id=? AND id<>? AND created_at<=?", m["client_id"], m["id"], m["created_at"])
+
+
+def automatic(m: dict) -> bool:
+    if not m or m.get("status") != "Open" or not ai.available() or db.setting("case_summary_auto", "1") != "1":
+        return False
+    return (m.get("created_at") or "") >= db.setting("case_summary_since", "9999")[:19].replace("T", " ") \
+        or (m.get("created_at") or "").replace(" ", "T") >= db.setting("case_summary_since", "9999") \
+        or m.get("taken_over") == 1
+
+
+def latest(mid: int) -> dict | None:
+    s = db.one("SELECT * FROM case_summaries WHERE matter_id=? ORDER BY id DESC LIMIT 1", mid)
+    if not s:
+        return None
+    if s["status"] != "done":
+        last_done = db.one("SELECT * FROM case_summaries WHERE matter_id=? AND status='done' ORDER BY id DESC LIMIT 1", mid)
+        if last_done:
+            last_done["now"] = {"status": s["status"], "error": s["error"], "id": s["id"], "started_by": s["started_by"]}
+            s = last_done
+    s["data"] = json.loads(s["data"]) if s.get("data") else None
+    s["new_docs"] = len([d for d in _docs(mid) if d["id"] > (s["last_doc_id"] or 0)]) if s["status"] == "done" else 0
+    return s
+
+
+def view(mid: int) -> dict:
+    m = db.one("SELECT * FROM matters WHERE id=?", mid)
+    s = latest(mid)
+    nc = new_client(m)
+    return {"summary": s, "docs": len(_docs(mid)), "ai": ai.available(), "taken_over": m.get("taken_over"),
+            "new_client": nc, "automatic": automatic(m),
+            "ask_takeover": nc and m.get("taken_over") is None and m.get("status") == "Open" and not s}
+
+
+# ---------- when it runs ----------
+
+def document_arrived(doc_id: int):
+    """Called once a new document has been read. Schedules a summary if the matter needs one."""
+    d = db.one("SELECT * FROM documents WHERE id=?", doc_id)
+    if not d or not _usable(d):
+        return
+    m = db.one("SELECT * FROM matters WHERE id=?", d["matter_id"])
+    if not automatic(m):
+        return
+    s = latest(m["id"])
+    if s and s.get("now", {}).get("status") == "working" or (s and s["status"] == "working"):
+        schedule(m["id"])          # more arrived while it was being written: bring it up to date afterwards
+        return
+    if s and s["status"] == "failed" and not s.get("data"):
+        return
+    if s and s["status"] == "done" and s["new_docs"] < (REFRESH_AFTER_TAKEOVER if m.get("taken_over") == 1 else REFRESH_AFTER):
+        return
+    schedule(m["id"])
+
+
+def schedule(mid: int, delay: float = DELAY):
+    with _plock:
+        _pending[mid] = time.time() + delay
+
+
+def _busy(mid: int) -> bool:
+    from . import ocr
+    ids = list(ocr.PENDING)
+    if not ids:
+        return False
+    return bool(db.one(f"SELECT 1 FROM documents WHERE matter_id=? AND id IN ({','.join('?' * len(ids))})", mid, *ids))
+
+
+def _worker():
+    while True:
+        time.sleep(10)
+        try:
+            now = time.time()
+            with _plock:
+                due = [mid for mid, t in _pending.items() if t <= now]
+            for mid in due:
+                if _busy(mid) or db.one("SELECT 1 FROM case_summaries WHERE matter_id=? AND status='working'", mid):
+                    schedule(mid, 30)
+                    continue
+                with _plock:
+                    _pending.pop(mid, None)
+                m = db.one("SELECT * FROM matters WHERE id=?", mid)
+                if automatic(m):
+                    start(mid, "auto", "Vellum")
+        except Exception:
+            traceback.print_exc()
+
+
+def start(mid: int, trigger: str, who: str, wait: bool = False) -> int:
+    if not ai.available():
+        raise RuntimeError("AI is switched off: no ANTHROPIC_API_KEY set on the server.")
+    if not _docs(mid):
+        raise ValueError("Add some documents first: the summary is written from the file.")
+    w = db.one("SELECT id FROM case_summaries WHERE matter_id=? AND status='working'", mid)
+    if w:
+        return w["id"]
+    sid = db.run("INSERT INTO case_summaries(matter_id, status, trigger, started_by, created_at) VALUES (?,?,?,?,?)",
+                 mid, "working", trigger, who, _now())
+    if wait:
+        _run(sid, mid)
+    else:
+        threading.Thread(target=_run, args=(sid, mid), daemon=True).start()
+    return sid
+
+
+# ---------- writing it ----------
+
+def _payloads(docs: list[dict]) -> tuple[list[dict], list[str]]:
+    from . import crypto
+    texts, out, notes, scans = {}, [], [], 0
+    for d in docs:
+        texts[d["id"]] = search.extract_text(d) or ""
+    total = sum(len(t) for t in texts.values())
+    cap = None
+    if total > TEXT_BUDGET:   # share the budget out, so one huge bundle doesn't crowd out the letters
+        cap = max(6000, TEXT_BUDGET // max(1, len(docs)))
+    for d in docs:
+        t = texts[d["id"]]
+        label = f"{d['filename']} (added {str(d.get('uploaded_at') or '')[:10]})"
+        if len(t.strip()) >= 40:
+            if cap and len(t) > cap:
+                t = t[:cap] + "\n[... the rest of this long document was not read for the summary]"
+                notes.append(d["filename"])
+            out.append({"filename": label, "text": t})
+            continue
+        low, mime = d["filename"].lower(), d.get("mime") or ""
+        if scans < 8 and (d.get("size") or 0) < 6_000_000 and (low.endswith(".pdf") or mime in ("image/jpeg", "image/png", "image/gif", "image/webp")):
+            try:
+                data = crypto.load(d.get("ocr_name") or d["stored_name"])
+                out.append({"filename": label, "pdf": data} if low.endswith(".pdf") else {"filename": label, "image": (data, mime)})
+                scans += 1
+                continue
+            except Exception:
+                pass
+        out.append({"filename": label, "text": "(Vellum couldn't read the words in this document.)"})
+    return out, notes
+
+
+def _restore(x, client):
+    if isinstance(x, str):
+        return ai.restore(x, client)
+    if isinstance(x, list):
+        return [_restore(i, client) for i in x]
+    if isinstance(x, dict):
+        return {k: _restore(v, client) for k, v in x.items()}
+    return x
+
+
+def _run(sid: int, mid: int):
+    with _run_lock:
+        try:
+            _write(sid, mid)
+        except Exception as e:
+            if not isinstance(e, (RuntimeError, ValueError)):
+                traceback.print_exc()
+            msg = str(e) if isinstance(e, (RuntimeError, ValueError)) else f"Something went wrong ({e.__class__.__name__}). Try again."
+            db.run("UPDATE case_summaries SET status='failed', error=?, finished_at=? WHERE id=?", msg[:400], _now(), sid)
+
+
+def _write(sid: int, mid: int):
+    from . import benefits, lawupdates, playbook, workflows
+    m = db.one("SELECT * FROM matters WHERE id=?", mid)
+    client = db.one("SELECT * FROM clients WHERE id=?", m["client_id"]) or {}
+    docs = _docs(mid)
+    payloads, cut = _payloads(docs)
+    area = m["area"] if m["area"] in AREA_TEXT else "immigration"
+    rules = "\n".join(f"- {r['key']}: {r['label']} (counts from: {r['start'].lower()})" for r in workflows.rules_for(area)
+                      if not r["key"].startswith("custom") and not r.get("start2"))
+    takeover = m.get("taken_over") == 1 or (m.get("taken_over") is None and new_client(m))
+    instruction = INSTRUCTION.format(today=f"{datetime.date.today():%A %d %B %Y}", rules=rules,
+                                     takeover=TAKEOVER_EXTRA if m.get("taken_over") == 1 else
+                                     (" (it may be a file taken over from previous representatives: if so, also say what they did "
+                                      "and anything they left undone)" if takeover else ""), **AREA_TEXT[area])
+    record = matter_record(mid) if matter_record else ""
+    from . import payslips
+    try:
+        payslips.backfill(mid)
+        payslips.check(mid)
+    except Exception:
+        traceback.print_exc()
+    record += _earlier(m)
+    fl = benefits.flags(mid)
+    if fl:
+        record += "\nVellum's word search found these on the file: " + "; ".join(
+            f"{f['title']} ({', '.join(s['filename'] for s in f['sources'])})" for f in fl)
+    content = ai.doc_blocks(payloads, client)
+    content.append({"type": "text", "text": ai.redact(record, client) + "\n\n" + instruction})
+    house = playbook.text_for(m["area"], m.get("matter_type"), with_examples=False)
+    system = (ai.GROUND_RULES + f"\n- Today is {datetime.date.today():%A %d %B %Y}." + ai.redact(house, client)
+              + lawupdates.context(m["area"], days=240))
+    model = ai.MODEL
+    later = False
+    try:
+        later = bool(m.get("apply_on")) and datetime.date.fromisoformat(m["apply_on"][:10]) > datetime.date.today() + datetime.timedelta(days=14)
+    except ValueError:
+        pass
+    msg, searches = _call(model, system, content, later)
+    if msg.stop_reason == "refusal":
+        raise RuntimeError("The AI declined to summarise this file. Please review it by hand.")
+    if msg.stop_reason == "max_tokens":
+        raise RuntimeError("The file was too long to summarise in one go. Try again, or ask for a summary of part of it.")
+    data = json.loads("".join(b.text for b in msg.content if getattr(b, "type", "") == "text"))
+    data = _restore(data, client)
+    data["not_fully_read"] = cut
+    tasks = _key_dates(m, data, sid)
+    db.run("""UPDATE case_summaries SET status='done', finished_at=?, docs_count=?, last_doc_id=?, data=?, cost_gbp=?, model=?,
+              tasks_added=?, error=NULL WHERE id=?""", _now(), len(docs), max(d["id"] for d in docs), json.dumps(data),
+           ai.cost_gbp(model, msg.usage, searches), msg.model, tasks, sid)
+    db.audit("Vellum", "case_summary_written", mid, f"{len(docs)} documents, {tasks} dates added (£{ai.cost_gbp(model, msg.usage, searches):.2f})")
+
+
+def _earlier(m: dict) -> str:
+    """The client's other matters at the firm: what was applied for before, and the evidence used then."""
+    from . import payslips
+    rows = db.rows("SELECT * FROM matters WHERE client_id=? AND id<>? ORDER BY created_at", m["client_id"], m["id"])
+    if not rows:
+        return "\nThe client has no other matters at the firm."
+    out = ["\n<client_earlier_matters>"]
+    for x in rows:
+        out.append(f"{x['ref']}: {x.get('matter_type') or x['title']} ({x['title']}), opened {str(x['created_at'])[:10]}, "
+                   f"{x['status']}{' ' + str(x.get('closed_at'))[:10] if x.get('closed_at') else ''}.")
+        s = db.one("SELECT data FROM case_summaries WHERE matter_id=? AND status='done' ORDER BY id DESC LIMIT 1", x["id"])
+        if s:
+            d = json.loads(s["data"])
+            out.append(f"  Its case summary: {d.get('route')}. {d.get('current_status')}")
+        names = [r["filename"] for r in db.rows("SELECT filename FROM documents WHERE matter_id=? AND deleted_at IS NULL "
+                                                 "ORDER BY uploaded_at DESC LIMIT 60", x["id"])]
+        if names:
+            out.append("  Documents on it: " + "; ".join(names))
+    for e in payslips.earlier_english(m):
+        out.append(f"English test on {e['ref']}: {e.get('level') or 'level not shown'}, {e.get('issuer') or ''}, "
+                   f"dated {e.get('period_start') or 'unknown'} (\"{e['filename']}\")")
+    out.append("</client_earlier_matters>")
+    return "\n".join(out)
+
+
+LOOKUP_NOTE = ("\n\nThe application is planned for later. Use web_search on GOV.UK and legislation.gov.uk to check for "
+               "statements of changes to the Immigration Rules, fee changes or guidance coming into force between today and "
+               "that date, and read the ones that matter before answering.")
+
+
+def _call(model: str, system: str, content: list, later: bool):
+    """One request; when the application is planned for later, with GOV.UK search so changes coming in before then
+    can be read. Falls back to no search if the search can't be used."""
+    import anthropic
+    client = anthropic.Anthropic()
+    kwargs = dict(model=model, max_tokens=32000, system=system, thinking={"type": "adaptive"},
+                  output_config={"effort": "high", "format": {"type": "json_schema", "schema": SCHEMA}}, **ai._extra(model))
+    if later:
+        try:
+            msgs = [{"role": "user", "content": content[:-1] + [{"type": "text", "text": content[-1]["text"] + LOOKUP_NOTE}]}]
+            tools = [{"type": "web_search_20260318", "name": "web_search", "max_uses": 6,
+                      "allowed_domains": ["gov.uk", "legislation.gov.uk"]}]
+            container = None
+            for _ in range(4):
+                extra = {"container": container} if container else {}
+                with client.beta.messages.stream(messages=msgs, tools=tools, **kwargs, **extra) as stream:
+                    msg = stream.get_final_message()
+                if getattr(msg, "container", None):
+                    container = msg.container.id
+                if msg.stop_reason != "pause_turn":
+                    break
+                msgs.append({"role": "assistant", "content": msg.content})
+            u = msg.usage
+            return msg, getattr(getattr(u, "server_tool_use", None), "web_search_requests", 0) or 0
+        except anthropic.BadRequestError:
+            traceback.print_exc()
+            content = content[:-1] + [{"type": "text", "text": content[-1]["text"] + "\n\nYou can't look anything up: "
+                                       "mark anything that may change before the application date [CHECK: rules in force on that date]."}]
+    with client.beta.messages.stream(messages=[{"role": "user", "content": content}], **kwargs) as stream:
+        msg = stream.get_final_message()
+    return msg, 0
+
+
+def _key_dates(m: dict, data: dict, sid: int) -> int:
+    """Key dates go on the to-do list and calendar of the person running the case, like dates found in letters."""
+    from . import deadlines, workflows
+    today = datetime.date.today()
+    who = deadlines.owner(m)
+    added = 0
+    for k in data.get("key_dates", []):
+        rule, start = k.get("rule") or "none", (k.get("counted_from") or "")[:10]
+        if rule in workflows.RULE and not rule.startswith("custom") and start:
+            try:
+                r = workflows.work_out(rule, start)
+                k["date"] = r["due"]
+                k["how_worked_out"] = (k.get("how_worked_out") or "") + " [Counted by Vellum: " + " ".join(r["steps"]) + f" {r['authority']}]"
+            except ValueError:
+                pass
+        try:
+            d = datetime.date.fromisoformat((k.get("date") or "")[:10])
+        except ValueError:
+            k["date"] = ""
+            continue
+        k["date"] = d.isoformat()
+        if k["kind"] == "milestone" or d > today + datetime.timedelta(days=4000):
+            continue
+        if k["kind"] == "missed":
+            if d < today - datetime.timedelta(days=183) or d >= today:
+                continue
+            title, due, urgent = f"Time limit passed on {d:%d %b %Y}: {k['what']}. Check if it can still be done late", today, True
+        elif d < today:
+            continue
+        else:
+            title, due, urgent = k["what"], d, (d - today).days <= 7
+        title = title[:180]
+        same = db.rows("SELECT id, title FROM tasks WHERE matter_id=? AND due_date=? AND done=0", m["id"], due.isoformat())
+        if any(deadlines._similar(s["title"], title) for s in same):
+            continue
+        db.run("""INSERT INTO tasks(matter_id, title, due_date, assigned_to, created_by, auto, urgent, source_quote, kind)
+                  VALUES (?,?,?,?,?,?,?,?,?)""", m["id"], title, due.isoformat(), who, "Vellum (case summary)", 1, 1 if urgent else 0,
+               f"{k.get('how_worked_out') or ''} Source: {k.get('source') or ''}"[:900],
+               "hearing" if k["kind"] == "hearing" else "deadline")
+        added += 1
+        if k["kind"] in ("hearing", "deadline") and d >= today:
+            cur = db.one("SELECT next_date FROM matters WHERE id=?", m["id"])["next_date"]
+            if not cur or cur < today.isoformat() or d.isoformat() < cur:
+                db.run("UPDATE matters SET next_date=?, next_date_note=? WHERE id=?", d.isoformat(), k["what"][:120], m["id"])
+    return added
+
+
+# ---------- after it is written ----------
+
+def set_taken_over(mid: int, yes: bool, who: str) -> dict:
+    db.run("UPDATE matters SET taken_over=? WHERE id=?", 1 if yes else 0, mid)
+    db.audit(who, "matter_taken_over" if yes else "matter_not_taken_over", mid, "")
+    started = None
+    if yes and ai.available() and _docs(mid) and not latest(mid):
+        schedule(mid, 20)
+        started = "soon"
+    return {"ok": True, "started": started}
+
+
+def mark_checked(sid: int, who: str) -> dict:
+    s = db.one("SELECT * FROM case_summaries WHERE id=?", sid)
+    if not s or s["status"] != "done":
+        raise LookupError("Not found")
+    db.run("UPDATE case_summaries SET checked_by=?, checked_at=? WHERE id=?", who, _now(), sid)
+    db.audit(who, "case_summary_checked", s["matter_id"], "")
+    return {"ok": True}
+
+
+def to_markdown(s: dict, m: dict, client_name: str) -> str:
+    d = s["data"]
+    hist = "Immigration history" if m["area"] == "immigration" else "History"
+    out = [f"# Case summary: {client_name}, {m['title']}", "",
+           f"Ref {m['ref']}. Written by AI on {s['finished_at'][:10]} from {s['docs_count']} documents"
+           + (f"; checked by {s['checked_by']} on {s['checked_at'][:10]}" if s.get("checked_by") else "; not yet checked by a solicitor") + ".",
+           "", f"**{d['route']}**", "", d["summary"], "",
+           *([f"**The matter type may be wrong:** {d['type_check']['note']}", ""] if d.get("type_check", {}).get("fits") == "no" else []),
+           "## Position today", "", d["current_status"], "",
+           *(["## Route", "", f"{d['route_detail']['route']}. {d['route_detail']['stage']}", "",
+              *[f"- {r}" for r in d['route_detail']['requirements']], "", f"Shown by: {d['route_detail']['basis']}", ""] if d.get("route_detail") else []),
+           *([f"Advice for an application made on {d.get('advice_date')}. {d.get('rule_changes') or ''}", ""] if d.get("rule_changes") else []),
+           "## Key dates", "", "| Date | What | How it was worked out |", "|---|---|---|"]
+    out += [f"| {k['date'] or '?'} | {('MISSED: ' if k['kind'] == 'missed' else '') + k['what']} | {k['how_worked_out']} ({k['source']}) |"
+            for k in d["key_dates"]]
+    out += ["", f"## {hist}", "", "| Date | What happened | Source |", "|---|---|---|"]
+    out += [f"| {h['date']} | {h['event']} | {h['source']} |" for h in d["history"]]
+    out += ["", "## Options", ""]
+    for o in d["options"]:
+        out += [f"### {o['title']} (prospects: {o['prospects']})", "", o["what_it_involves"], "",
+                f"Requirements: {o['requirements']}", "", f"Deadline: {o['deadline'] or 'none'}", "", f"Risks: {o['risks']}", ""]
+    out += ["## Recommended", "", f"**{d['recommended']['option']}.** {d['recommended']['why']}", ""]
+    if d["worth_checking"]:
+        out += ["## Worth checking", ""] + [f"- **{w['point']}** {w['why']} ({w['source']})" for w in d["worth_checking"]] + [""]
+    if d["missing"]:
+        out += ["## Missing for a full review", ""] + [f"- {x['item']} (ask: {x['ask']}). {x['why']}" for x in d["missing"]] + [""]
+    out += [f"Is this the whole file? {d['file_complete']}. {d['file_complete_note']}"]
+    return "\n".join(out)
+
+
+def destroy(mid: int):
+    db.run("DELETE FROM case_summaries WHERE matter_id=?", mid)
