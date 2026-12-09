@@ -9,6 +9,7 @@ Set CASEBOOK_BACKUP_DIR to an external drive or a second disk. The last
 30 backups are kept."""
 import datetime
 import os
+import shutil
 import sqlite3
 import tempfile
 import threading
@@ -40,7 +41,14 @@ def make_backup() -> str:
             z.writestr("casebook.db.enc", enc)
             if os.path.isdir(crypto.FILES_DIR):
                 for f in os.listdir(crypto.FILES_DIR):
-                    z.write(os.path.join(crypto.FILES_DIR, f), "files/" + f)
+                    if f.endswith(".enc"):          # never a half-written .part file
+                        z.write(os.path.join(crypto.FILES_DIR, f), "files/" + f)
+    with zipfile.ZipFile(path + ".part") as z:          # check the backup really opens before keeping it
+        with tempfile.TemporaryDirectory() as tmp:
+            chk = os.path.join(tmp, "check.sqlite")
+            with open(chk, "wb") as f:
+                f.write(crypto._fernet().decrypt(z.read("casebook.db.enc")))
+            _check_db(chk)
     os.replace(path + ".part", path)
     olds = sorted(f for f in os.listdir(d) if f.endswith(".cbk"))
     for f in olds[:-KEEP]:
@@ -68,17 +76,37 @@ def upload_offsite(path: str):
         db.audit("system", "backup_upload_failed", None, str(e)[:200])
 
 
+def _check_db(path: str):
+    con = sqlite3.connect(path)
+    try:
+        ok = con.execute("PRAGMA integrity_check").fetchone()[0]
+    finally:
+        con.close()
+    if ok != "ok":
+        raise ValueError(f"The backed-up database failed its integrity check ({ok[:100]})")
+
+
 def restore(path: str):
-    """Restore a backup over the current data (run with the app stopped)."""
+    """Restore a backup over the current data (run with the app stopped).
+    The backup is checked first, and the current database is kept as casebook.db.before-restore."""
     with zipfile.ZipFile(path) as z:
         data = crypto._fernet().decrypt(z.read("casebook.db.enc"))
-        os.makedirs(crypto.FILES_DIR, exist_ok=True)
-        with open(db.DB_PATH, "wb") as f:
+        new = db.DB_PATH + ".restore"
+        with open(new, "wb") as f:
             f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        _check_db(new)
+        os.makedirs(crypto.FILES_DIR, exist_ok=True)
         for n in z.namelist():
             if n.startswith("files/"):
-                with open(os.path.join(crypto.FILES_DIR, os.path.basename(n)), "wb") as f:
-                    f.write(z.read(n))
+                crypto._write_atomic(os.path.join(crypto.FILES_DIR, os.path.basename(n)), z.read(n))
+        if os.path.exists(db.DB_PATH):
+            shutil.copy2(db.DB_PATH, db.DB_PATH + ".before-restore")
+        for extra in ("-wal", "-shm"):
+            if os.path.exists(db.DB_PATH + extra):
+                os.remove(db.DB_PATH + extra)
+        os.replace(new, db.DB_PATH)
 
 
 def last_backup():

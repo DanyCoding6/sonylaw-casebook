@@ -25,5 +25,6 @@ elif os.path.exists(code_file):
     os.remove(code_file)
 
 if __name__ == "__main__":
+    # Only Caddy, on Docker's private network, may say who the visitor is (their address is used for sign-in limits).
     uvicorn.run("app.main:app", host="0.0.0.0", port=8000, proxy_headers=True,
-                forwarded_allow_ips="*", log_level="warning", access_log=False)
+                forwarded_allow_ips="127.0.0.1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16", log_level="warning", access_log=False)

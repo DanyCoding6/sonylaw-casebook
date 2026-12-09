@@ -131,12 +131,41 @@ def mark_destroyed(mid: int, user_name: str):
         names += [v["stored_name"] for v in db.rows("SELECT v.stored_name FROM document_versions v JOIN documents d ON d.id=v.document_id WHERE d.matter_id=?", mid)]
     except Exception:
         pass
+    for sql in ("SELECT p.stored_name FROM meeting_parts p JOIN meetings g ON g.id=p.meeting_id WHERE g.matter_id=? AND p.stored_name IS NOT NULL",
+                "SELECT stored_name FROM mail_items WHERE matter_id=? AND stored_name IS NOT NULL"):
+        try:
+            names += [r["stored_name"] for r in db.rows(sql, mid)]
+        except Exception:
+            pass
     for n in names:
         try:
             crypto.delete(n)
         except Exception:
             pass
     db.run("DELETE FROM doc_text WHERE matter_id=?", mid)
+    # Everything else that holds what the file said. The matter record, money, complaints, undertakings,
+    # ID checks and the audit trail stay.
+    for sql in ("DELETE FROM notes WHERE matter_id=?",
+                "UPDATE meeting_parts SET stored_name=NULL, text=NULL WHERE meeting_id IN (SELECT id FROM meetings WHERE matter_id=?)",
+                "UPDATE meetings SET transcript=NULL, typed_notes=NULL WHERE matter_id=?",
+                "UPDATE mail_items SET stored_name=NULL, suggestions=NULL WHERE matter_id=?",
+                "DELETE FROM review_cells WHERE table_id IN (SELECT id FROM review_tables WHERE matter_id=?)",
+                "DELETE FROM review_rows WHERE table_id IN (SELECT id FROM review_tables WHERE matter_id=?)",
+                "DELETE FROM review_tables WHERE matter_id=?",
+                "DELETE FROM ask_msgs WHERE chat_id IN (SELECT id FROM ask_chats WHERE matter_id=?)",
+                "DELETE FROM ask_chats WHERE matter_id=?",
+                "DELETE FROM assistant_msgs WHERE chat_id IN (SELECT id FROM assistant_chats WHERE matter_id=?)",
+                "DELETE FROM assistant_chats WHERE matter_id=?",
+                "DELETE FROM agent_msgs WHERE job_id IN (SELECT id FROM agent_jobs WHERE matter_id=?)",
+                "DELETE FROM agent_events WHERE job_id IN (SELECT id FROM agent_jobs WHERE matter_id=?)",
+                "DELETE FROM agent_jobs WHERE matter_id=?",
+                "DELETE FROM portal_sessions WHERE link_id IN (SELECT id FROM portal_links WHERE matter_id=?)",
+                "DELETE FROM portal_links WHERE matter_id=?",
+                "DELETE FROM portal_docs WHERE matter_id=?"):
+        try:
+            db.run(sql, mid)
+        except Exception as e:
+            db.audit(user_name, "destroy_step_failed", mid, f"{sql[:60]}: {str(e)[:120]}")
     db.run("UPDATE documents SET summary=NULL, deleted_at=COALESCE(deleted_at, ?), deleted_by=COALESCE(deleted_by, ?) WHERE matter_id=?",
            today(), user_name, mid)
     db.run("UPDATE matters SET destroyed_at=? WHERE id=?", today(), mid)

@@ -300,6 +300,7 @@ async function viewTodo(who) {
     today: open.filter((t) => t.due_date && t.due_date <= t0), scheduled: open.filter((t) => t.due_date), all: open,
     urgent: open.filter((t) => t.urgent), found: open.filter((t) => t.auto), done: r.done || [],
   };
+  if (!localStorage.getItem("cbRem") && REM.list === "today" && !pick.today.length && open.length) REM.list = pick.scheduled.length ? "scheduled" : "all";
   const isMatter = REM.list.startsWith("m");
   if (isMatter && !matters[REM.list.slice(1)]) REM.list = "today";
   const L = isMatter ? { t: matters[REM.list.slice(1)].name, c: "#2c6a3a", sub: matters[REM.list.slice(1)].ref } : REM_LISTS[REM.list];
@@ -325,7 +326,10 @@ async function viewTodo(who) {
     const groups = {}; items.forEach((t) => { const k = t.client ? `${t.client} · ${t.ref}` : "Not on a matter"; (groups[k] = groups[k] || []).push(t); });
     listHtml = Object.entries(groups).map(([k, ts]) => `<h3 class="rgroup">${esc(k)}</h3>${ts.map(row).join("")}`).join("");
   } else listHtml = items.map(row).join("");
-  const empty = REM.list === "done" ? "Nothing completed in the last two weeks." : REM.list === "found" ? "Dates Vellum finds in new emails, letters and scans appear here." : "All done.";
+  const others = open.length - items.length;
+  const empty = REM.list === "done" ? "Nothing completed in the last two weeks." : REM.list === "found" ? "Dates Vellum finds in new emails, letters and scans appear here."
+    : REM.list === "today" && open.length ? `Nothing due today. <button class="link" data-list="${pick.scheduled.length ? "scheduled" : "all"}">See the ${others} other to-do${others === 1 ? "" : "s"}</button>`
+    : "All done.";
   const tile = (k) => { const x = REM_LISTS[k]; return `<button class="rtile ${REM.list === k ? "on" : ""}" data-list="${k}" style="--c:${x.c}"><span class="ric"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${x.ic}</svg></span><b>${k === "done" ? "" : pick[k].length}</b><span class="rl">${x.t}</span></button>`; };
   app.innerHTML = `<div class="rem full">
     <aside class="rem-side">
@@ -1684,7 +1688,7 @@ function editMatter(m) {
   const b = openModal("Matter details", `<form class="form" id="mf">
     <label>Description</label><input name="title" value="${esc(m.title)}" required>
     <div class="row"><div><label>Type of matter</label>${sel("matter_type", m.matter_type, types.includes(m.matter_type) || !m.matter_type ? types : [m.matter_type, ...types])}</div>
-      <div><label>Funding</label>${sel("funding", m.funding, TYPES.funding, "")}</div><div><label>Status</label>${sel("status", m.status, ["Open", "On hold", "Closed"])}</div></div>
+      <div><label>Funding</label>${sel("funding", m.funding, TYPES.funding, "")}</div><div><label>Status</label>${sel("status", m.status, m.status === "Closed" ? ["Open", "On hold", "Closed"] : ["Open", "On hold"])}</div></div>
     <div class="row"><div><label>Court / tribunal</label><input name="forum" value="${esc(m.forum || "")}"></div><div><label>Court or appeal ref</label><input name="court_ref" value="${esc(m.court_ref || "")}"></div></div>
     <div class="row"><div><label>Next key date</label><input type="date" name="next_date" value="${esc(m.next_date || "")}"></div><div><label>What's due</label><input name="next_date_note" value="${esc(m.next_date_note || "")}"></div></div>
     <div class="row"><div><label>Person responsible</label>${sel("person_responsible", m.person_responsible || m.fee_earner, people)}</div>
@@ -1852,16 +1856,6 @@ function docMenu(m, d, folders) {
     { label: /\.docx?$/i.test(d.filename) ? "Open in Word" : "Open", fn: () => openDoc(d) },
     { label: "Email it (opens in Outlook)", fn: () => newEmail(m, { docs: [d.id] }) },
     { label: "Compare with another document…", fn: () => compareDocs(m, d) },
-    "-", "AI",
-    { label: "Do what this order or letter asks", fn: () => askAssistant(m.id, COMPLY_PROMPT(d.id, d.filename)) },
-    { label: "Explain the client's options after this", fn: () => askAssistant(m.id, OPTIONS_PROMPT(d.id, d.filename)) },
-    { label: "Find deadlines in it", fn: async () => { try { const r = await api(`/api/documents/${d.id}/find-dates`, { method: "POST" }); toast(r.added ? `Added ${r.added} to the to-do list` : "No new deadlines found"); route(); } catch (e) { toast(e.message, true); } } },
-    { label: "Summarise it", fn: ai("summarise") },
-    { label: "Write to the client about it", fn: ai("email") },
-    { label: "Translate into English", fn: ai("translate") },
-    { label: "Check a refusal letter", fn: ai("refusal_review") },
-    { label: "Explain a bank statement", fn: ai("bank_statements") },
-    { label: "Ask Claude about it", fn: () => askAssistant(m.id, `Read document id=${d.id} and tell me what it is, what matters in it, and anything we need to do.`) },
     "-", "Client portal",
     { label: d.shared ? "Stop sharing with the client" : "Share with the client", fn: () => shareDoc(m, d) },
     { label: "Ask the client to sign…", fn: () => askToSign(m, d) },
@@ -1874,6 +1868,16 @@ function docMenu(m, d, folders) {
     { label: "Duplicate", fn: async () => { await api(`/api/documents/${d.id}/duplicate`, { method: "POST" }); route(); } },
     ...(d.versions ? [{ label: "Earlier versions", fn: () => showVersions(d) }] : []),
     { label: d.sensitive ? "Unmark confidential" : "Mark as confidential", fn: () => toggleSens(d.id, d.sensitive ? 0 : 1) },
+    "-", "AI",
+    { label: "Do what this order or letter asks", fn: () => askAssistant(m.id, COMPLY_PROMPT(d.id, d.filename)) },
+    { label: "Explain the client's options after this", fn: () => askAssistant(m.id, OPTIONS_PROMPT(d.id, d.filename)) },
+    { label: "Find deadlines in it", fn: async () => { try { const r = await api(`/api/documents/${d.id}/find-dates`, { method: "POST" }); toast(r.added ? `Added ${r.added} to the to-do list` : "No new deadlines found"); route(); } catch (e) { toast(e.message, true); } } },
+    { label: "Summarise it", fn: ai("summarise") },
+    { label: "Write to the client about it", fn: ai("email") },
+    { label: "Translate into English", fn: ai("translate") },
+    { label: "Check a refusal letter", fn: ai("refusal_review") },
+    { label: "Explain a bank statement", fn: ai("bank_statements") },
+    { label: "Ask Claude about it", fn: () => askAssistant(m.id, `Read document id=${d.id} and tell me what it is, what matters in it, and anything we need to do.`) },
     "-", { label: "Delete", danger: true, fn: () => delDoc(d.id) }];
 }
 // Compare two documents: what was added (green) and taken out (red), like a Word redline.
@@ -3030,7 +3034,7 @@ function portalSection(m) {
           <div class="muted small">${l.state === "locked" ? "Too many wrong PINs. Give a new PIN to unlock it." : l.last_used_at ? `Last opened ${ukDate(l.last_used_at.slice(0, 10))}` : "Not opened yet"}${l.state === "on" ? ` · works until ${ukDate(l.expires_at.slice(0, 10))}` : ""}</div></div></div>
         ${p.shared.length ? `<div class="kv"><span>Shared</span><div>${p.shared.length} document${p.shared.length === 1 ? "" : "s"}<div class="muted small">${esc(p.shared.slice(0, 3).map((x) => x.filename).join(", "))}${p.shared.length > 3 ? "…" : ""}</div></div></div>` : ""}`}
     ${sigs.length ? `<div class="role">Signing</div>${sigs.map((s) => `<div class="cardrow sigrow"><div class="grow"><div>${esc(s.title)}</div>
-        <div class="muted small"><span class="pill ${st[s.status][0]}">${st[s.status][1]}</span> ${s.status === "signed" ? ukDate((s.signed_at || "").slice(0, 10)) : "sent " + ukDate(s.requested_at.slice(0, 10))}</div></div>
+        <div class="muted small"><span class="pill ${st[s.status][0]}">${st[s.status][1]}</span>${s.name_check ? ` <span class="pill bad" title="${esc(s.name_check)}">Check the name</span>` : ""} ${s.status === "signed" ? ukDate((s.signed_at || "").slice(0, 10)) : "sent " + ukDate(s.requested_at.slice(0, 10))}</div></div>
         <button class="dots" data-sig="${s.id}" aria-label="More">⋯</button></div>`).join("")}` : ""}
     ${l ? `<p class="muted small" style="margin:8px 0 0">Share or send a document to sign from its ⋯ menu.</p>` : ""}
   </section>`;
@@ -3082,19 +3086,45 @@ async function shareDoc(m, d) {
   } catch (e) { toast(e.message, true); }
 }
 
+function niceTitle(filename) {
+  const t = filename.replace(/\.[^.]+$/, "").replace(/[_]+/g, " ").replace(/\s+/g, " ").trim();
+  return t ? t[0].toUpperCase() + t.slice(1) : filename;
+}
+
 function askToSign(m, d) {
   const b = openModal("Ask the client to sign", `<form class="form" id="asf" data-nomic>
-    <label>What it is</label><input name="title" value="${esc(d.filename.replace(/\.[^.]+$/, ""))}" maxlength="150" required>
-    <label>A note for ${esc(firstName(m))} <span class="muted">(optional)</span></label>
-    <textarea name="message" rows="3" maxlength="1000" placeholder="For example: Please read and sign our client care letter so we can start work."></textarea>
-    ${/\.pdf$/i.test(d.filename) ? "" : `<p class="small muted">Vellum makes a PDF copy for signing, so nobody can change it afterwards.</p>`}
-    <div class="notebox small">For client care letters, terms of business, authorities and statements. Not for deeds, or anything that must be signed in front of a witness.</div>
-    <div class="modal-foot"><button>Send for signing</button></div></form>`);
-  b.querySelector("#asf").onsubmit = async (e) => {
+    <label>What kind of document is it?</label>
+    <div class="choices" id="askind">
+      <label class="choice"><input type="radio" name="kind" value="letter" checked><span><b>Letter, terms or authority</b><small>Client care letter, terms of business, letter of authority, consent</small></span></label>
+      <label class="choice"><input type="radio" name="kind" value="statement"><span><b>Statement</b><small>Witness statement, or anything with a statement of truth</small></span></label>
+      <label class="choice"><input type="radio" name="kind" value="witnessed"><span><b>Needs a witness</b><small>Deed, statutory declaration, affidavit</small></span></label>
+    </div>
+    <div id="askwit" class="warnbox small" hidden>This has to be signed in ink in front of a witness, solicitor or commissioner for oaths, so it can't be signed on the portal. Book ${esc(firstName(m))} in, or post it to them.</div>
+    <div id="askrest">
+      <label>What it is called</label><input name="title" value="${esc(niceTitle(d.filename))}" maxlength="150" required>
+      <div id="askread" hidden><label>Read or translated to ${esc(firstName(m))} by <span class="muted">(if anyone)</span></label>
+        <input name="read_by" maxlength="200" placeholder="For example: Sara Ahmed, read in Urdu">
+        <p class="small muted">If the client can't read English, the person who read it to them must also sign a certificate on the statement.</p></div>
+      <label>A note for ${esc(firstName(m))} <span class="muted">(optional)</span></label>
+      <textarea name="message" rows="3" maxlength="1000" placeholder="For example: Please read and sign our client care letter so we can start work."></textarea>
+      ${/\.pdf$/i.test(d.filename) ? "" : `<p class="small muted">Vellum makes a PDF copy for signing, so nobody can change it afterwards.</p>`}
+    </div>
+    <div class="modal-foot"><button id="asgo">Send for signing</button></div></form>`);
+  const f = b.querySelector("#asf");
+  const sync = () => {
+    const k = f.kind.value;
+    b.querySelector("#askwit").hidden = k !== "witnessed";
+    b.querySelector("#askrest").hidden = k === "witnessed";
+    b.querySelector("#askread").hidden = k !== "statement";
+    b.querySelector("#asgo").hidden = k === "witnessed";
+  };
+  f.querySelectorAll("input[name=kind]").forEach((r) => (r.onchange = sync));
+  f.onsubmit = async (e) => {
     e.preventDefault();
-    const f = e.target, btn = f.querySelector("button"); btn.disabled = true;
+    if (f.kind.value === "witnessed") return;
+    const btn = f.querySelector("#asgo"); btn.disabled = true;
     try {
-      const r = await api(`/api/documents/${d.id}/sign-request`, { method: "POST", body: { title: f.title.value, message: f.message.value } });
+      const r = await api(`/api/documents/${d.id}/sign-request`, { method: "POST", body: { title: f.title.value, message: f.message.value, kind: f.kind.value, read_by: f.read_by.value } });
       closeModal();
       toast(r.portal ? `Ready for ${firstName(m)} to sign on the portal. Let them know.` : "Ready to sign. Set up the client portal so the client can sign it.");
       route();
@@ -3109,9 +3139,10 @@ async function signingRecord(sid) {
   const b = openModal("Signing record", `<div class="sigrec">
     ${kv("Document", r.title)}${kv("Reference", r.ref)}${kv("Status", words[r.status] + (r.declined_reason ? `: ${r.declined_reason}` : ""))}
     ${r.status === "signed" ? kv("Signed by", r.signer_name) + kv("When", r.signed_when + " (UK time)") + kv("Signature", r.method === "typed" ? "Typed name" : "Typed name and drawn signature") +
-      kv("Identity", r.identified_by) + kv("Connection", r.ip || "") : ""}
+      kv("Identity", r.identified_by) + (r.read_by ? kv("Read to them by", r.read_by) : "") + kv("Internet address", r.ip || "") : ""}
+    ${r.name_check ? `<div class="warnbox small" style="margin:8px 0">${esc(r.name_check)}</div>` : ""}
     <div class="kv"><span>Fingerprint</span><div><div class="mono">${esc(r.original_sha256)}</div><div class="muted small">of the document as sent</div>${r.signed_sha256 ? `<div class="mono" style="margin-top:6px">${esc(r.signed_sha256)}</div><div class="muted small">of the signed copy</div>` : ""}</div></div>
-    <h4 style="margin:14px 0 6px">History</h4>${r.events.map((e) => `<div class="kv"><span>${esc(e.when)}</span><div>${esc(e.detail || e.event)}${e.ip ? `<div class="muted small">${esc(e.ip)}</div>` : ""}</div></div>`).join("")}
+    <h4 style="margin:14px 0 6px">History</h4>${r.events.filter((e) => e.event !== "name_check").map((e) => `<div class="kv"><span>${esc(e.when)}</span><div>${esc(e.detail || e.event)}${e.ip ? `<div class="muted small">${esc(e.ip)}</div>` : ""}</div></div>`).join("")}
     <div class="modal-foot">${r.signed_document_id ? `<button id="sropen">Open the signed copy</button>` : ""}<button class="secondary" id="srcheck">Check a copy…</button></div></div>`, { wide: true });
   const o = b.querySelector("#sropen"); if (o) o.onclick = () => openDoc({ id: r.signed_document_id, filename: r.title + ".pdf" });
   b.querySelector("#srcheck").onclick = () => checkSignedCopy();

@@ -155,6 +155,18 @@ def priorities(u, check_count: int = 0) -> dict:
         if m["next_date"] < today_s:
             item["late"] = (t0 - date.fromisoformat(m["next_date"][:10])).days
         (top if m["next_date"] <= today_s else upcoming).append(item)
+    # admins also see key dates that have passed on everyone else's matters, so nothing is missed
+    if u.get("role") == "admin":
+        for m in db.rows("""SELECT m.id, m.ref, m.title, m.next_date, m.next_date_note, c.name AS client,
+                            COALESCE(NULLIF(m.person_acting,''), NULLIF(m.person_responsible,''), NULLIF(m.fee_earner,'')) AS owner
+                            FROM matters m JOIN clients c ON c.id=m.client_id
+                            WHERE m.status='Open' AND m.next_date IS NOT NULL AND m.next_date < ?
+                              AND COALESCE(m.person_responsible,'')!=? AND COALESCE(m.person_acting,'')!=? AND COALESCE(m.fee_earner,'')!=?""",
+                         today_s, n, n, n):
+            top.append({"kind": "keydate", "title": m["next_date_note"] or "Key date", "due": m["next_date"], "urgent": True,
+                        "matter_id": m["id"], "ref": m["ref"], "client": m["client"], "matter_title": m["title"],
+                        "late": (t0 - date.fromisoformat(m["next_date"][:10])).days,
+                        "detail": f"{m['owner']}'s matter" if m["owner"] else "Nobody is named on this matter"})
     # the firm's bookings today: within 2 hours is top priority, later today is upcoming
     now = datetime.now()
     for b in workspace.bookings(today_s, today_s):
@@ -229,6 +241,17 @@ def alerts(u, days: int = 14) -> dict:
         out.append({"id": f"t{t['id']}", "at": t["created_at"], "action": "task_given", "title": t["title"], "who": by,
                     "text": f"{by} gave you a to-do" + (f", due {_d(t['due_date'])}" if t["due_date"] else ""), "detail": "",
                     "matter_id": t["matter_id"], "ref": t["ref"], "client": t["client"], "matter_title": t["matter_title"], "task_id": t["id"]})
+    # a batch of to-dos added at once (a matter's usual list) is one alert, not one each
+    groups: dict = {}
+    for a in [x for x in out if x["action"] == "task_given"]:
+        groups.setdefault((a["matter_id"], a["who"], (a["at"] or "")[:16]), []).append(a)
+    for (mid, who, _), batch in groups.items():
+        if len(batch) > 2:
+            for a in batch:
+                out.remove(a)
+            first = batch[0]
+            out.append({**first, "id": f"tg{first['task_id']}", "title": f"{len(batch)} to-dos added",
+                        "text": f"{who} gave you {len(batch)} to-dos on this matter", "task_id": None})
     # enquiries handed to this person
     for e in db.rows("""SELECT id, name, matter_type, created_by, created_at FROM enquiries WHERE assigned_to=? AND status IN ('New','Quoted')
                         AND created_at >= ? AND COALESCE(created_by,'') != ?""", u["name"], since, u["name"]):

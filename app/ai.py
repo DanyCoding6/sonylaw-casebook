@@ -112,7 +112,7 @@ def _pairs(client: dict):
 
 def redact(text: str, client: dict) -> str:
     for real, tag in _pairs(client):
-        text = re.sub(re.escape(real), tag, text, flags=re.I)
+        text = re.sub(r"(?<!\w)" + re.escape(real) + r"(?!\w)", tag, text, flags=re.I)
     return text
 
 

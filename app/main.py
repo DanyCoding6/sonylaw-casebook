@@ -9,6 +9,7 @@ from datetime import date, timedelta
 from fastapi import FastAPI, HTTPException, Request, Response, UploadFile, File, Form, Depends
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
 
 from . import db, crypto, bundles, ai, commands, ocr, backup, search, emails, migrate, practice, accounts, voice, lawupdates, mailsync, assistant, playbook, whatsapp, officeaddin, workspace, currency, deadlines, clientcare, enquiries, today, meetings
@@ -18,7 +19,8 @@ from . import currency as currency_mod
 from . import mcpserver, xero, compliance, address, calwatch, meetbot, agents, review, workflows, access, portal
 import urllib.parse
 
-app = FastAPI(title="Vellum", docs_url=None, redoc_url=None)
+app = FastAPI(openapi_url=None, title="Vellum", docs_url=None, redoc_url=None)
+app.add_middleware(GZipMiddleware, minimum_size=1500)
 STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
 class _Sessions(dict):
     """Who is signed in: token -> person. Kept in memory and also in the database (only a hash of each
@@ -115,6 +117,8 @@ def _startup():
     workflows.init()
     access.init()
     portal.init()
+    for r in db.rows("SELECT id, totp_secret FROM users WHERE totp_secret IS NOT NULL AND totp_secret NOT LIKE 'enc:%'"):
+        db.run("UPDATE users SET totp_secret=? WHERE id=?", crypto.seal(r["totp_secret"]), r["id"])
     accounts.init_approvals()
     _sessions_init()
     meetings.init()
@@ -128,6 +132,7 @@ def _startup():
     mailsync.init()
     assistant.init()
     playbook.init()
+    db.indexes()
     assistant.H.update(matter_record=lambda mid: _matter_record(mid), payload=lambda d: _doc_payload(d),
                        store_document=_assistant_store, search=search.search,
                        cards=workspace.card_rows)
@@ -231,6 +236,34 @@ def matter_or_404(mid: int):
     return m
 
 
+def _guard_row(sql: str, rid: int):
+    """For routes that take an item's own id: refuse if the item's matter is restricted from this person."""
+    r = db.one(sql, rid)
+    if not r:
+        raise HTTPException(404, "Not found")
+    if r.get("mid") and not access.allowed(r["mid"], access.current()):
+        raise HTTPException(403, access.MESSAGE)
+    return r
+
+
+def _guard_dest(mid) -> None:
+    """Moving something to another matter: the person must be able to see that matter too."""
+    if mid and not access.allowed(int(mid), access.current()):
+        raise HTTPException(403, access.MESSAGE)
+
+
+def _mask_hidden(rows, u, id_key="matter_id"):
+    """Totals must still add up (reconciliation), so restricted matters are shown without who they are for."""
+    hid = access.hidden(u)
+    for r in rows:
+        if r.get(id_key) in hid:
+            for k in ("ref", "client", "name", "title", "description", "payee", "client_name", "matter_title"):
+                if k in r and r[k]:
+                    r[k] = "Restricted matter" if k in ("client", "name", "client_name") else ""
+            r["restricted"] = True
+    return rows
+
+
 # ---------------- auth ----------------
 
 class Login(BaseModel):
@@ -270,7 +303,7 @@ def code_ok(u: dict, code: str) -> bool:
         USED_CODES.pop(k, None)
     if not u.get("totp_secret") or (u["id"], code) in USED_CODES:
         return False
-    if not pyotp.TOTP(u["totp_secret"]).verify(code, valid_window=1):
+    if not pyotp.TOTP(crypto.unseal(u["totp_secret"])).verify(code, valid_window=1):
         return False
     USED_CODES[(u["id"], code)] = now
     return True
@@ -346,7 +379,7 @@ def twofa_confirm(body: TwoFA, response: Response):
         raise HTTPException(400, "This set-up has expired. Sign in again.")
     if not pyotp.TOTP(p["secret"]).verify(body.code.replace(" ", ""), valid_window=1):
         raise HTTPException(400, "That code didn't match. Try the newest 6 numbers.")
-    db.run("UPDATE users SET totp_secret=? WHERE id=?", p["secret"], p["id"])
+    db.run("UPDATE users SET totp_secret=? WHERE id=?", crypto.seal(p["secret"]), p["id"])
     PENDING.pop(body.token, None)
     u = db.one("SELECT * FROM users WHERE id=?", p["id"])
     db.audit(u["username"], "2fa_set_up")
@@ -452,6 +485,7 @@ def reset_staff(sid: int, body: dict, u=Depends(admin)):
         db.audit(u["username"], "staff_changed", None, t["username"])
         return {"ok": True}
     SESSIONS.drop_user(sid)        # sign them out everywhere
+    db.run("DELETE FROM oauth_tokens WHERE user_id=?", sid)     # and out of the Claude connector
     db.audit(u["username"], "staff_reset", None, t["username"])
     return {"ok": True}
 
@@ -463,6 +497,7 @@ def remove_staff(sid: int, u=Depends(admin)):
     t = db.one("SELECT * FROM users WHERE id=?", sid)
     db.run("DELETE FROM users WHERE id=?", sid)
     SESSIONS.drop_user(sid)
+    db.run("DELETE FROM oauth_tokens WHERE user_id=?", sid)
     db.audit(u["username"], "staff_removed", None, t["username"] if t else str(sid))
     return {"ok": True}
 
@@ -661,6 +696,9 @@ def add_task(mid: int, body: TaskIn, u=Depends(user)):
 
 @app.patch("/api/tasks/{tid}")
 def update_task(tid: int, body: dict, u=Depends(user)):
+    _guard_row("SELECT matter_id AS mid FROM tasks WHERE id=?", tid)
+    if "matter_id" in body:
+        _guard_dest(body.get("matter_id"))
     sets = {k: v for k, v in body.items() if k in {"done", "title", "due_date", "assigned_to", "urgent", "kind", "matter_id"}}
     if "done" in sets:
         sets["done_at"] = date.today().isoformat() if sets["done"] else None
@@ -671,6 +709,7 @@ def update_task(tid: int, body: dict, u=Depends(user)):
 
 @app.delete("/api/tasks/{tid}")
 def delete_task(tid: int, u=Depends(user)):
+    _guard_row("SELECT matter_id AS mid FROM tasks WHERE id=?", tid)
     db.run("DELETE FROM tasks WHERE id=?", tid)
     return {"ok": True}
 
@@ -1005,8 +1044,9 @@ def list_matters(q: str = "", status: str = "", area: str = "", mine: int = 0, u
                       FROM matters m JOIN clients c ON c.id=m.client_id {where}
                       ORDER BY m.next_date IS NULL, m.next_date""", *args)
     out = access.visible(out, u, "id")
+    sums = accounts.all_summaries()
     for r in out:
-        r.update(accounts.matter_summary(r["id"]))
+        r.update(sums.get(r["id"], accounts.EMPTY_SUMMARY))
     return out
 
 
@@ -1166,6 +1206,7 @@ def mail_file(iid: int, body: dict, u=Depends(user)):
     mid = int(body.get("matter_id") or 0)
     if not db.one("SELECT id FROM matters WHERE id=?", mid):
         raise HTTPException(400, "Choose a matter")
+    _guard_dest(mid)
     _my_item(iid, u)
     try:
         mailsync.file_item(iid, mid, u["name"])
@@ -1421,7 +1462,14 @@ def matter_types(u=Depends(user)):
 
 @app.get("/api/clients")
 def clients(u=Depends(user)):
-    return db.rows("SELECT id, name, nationality FROM clients ORDER BY name")
+    rows = db.rows("SELECT id, name, nationality FROM clients ORDER BY name")
+    hid = access.hidden(u)
+    if not hid:
+        return rows
+    seen = {}
+    for r in db.rows("SELECT id, client_id FROM matters"):
+        seen.setdefault(r["client_id"], []).append(r["id"] not in hid)
+    return [r for r in rows if r["id"] not in seen or any(seen[r["id"]])]
 
 
 def next_ref(area: str) -> str:
@@ -1522,6 +1570,8 @@ def update_matter(mid: int, body: dict, u=Depends(user)):
             raise HTTPException(400, "The fee estimate should be an amount, like 1500")
     if sets.get("person_responsible"):
         sets["fee_earner"] = sets["person_responsible"]
+    if sets.get("status") == "Closed" and matter_or_404(mid)["status"] != "Closed":
+        raise HTTPException(400, "Use Close the file in the matter's ⋯ menu, so the closing checks run and a keep-until date is set.")
     if sets:
         db.run(f"UPDATE matters SET {', '.join(k + '=?' for k in sets)} WHERE id=?", *sets.values(), mid)
     if "client" in body:
@@ -1699,6 +1749,8 @@ def _inline_ok(mime: str) -> bool:
 def update_doc(did: int, body: dict, u=Depends(user)):
     d = _doc(did)
     sets = {k: v for k, v in body.items() if k in {"filename", "category", "sensitive", "pinned", "matter_id"}}
+    if "matter_id" in sets:
+        _guard_dest(sets["matter_id"])
     if "filename" in sets:
         name = _safe_name(str(sets["filename"]))
         old_ext = d["filename"].rsplit(".", 1)[-1] if "." in d["filename"] else ""
@@ -2046,6 +2098,7 @@ class NotetakerChoice(BaseModel):
 
 @app.post("/api/cal-events/{eid}/notetaker")
 def notetaker_choice(eid: int, body: NotetakerChoice, u=Depends(user)):
+    _guard_row("SELECT matter_id AS mid FROM cal_events WHERE id=?", eid)
     ev = _cal_event(eid, u)
     if body.choice == "now":
         if ev["platform"] != "meet":
@@ -2114,9 +2167,10 @@ def reports(u=Depends(admin)):
     today = date.today()
     aged = {"0-30": 0, "31-60": 0, "61-90": 0, "Over 90": 0}
     debtors = []
+    all_unpaid = accounts.all_unpaid()
     for i in db.rows("""SELECT i.*, m.ref, c.name AS client FROM invoices i JOIN matters m ON m.id=i.matter_id
                         JOIN clients c ON c.id=m.client_id"""):
-        unpaid = accounts.invoice_unpaid(i["id"])
+        unpaid = all_unpaid.get(i["id"], 0)
         if unpaid <= 0:
             continue
         days = (today - date.fromisoformat(i["issue_date"])).days
@@ -2126,7 +2180,9 @@ def reports(u=Depends(admin)):
                         "issue_date": i["issue_date"], "days": days, "unpaid": unpaid})
     r["aged"] = aged
     r["debtors"] = sorted(debtors, key=lambda d: -d["days"])
-    r["client_money"] = [x for x in (dict(matter_id=m["id"], ref=m["ref"], client=m["client"], held=accounts.client_balance(m["id"]))
+    sums = accounts.all_summaries()
+    r["client_money"] = [x for x in (dict(matter_id=m["id"], ref=m["ref"], client=m["client"],
+                                          held=sums.get(m["id"], accounts.EMPTY_SUMMARY)["client_money"])
                                      for m in db.rows("SELECT m.id, m.ref, c.name AS client FROM matters m JOIN clients c ON c.id=m.client_id"))
                          if x["held"]]
     return r
@@ -2284,6 +2340,7 @@ class Reverse(BaseModel):
 
 @app.post("/api/transactions/{tid}/reverse")
 def reverse_tx(tid: int, body: Reverse, u=Depends(user)):
+    _guard_row("SELECT matter_id AS mid FROM transactions WHERE id=?", tid)
     if not body.reason.strip():
         raise HTTPException(400, "Say why it's being corrected")
     try:
@@ -2323,9 +2380,12 @@ def accounts_overview(u=Depends(user)):
                                        LEFT JOIN clients c ON c.id=m.client_id WHERE t.bank_account_id=? ORDER BY t.tx_date DESC, t.id DESC LIMIT 100""", b["id"])
     bills = db.rows("""SELECT i.*, m.ref, c.name AS client FROM invoices i JOIN matters m ON m.id=i.matter_id
                        JOIN clients c ON c.id=m.client_id ORDER BY i.issue_date DESC, i.id DESC""")
+    unpaid = accounts.all_unpaid()
     for i in bills:
-        i["unpaid"] = accounts.invoice_unpaid(i["id"])
-    return {"banks": banks, "ledgers": accounts.client_ledgers(), "bills": bills,
+        i["unpaid"] = unpaid.get(i["id"], 0)
+    for b in banks:
+        _mask_hidden(b["transactions"], u)
+    return {"banks": banks, "ledgers": _mask_hidden(accounts.client_ledgers(), u, "id"), "bills": _mask_hidden(bills, u),
             "reconciliations": db.rows("""SELECT r.*, a.name AS bank FROM reconciliations r JOIN bank_accounts a ON a.id=r.bank_account_id
                                           ORDER BY r.id DESC LIMIT 20"""),
             "due": accounts.reconciliation_due()}
@@ -2460,6 +2520,7 @@ def add_item(bid: int, body: ItemIn, u=Depends(user)):
 
 @app.patch("/api/bundle-items/{iid}")
 def update_item(iid: int, body: dict, u=Depends(user)):
+    _guard_row("SELECT b.matter_id AS mid FROM bundle_items i JOIN bundle_sections s ON s.id=i.section_id JOIN bundles b ON b.id=s.bundle_id WHERE i.id=?", iid)
     sets = {k: v for k, v in body.items() if k in {"label", "doc_date"}}
     if sets:
         db.run(f"UPDATE bundle_items SET {', '.join(k + '=?' for k in sets)} WHERE id=?", *sets.values(), iid)
@@ -2468,6 +2529,7 @@ def update_item(iid: int, body: dict, u=Depends(user)):
 
 @app.delete("/api/bundle-items/{iid}")
 def delete_item(iid: int, u=Depends(user)):
+    _guard_row("SELECT b.matter_id AS mid FROM bundle_items i JOIN bundle_sections s ON s.id=i.section_id JOIN bundles b ON b.id=s.bundle_id WHERE i.id=?", iid)
     it = db.one("SELECT * FROM bundle_items WHERE id=?", iid)
     db.run("DELETE FROM bundle_items WHERE id=?", iid)
     if it:
@@ -2489,6 +2551,7 @@ def reorder(bid: int, body: Reorder, u=Depends(user)):
 
 @app.patch("/api/bundle-sections/{sid}")
 def rename_section(sid: int, body: dict, u=Depends(user)):
+    _guard_row("SELECT b.matter_id AS mid FROM bundle_sections s JOIN bundles b ON b.id=s.bundle_id WHERE s.id=?", sid)
     if body.get("title"):
         db.run("UPDATE bundle_sections SET title=? WHERE id=?", body["title"], sid)
     return {"ok": True}
@@ -2726,12 +2789,14 @@ def add_note(mid: int, body: NoteIn, u=Depends(user)):
 
 @app.delete("/api/notes/{nid}")
 def del_note(nid: int, u=Depends(user)):
+    _guard_row("SELECT matter_id AS mid FROM notes WHERE id=?", nid)
     db.run("DELETE FROM notes WHERE id=?", nid)
     return {"ok": True}
 
 
 @app.get("/api/matters/{mid}/audit")
 def matter_audit(mid: int, u=Depends(user)):
+    matter_or_404(mid)
     return db.rows("SELECT * FROM audit WHERE matter_id=? ORDER BY id DESC LIMIT 200", mid)
 
 
@@ -2816,11 +2881,11 @@ def todo(who: str = "", u=Depends(user)):
 
 @app.get("/api/todo/count")
 def todo_count(u=Depends(user)):
-    soon = (date.today() + timedelta(days=2)).isoformat()
+    # the same number as the "Today" list on the to-do page: due today or late
     r = db.one("""SELECT COUNT(*) AS n FROM tasks t LEFT JOIN matters m ON m.id=t.matter_id
                   WHERE t.done=0 AND COALESCE(t.dismissed,0)=0 AND (t.assigned_to=? OR ((t.assigned_to IS NULL OR t.assigned_to='')
                     AND (m.person_responsible=? OR m.person_acting=? OR m.fee_earner=?)))
-                    AND ((t.due_date IS NOT NULL AND t.due_date<=?) OR t.urgent=1)""", u["name"], u["name"], u["name"], u["name"], soon)
+                    AND t.due_date IS NOT NULL AND t.due_date<=?""", u["name"], u["name"], u["name"], u["name"], date.today().isoformat())
     return {"count": r["n"]}
 
 
@@ -2848,6 +2913,7 @@ def quick_task(body: QuickTask, u=Depends(user)):
 
 @app.post("/api/tasks/{tid}/dismiss")
 def dismiss_task(tid: int, u=Depends(user)):
+    _guard_row("SELECT matter_id AS mid FROM tasks WHERE id=?", tid)
     """A date Vellum found that isn't really a task."""
     t = db.one("SELECT * FROM tasks WHERE id=?", tid)
     if not t:
@@ -3140,7 +3206,15 @@ def _need(body, *keys):
 
 @app.get("/api/compliance")
 def compliance_overview(u=Depends(user)):
-    return {**compliance.overview(), "complaints_all": compliance.complaints(), "undertakings_all": compliance.undertakings()}
+    out = {**compliance.overview(), "complaints_all": compliance.complaints(), "undertakings_all": compliance.undertakings()}
+    hid = access.hidden(u)
+    if hid:
+        for k, v in out.items():
+            if isinstance(v, list) and v and isinstance(v[0], dict):
+                key = "matter_id" if "matter_id" in v[0] else ("id" if "ref" in v[0] else None)
+                if key:
+                    out[k] = [r for r in v if r.get(key) not in hid]
+    return out
 
 
 @app.get("/api/matters/{mid}/close-check")
@@ -3153,9 +3227,13 @@ def close_check(mid: int, u=Depends(user)):
 def close_matter(mid: int, body: dict, u=Depends(user)):
     matter_or_404(mid)
     try:
-        return compliance.close(mid, u["name"], body.get("destroy_after") or "", body.get("note") or "")
+        out = compliance.close(mid, u["name"], body.get("destroy_after") or "", body.get("note") or "")
     except ValueError as e:
         raise HTTPException(400, str(e))
+    link = portal.link_for(mid)
+    if link and not link.get("revoked_at"):
+        portal.turn_off(mid, u)        # a closed file's portal link stops working
+    return out
 
 
 @app.post("/api/matters/{mid}/reopen")
@@ -3188,6 +3266,7 @@ def add_complaint(body: dict, u=Depends(user)):
 
 @app.post("/api/complaints/{cid}/close")
 def close_complaint(cid: int, body: dict, u=Depends(user)):
+    _guard_row("SELECT matter_id AS mid FROM complaints WHERE id=?", cid)
     _need(body, "outcome")
     db.run("UPDATE complaints SET status='Closed', outcome=?, closed_at=? WHERE id=?", body["outcome"], date.today().isoformat(), cid)
     db.audit(u["username"], "complaint_closed", None, str(cid))
@@ -3209,6 +3288,7 @@ def add_undertaking(body: dict, u=Depends(user)):
 
 @app.post("/api/undertakings/{uid}/discharge")
 def discharge_undertaking(uid: int, u=Depends(user)):
+    _guard_row("SELECT matter_id AS mid FROM undertakings WHERE id=?", uid)
     db.run("UPDATE undertakings SET discharged_on=?, discharged_by=? WHERE id=?", date.today().isoformat(), u["name"], uid)
     db.audit(u["username"], "undertaking_discharged", None, str(uid))
     return {"ok": True}
@@ -3216,6 +3296,9 @@ def discharge_undertaking(uid: int, u=Depends(user)):
 
 @app.post("/api/clients/{cid}/id-check")
 def add_id_check(cid: int, body: dict, u=Depends(user)):
+    mids = [r["id"] for r in db.rows("SELECT id FROM matters WHERE client_id=?", cid)]
+    if mids and all(not access.allowed(x, u) for x in mids):
+        raise HTTPException(403, access.MESSAGE)
     _need(body, "documents", "risk")
     if body["risk"] not in ("Low", "Medium", "High"):
         raise HTTPException(400, "Choose low, medium or high risk")
@@ -3310,6 +3393,7 @@ def add_needs(mid: int, body: dict, u=Depends(user)):
 
 @app.patch("/api/needs/{nid}")
 def update_need(nid: int, body: dict, u=Depends(user)):
+    _guard_row("SELECT matter_id AS mid FROM client_needs WHERE id=?", nid)
     n = db.one("SELECT * FROM client_needs WHERE id=?", nid)
     if not n:
         raise HTTPException(404)
@@ -3325,6 +3409,7 @@ def update_need(nid: int, body: dict, u=Depends(user)):
 
 @app.delete("/api/needs/{nid}")
 def delete_need(nid: int, u=Depends(user)):
+    _guard_row("SELECT matter_id AS mid FROM client_needs WHERE id=?", nid)
     n = db.one("SELECT * FROM client_needs WHERE id=?", nid)
     if n:
         db.run("DELETE FROM client_needs WHERE id=?", nid)
@@ -4260,6 +4345,11 @@ def share_doc(did: int, body: dict, u=Depends(user)):
 @app.post("/api/documents/{did}/sign-request")
 def sign_request(did: int, body: dict, u=Depends(user)):
     d = _doc(did)
+    kind = body.get("kind") or "letter"
+    if kind not in portal.SIGN_KINDS:
+        raise HTTPException(400, "Choose what kind of document this is.")
+    if kind == "witnessed":
+        raise HTTPException(400, portal.WITNESSED_MSG)
     data = crypto.load(d["stored_name"])
     if not d["filename"].lower().endswith(".pdf"):
         try:
@@ -4269,7 +4359,8 @@ def sign_request(did: int, body: dict, u=Depends(user)):
         r = store_document(d["matter_id"], d["filename"].rsplit(".", 1)[0] + ".pdf", pdf, "application/pdf",
                            u["name"], u["username"], d["category"], audit=False)
         d, data = db.one("SELECT * FROM documents WHERE id=?", r["id"]), pdf
-    out = _pcall(portal.request_signature, d, data, body.get("title") or "", body.get("message") or "", u)
+    out = _pcall(portal.request_signature, d, data, body.get("title") or "", body.get("message") or "", u,
+                 kind, body.get("read_by") or "")
     return {**out, "document_id": d["id"], "portal": bool(portal.link_for(d["matter_id"]))}
 
 

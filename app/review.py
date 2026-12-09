@@ -194,7 +194,7 @@ def pairs(client: dict, people: list[str]) -> list[tuple[str, str]]:
 
 def redact(text: str, prs) -> str:
     for real, tag in prs:
-        text = re.sub(re.escape(real), tag, text, flags=re.I)
+        text = re.sub(r"(?<!\w)" + re.escape(real) + r"(?!\w)", tag, text, flags=re.I)
     return text
 
 

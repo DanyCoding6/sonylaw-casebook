@@ -111,6 +111,37 @@ def matter_summary(matter_id: int) -> dict:
     return {"billed": billed, "paid": paid, "owed": billed - paid, "client_money": client_balance(matter_id)}
 
 
+def all_summaries() -> dict[int, dict]:
+    """Money summary for every matter at once (three grouped queries instead of three per matter)."""
+    out: dict[int, dict] = {}
+
+    def row(mid):
+        return out.setdefault(mid, {"billed": 0, "paid": 0, "owed": 0, "client_money": 0})
+    for r in db.rows("SELECT matter_id, SUM(net_pence+vat_pence+disb_pence) AS b FROM invoices GROUP BY matter_id"):
+        row(r["matter_id"])["billed"] = r["b"] or 0
+    for r in db.rows(PAID_SQL.replace("COALESCE(SUM(t.amount_pence),0) AS p", "t.matter_id AS mid, SUM(t.amount_pence) AS p")
+                     + " AND t.matter_id IS NOT NULL GROUP BY t.matter_id"):
+        row(r["mid"])["paid"] = r["p"] or 0
+    for r in db.rows("""SELECT t.matter_id AS mid, SUM(t.amount_pence) AS b FROM transactions t JOIN bank_accounts a
+                        ON a.id=t.bank_account_id WHERE a.kind='client' AND t.matter_id IS NOT NULL GROUP BY t.matter_id"""):
+        row(r["mid"])["client_money"] = r["b"] or 0
+    for v in out.values():
+        v["owed"] = v["billed"] - v["paid"]
+    return out
+
+
+EMPTY_SUMMARY = {"billed": 0, "paid": 0, "owed": 0, "client_money": 0}
+
+
+def all_unpaid() -> dict[int, int]:
+    """Unpaid amount for every bill at once."""
+    paid = {r["iid"]: r["p"] or 0 for r in db.rows(
+        PAID_SQL.replace("COALESCE(SUM(t.amount_pence),0) AS p", "t.invoice_id AS iid, SUM(t.amount_pence) AS p")
+        + " AND t.invoice_id IS NOT NULL GROUP BY t.invoice_id")}
+    return {i["id"]: i["t"] - paid.get(i["id"], 0)
+            for i in db.rows("SELECT id, net_pence+vat_pence+disb_pence AS t FROM invoices")}
+
+
 def record(kind: str, matter_id: int | None, amount_pence: int, tx_date: str, description: str, user_name: str,
            payee: str = "", reference: str = "", invoice_id: int | None = None, method: str = "",
            bank_id: int | None = None, to_matter_id: int | None = None, dry_run: bool = False) -> list[int]:

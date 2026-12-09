@@ -193,18 +193,24 @@ RULES = [
          start="Date the First-tier's refusal was sent", count=(1, "months"), how="after", cal="ut",
          title="Deadline: renew the permission application to the Upper Tribunal (out of country)",
          authority="Tribunal Procedure (Upper Tribunal) Rules 2008, r.21(3)(b)", note=""),
+    dict(key="coa_uk_email", area="immigration", group="Onward appeals",
+         label="Permission to appeal to the Court of Appeal (ask the Upper Tribunal): client in the UK, decision emailed or handed over",
+         start="Date the Upper Tribunal's decision was sent", count=(10, "working_days"), how="after", cal="ut",
+         title="Deadline: ask the Upper Tribunal for permission to appeal to the Court of Appeal",
+         authority="Tribunal Procedure (Upper Tribunal) Rules 2008, r.44(3B)(a)(i) and r.44(3C)(a)",
+         note="Most decisions are now emailed. If the client is in immigration detention it is 5 working days."),
     dict(key="coa_uk_post", area="immigration", group="Onward appeals",
          label="Permission to appeal to the Court of Appeal (ask the Upper Tribunal): client in the UK, decision sent by post",
          start="Date the Upper Tribunal's decision was sent", count=(12, "working_days"), how="after", cal="ut",
          title="Deadline: ask the Upper Tribunal for permission to appeal to the Court of Appeal",
          authority="Tribunal Procedure (Upper Tribunal) Rules 2008, r.44(3B)(a)(i)",
-         note="If the client is in immigration detention it is 7 working days (5 if the decision was emailed or handed over)."),
-    dict(key="coa_uk_email", area="immigration", group="Onward appeals",
-         label="Permission to appeal to the Court of Appeal (ask the Upper Tribunal): client in the UK, decision emailed or handed over",
+         note="If the client is in immigration detention it is 7 working days."),
+    dict(key="coa_out_email", area="immigration", group="Onward appeals",
+         label="Permission to appeal to the Court of Appeal (ask the Upper Tribunal): client outside the UK, decision emailed or handed over",
          start="Date the Upper Tribunal's decision was sent", count=(10, "working_days"), how="after", cal="ut",
          title="Deadline: ask the Upper Tribunal for permission to appeal to the Court of Appeal",
-         authority="Tribunal Procedure (Upper Tribunal) Rules 2008, r.44(3B)(a)(i) and r.44(3C)",
-         note="If the client is in immigration detention it is 5 working days."),
+         authority="Tribunal Procedure (Upper Tribunal) Rules 2008, r.44(3B)(b) and r.44(3C)(c)",
+         note="Emailing shortens the 38 days to 10 working days."),
     dict(key="coa_out_post", area="immigration", group="Onward appeals",
          label="Permission to appeal to the Court of Appeal (ask the Upper Tribunal): client outside the UK, decision sent by post",
          start="Date the Upper Tribunal's decision was sent", count=(38, "days"), how="after", cal="ut",
@@ -283,10 +289,11 @@ RULES = [
          authority="Family Procedure Rules 2010, r.30.4(2)(b)",
          note="Unless the judge set a different time at the hearing (r.30.4(2)(a)): check the order."),
     dict(key="fam_appeal_cm", area="family", group="Family appeals",
-         label="Appeal against a case management decision or an interim care order", start="Date of the decision",
-         count=(7, "days"), how="after", cal="family", title="Deadline: appellant's notice (case management decision)",
-         authority="Family Procedure Rules 2010, r.30.4(3)",
-         note="Periods of 7 days or less skip weekends and bank holidays (r.2.9(4))."),
+         label="Appeal against a case management decision or an interim care order (Children Act 1989, s.38(1))", start="Date of the decision",
+         count=(7, "days"), how="beginning", cal="family", title="Deadline: appellant's notice (case management decision)",
+         authority="Family Procedure Rules 2010, r.30.4(3) and r.2.9(4)",
+         note="7 days beginning with the date of the decision, so that day counts as day 1. Periods of 7 days or less "
+              "skip weekends and bank holidays (r.2.9(4)). The judge can't set a longer time for these at the hearing."),
 ]
 RULE = {r["key"]: r for r in RULES}
 
@@ -359,7 +366,12 @@ def work_out(key: str, start: str, start2: str | None = None, n: int | None = No
             end = add_months(s, amount)
         else:
             end = add_working_days(s, amount, cal_key)
-        if how == "beginning":
+        if how == "beginning" and amount <= 7 and cal_key == "family" and unit == "days":
+            first = next_working(s, cal_key)
+            end = add_working_days(first, amount - 1, cal_key)
+            steps.append(f"{span.capitalize()} beginning with that day (it counts as day 1), not counting {skips} "
+                         f"(the period is 7 days or less), ends on {nice(end)}.")
+        elif how == "beginning":
             end = s + timedelta(days=amount - 1)
             steps.append(f"{span.capitalize()} beginning with that day (it counts as day 1) ends on {nice(end)}.")
         elif unit == "working_days":
@@ -367,8 +379,9 @@ def work_out(key: str, start: str, start2: str | None = None, n: int | None = No
         else:
             steps.append(f"{span.capitalize()} after that is {nice(end)}.")
         if r.get("plus_months"):
-            end2 = add_months(end, r["plus_months"])
-            steps.append(f"The applicant could first apply the day after that. {r['plus_months']} months on from then is {nice(end2)}.")
+            first = end + timedelta(days=1)
+            end2 = add_months(first, r["plus_months"])
+            steps.append(f"The applicant could first apply on {nice(first)}. The {r['plus_months']} months from then end on {nice(end2)}.")
             end = end2
         due = end
         if how == "from":

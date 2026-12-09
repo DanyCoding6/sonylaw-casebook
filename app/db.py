@@ -1,6 +1,7 @@
 """SQLite storage. Everything about a matter lives here except file bytes,
 which are stored encrypted on disk (see crypto.py)."""
 import os
+import threading
 import sqlite3
 from contextlib import contextmanager
 
@@ -102,23 +103,70 @@ CREATE TABLE IF NOT EXISTS audit (
 
 def connect():
     os.makedirs(DATA_DIR, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")      # wait for a busy moment to pass rather than fail
+    conn.execute("PRAGMA synchronous = NORMAL")      # safe with WAL; far fewer slow disk flushes
     return conn
+
+
+_local = threading.local()
+
+
+def _conn():
+    """One connection per thread, reused: opening a new one for every query was most of the time spent."""
+    c = getattr(_local, "conn", None)
+    if c is None or getattr(_local, "path", None) != DB_PATH:
+        c = connect()
+        _local.conn, _local.path = c, DB_PATH
+    return c
 
 
 @contextmanager
 def tx():
-    conn = connect()
+    """A transaction. Used inside another one on the same thread, it joins it, so the whole thing
+    is saved together or not at all."""
+    conn = _conn()
+    if conn.in_transaction:
+        yield conn
+        return
     try:
         yield conn
         conn.commit()
-    finally:
-        conn.close()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+INDEXES = """
+transactions(matter_id, bank_account_id); transactions(invoice_id); transactions(bank_account_id, tx_date);
+transactions(reverses_id); documents(matter_id, deleted_at); tasks(matter_id); tasks(assigned_to, done);
+audit(matter_id, at); audit(at); audit(action, at); time_entries(matter_id); invoices(matter_id); notes(matter_id);
+matters(client_id); matters(status, next_date); document_versions(document_id); portal_docs(matter_id);
+client_needs(matter_id); signature_requests(matter_id); cal_events(user_id, start_utc); ledger(matter_id)
+"""
+
+
+def indexes():
+    """Indexes for the lists that grow over the years. Run after every module has made its tables."""
+    c = _conn()
+    for i, spec in enumerate(x.strip() for x in INDEXES.replace("\n", " ").split(";") if x.strip()):
+        table, cols = spec.split("(", 1)
+        name = "ix_" + table.strip() + "_" + "_".join(x.strip() for x in cols.rstrip(")").split(","))
+        try:
+            c.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {spec}")
+        except sqlite3.OperationalError:
+            pass            # that table or column isn't on this install
+    c.commit()
 
 
 def init():
+    c0 = _conn()
+    try:
+        c0.execute("PRAGMA journal_mode=WAL")       # readers never wait for writers
+    except sqlite3.OperationalError:
+        pass
     with tx() as c:
         c.executescript(SCHEMA)
         cols = [r[1] for r in c.execute("PRAGMA table_info(users)")]

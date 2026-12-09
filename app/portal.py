@@ -63,6 +63,21 @@ class PortalError(Exception):
 def init():
     with db.tx() as c:
         c.executescript(SCHEMA)
+        for col in ("doc_kind TEXT", "read_by TEXT", "name_check TEXT"):
+            try:
+                c.execute(f"ALTER TABLE signature_requests ADD COLUMN {col}")
+            except Exception:
+                pass
+
+
+# What is being signed. Anything that must be witnessed can't be signed on the portal.
+SIGN_KINDS = {
+    "letter": "Client care letter, terms of business, authority or consent",
+    "statement": "Witness statement, or anything with a statement of truth",
+    "witnessed": "Deed, statutory declaration, affidavit, or anything signed in front of a witness",
+}
+WITNESSED_MSG = ("This has to be signed in ink in front of a witness, solicitor or commissioner for oaths, so it can't be "
+                 "signed on the portal. Book the client in, or post it to them.")
 
 
 # ---------- small helpers ----------
@@ -158,7 +173,7 @@ def staff_view(mid: int) -> dict:
     shared = db.rows("""SELECT p.document_id, d.filename, p.shared_by, p.shared_at, p.first_viewed_at FROM portal_docs p
                         JOIN documents d ON d.id=p.document_id WHERE p.matter_id=? AND d.deleted_at IS NULL ORDER BY p.shared_at DESC""", mid)
     sigs = db.rows("""SELECT id, ref, title, status, requested_by, requested_at, signer_name, signed_at, signed_document_id,
-                      declined_reason, document_id FROM signature_requests WHERE matter_id=? ORDER BY id DESC""", mid)
+                      declined_reason, document_id, name_check FROM signature_requests WHERE matter_id=? ORDER BY id DESC""", mid)
     return {"link": info, "shared": shared, "signatures": sigs}
 
 
@@ -179,8 +194,13 @@ def shared_ids(mid: int) -> set[int]:
 
 # ---------- signature requests (staff side) ----------
 
-def request_signature(doc: dict, pdf: bytes, title: str, message: str, u: dict) -> dict:
+def request_signature(doc: dict, pdf: bytes, title: str, message: str, u: dict, kind: str = "letter", read_by: str = "") -> dict:
     from pypdf import PdfReader
+    if kind not in SIGN_KINDS:
+        raise PortalError("Choose what kind of document this is.")
+    if kind == "witnessed":
+        raise PortalError(WITNESSED_MSG)
+    read_by = re.sub(r"\s+", " ", (read_by or "").strip())[:200] if kind == "statement" else ""
     try:
         r = PdfReader(io.BytesIO(pdf))
         if r.is_encrypted and not r.decrypt(""):
@@ -191,9 +211,9 @@ def request_signature(doc: dict, pdf: bytes, title: str, message: str, u: dict) 
     except Exception:
         raise PortalError("Vellum couldn't read this PDF, so it can't be sent for signing.")
     title = (title or doc["filename"].rsplit(".", 1)[0]).strip()[:150]
-    sid = db.run("""INSERT INTO signature_requests(matter_id, document_id, title, message, requested_by, original_sha256, pages)
-                    VALUES (?,?,?,?,?,?,?)""", doc["matter_id"], doc["id"], title, (message or "").strip()[:1000], u["name"],
-                 hashlib.sha256(pdf).hexdigest(), pages)
+    sid = db.run("""INSERT INTO signature_requests(matter_id, document_id, title, message, requested_by, original_sha256, pages,
+                    doc_kind, read_by) VALUES (?,?,?,?,?,?,?,?,?)""", doc["matter_id"], doc["id"], title,
+                 (message or "").strip()[:1000], u["name"], hashlib.sha256(pdf).hexdigest(), pages, kind, read_by or None)
     ref = f"S{sid:05d}-{secrets.token_hex(2).upper()}"
     db.run("UPDATE signature_requests SET ref=? WHERE id=?", ref, sid)
     _event(sid, "sent", f"Sent for signing by {u['name']}")
@@ -475,6 +495,20 @@ def _signature_png(data_url: str | None) -> bytes | None:
     return out.getvalue()
 
 
+def _name_words(s: str) -> set[str]:
+    import unicodedata
+    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode().lower()
+    return {w for w in re.findall(r"[a-z]+", s) if len(w) > 1 and w not in ("mr", "mrs", "ms", "miss", "dr")}
+
+
+def name_mismatch(typed: str, on_file: str) -> str:
+    """A note for staff when the typed name doesn't look like the client's name on file. Signing still goes ahead."""
+    a, b = _name_words(typed), _name_words(on_file)
+    if not a or not b or len(a & b) >= min(2, len(b)):
+        return ""
+    return f"The name typed ({typed}) doesn't match the client's name on file ({on_file}). Check who signed."
+
+
 def clean_name(name: str) -> str:
     name = re.sub(r"\s+", " ", (name or "").strip())
     if len(name) < 3 or " " not in name or not re.search(r"[^\W\d_]{2}", name):
@@ -495,11 +529,14 @@ def sign(link: dict, sid: int, name: str, agree: bool, drawn: str | None, ip: st
     png = _signature_png(drawn)
     now = _now()
     m = _matter(link)
+    check = name_mismatch(name, m["client_name"])
+    if check:
+        _event(sid, "name_check", check, "")
     identified = (f"Opened with a private link from {db.setting('firm_name', '') or 'the firm'} and a 6-digit PIN given to them "
                   f"separately by {link['pin_set_by'] or 'the firm'}.")
     _event(sid, "signed", f"Signed by {name}" + (" (typed name and drawn signature)" if png else " (typed name)"), ip)
     rec = {**r, "signer_name": name, "signed_at": now, "ip": ip, "user_agent": ua, "identified_by": identified,
-           "method": "typed and drawn" if png else "typed", "matter_ref": m["ref"],
+           "method": "typed and drawn" if png else "typed", "matter_ref": m["ref"], "name_check": check,
            "events": db.rows("SELECT at, event, detail, ip FROM signature_events WHERE request_id=? ORDER BY id", sid)}
     signed = build_signed_pdf(pdf, rec, png)
     d = datetime.now().date()
@@ -509,9 +546,9 @@ def sign(link: dict, sid: int, name: str, agree: bool, drawn: str | None, ip: st
 
 def finish_signing(sid: int, rec: dict, signed_doc_id: int, sha: str, matter_id: int):
     db.run("""UPDATE signature_requests SET status='signed', signer_name=?, method=?, signed_at=?, ip=?, user_agent=?,
-              identified_by=?, signed_document_id=?, signed_sha256=? WHERE id=?""",
+              identified_by=?, signed_document_id=?, signed_sha256=?, name_check=? WHERE id=?""",
            rec["signer_name"], rec["method"], rec["signed_at"], rec["ip"], (rec["user_agent"] or "")[:300],
-           rec["identified_by"], signed_doc_id, sha, sid)
+           rec["identified_by"], signed_doc_id, sha, rec.get("name_check"), sid)
     db.audit("client", "portal_signed", matter_id, rec["title"])
 
 
@@ -602,7 +639,8 @@ def build_signed_pdf(pdf: bytes, rec: dict, png: bytes | None) -> bytes:
         ("Signed on", Paragraph(f"{_latin(when)} (UK time)<br/><font size='8' color='#666666'>{rec['signed_at']} UTC</font>", P)),
         ("Agreed to", Paragraph(f"&#8220;{_latin(AGREEMENT)}&#8221; (ticked by the signer)", P)),
         ("Identity", Paragraph(_latin(rec["identified_by"]), P)),
-        ("Connection", Paragraph(f"{_latin(rec['ip'] or 'unknown')}, {_latin(_browser(rec['user_agent']))}", P)),
+    ] + ([("Read to them", Paragraph(_latin(rec["read_by"]), P))] if rec.get("read_by") else []) + [
+        ("Device", Paragraph(_latin(_browser(rec["user_agent"])), P)),
         ("Fingerprint", [Paragraph("SHA-256 of the document as sent, before this record was added:", S),
                          Paragraph(f"{sha[:32]}<br/>{sha[32:]}", M)]),
         ("Record", Paragraph(_latin(rec["ref"]), P)),
@@ -610,11 +648,12 @@ def build_signed_pdf(pdf: bytes, rec: dict, png: bytes | None) -> bytes:
     t = Table([[Paragraph(k, K), v] for k, v in rows], colWidths=[32 * mm, None])
     t.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LINEBELOW", (0, 0), (-1, -2), 0.4, colors.HexColor("#d9d4c7")),
                            ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
-    ev = [[Paragraph("When (UK time)", K), Paragraph("What happened", K), Paragraph("Connection", K)]]
+    ev = [[Paragraph("When (UK time)", K), Paragraph("What happened", K)]]
     for e in rec["events"]:
-        ev.append([Paragraph(_latin(uk_time(e["at"])), S), Paragraph(_latin(e["detail"] or EVENT_WORDS.get(e["event"], e["event"])), S),
-                   Paragraph(_latin(e["ip"] or ""), S)])
-    et = Table(ev, colWidths=[42 * mm, None, 32 * mm])
+        if e["event"] == "name_check":
+            continue
+        ev.append([Paragraph(_latin(uk_time(e["at"])), S), Paragraph(_latin(e["detail"] or EVENT_WORDS.get(e["event"], e["event"])), S)])
+    et = Table(ev, colWidths=[42 * mm, None])
     et.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LINEBELOW", (0, 0), (-1, -1), 0.4, colors.HexColor("#d9d4c7")),
                             ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
     story = [Paragraph("Signing record", H),
@@ -622,7 +661,7 @@ def build_signed_pdf(pdf: bytes, rec: dict, png: bytes | None) -> bytes:
                        "It records who signed, when, how they were identified, and every step along the way.", P),
              Spacer(1, 8), t, Spacer(1, 14), Paragraph("History", K), Spacer(1, 4), et, Spacer(1, 14),
              Paragraph(f"{_latin(firm)} keeps the fingerprint of this signed copy too, so it can check later that a copy "
-                       "has not been changed since it was signed.", S)]
+                       "has not been changed since it was signed. Its own record also holds the internet address used.", S)]
     doc.build(story)
     for p in PdfReader(io.BytesIO(buf.getvalue())).pages:
         out.add_page(p)
