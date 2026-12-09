@@ -18,7 +18,7 @@ from . import ask as askv
 from . import export as exporter
 from . import currency as currency_mod
 from . import mcpserver, xero, compliance, address, calwatch, meetbot, agents, review, workflows, access, portal, billing, bankimport, forms
-from . import benefits, casesummary, payslips, finder, problems
+from . import benefits, casesummary, payslips, finder, problems, letters, pdftools
 import urllib.parse
 
 app = FastAPI(openapi_url=None, title="Vellum", docs_url=None, redoc_url=None)
@@ -1035,6 +1035,25 @@ def make_invoice(mid: int, body: InvoiceIn, u=Depends(user)):
     return {"id": inv["id"], "status": "draft", "number": None, "document_id": None, "total": inv["total"] / 100}
 
 
+@app.get("/api/ready-to-bill")
+def ready_to_bill(mine: int = 0, u=Depends(user)):
+    """Matters with unbilled time, most first: what to bill at the end of the month. Restricted matters the
+    person can't open are left out; a matter that already has a draft bill says so."""
+    rows = [r for r in workspace.wip_by_matter() if r["value"] > 0]
+    if mine:
+        acting = {r["id"] for r in db.rows("""SELECT id FROM matters WHERE ? IN (COALESCE(person_acting,''), COALESCE(person_responsible,''),
+                                              COALESCE(fee_earner,''))""", u["name"])}
+        rows = [r for r in rows if r["matter_id"] in acting]
+    rows = access.visible(rows, u, "matter_id")
+    drafts = {r["matter_id"] for r in db.rows("SELECT DISTINCT matter_id FROM invoices WHERE status='draft'")}
+    sums = accounts.all_summaries()
+    for r in rows:
+        r["draft"] = r["matter_id"] in drafts
+        r["client_money"] = sums.get(r["matter_id"], accounts.EMPTY_SUMMARY)["client_money"]
+    rows.sort(key=lambda r: -r["value"])
+    return fast_json({"items": rows[:100], "count": len(rows), "value": sum(r["value"] for r in rows)})
+
+
 @app.get("/api/invoices/{iid}")
 def get_bill(iid: int, u=Depends(user)):
     inv = _bill_out(_bill(iid))
@@ -1153,7 +1172,25 @@ def phone_link(request: Request, u=Depends(user)):
 
 @app.get("/api/templates")
 def list_templates(u=Depends(user)):
-    return db.rows("SELECT id, name, area, uploaded_by, uploaded_at FROM templates ORDER BY name")
+    try:
+        letters.ensure_starter_letters()
+    except Exception:
+        traceback.print_exc()          # the firm's own templates still list
+    out = db.rows("SELECT id, name, area, uploaded_by, uploaded_at FROM templates ORDER BY name")
+    for t in out:
+        t["goes_to"] = letters.GOES_TO.get(t["name"], [])
+    return out
+
+
+@app.get("/api/templates/{tid}/file")
+def template_file(tid: int, u=Depends(admin)):
+    """The Word file itself, to change in Word and add back."""
+    t = db.one("SELECT * FROM templates WHERE id=?", tid)
+    if not t:
+        raise HTTPException(404, "Template not found")
+    return Response(crypto.load(t["stored_name"]),
+                    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={"Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote(t["name"] + ".docx")})
 
 
 @app.get("/api/templates/sample")
@@ -1225,7 +1262,11 @@ def me(u=Depends(user)):
 # ---------------- dashboard ----------------
 
 @app.get("/api/matters")
-def list_matters(q: str = "", status: str = "", area: str = "", mine: int = 0, u=Depends(user)):
+def list_matters_screen(q: str = "", status: str = "", area: str = "", mine: int = 0, u=Depends(user)):
+    return fast_json(list_matters(q, status, area, mine, u))
+
+
+def list_matters(q: str = "", status: str = "", area: str = "", mine: int = 0, u=None):
     conds, args = [], []
     if q:
         conds.append("(m.ref LIKE ? OR m.title LIKE ? OR c.name LIKE ? OR m.court_ref LIKE ? OR c.ho_ref LIKE ?)")
@@ -1614,6 +1655,12 @@ async def new_version(did: int, file: UploadFile = File(...), u=Depends(user)):
     data = await file.read()
     if not data or len(data) > 60 * 1024 * 1024:
         raise HTTPException(400, "That file is empty or too big")
+    return replace_file(d, data, u)
+
+
+def replace_file(d: dict, data: bytes, u: dict) -> dict:
+    """A new copy of a document in place of the old one; the old copy is kept under Earlier versions."""
+    did = d["id"]
     db.run("INSERT INTO document_versions(document_id, stored_name, size, replaced_by) VALUES (?,?,?,?)",
            did, d["stored_name"], d["size"], u["name"])
     pages = None
@@ -1702,7 +1749,9 @@ def matter_types(u=Depends(user)):
 
 
 @app.get("/api/clients")
-def clients(u=Depends(user)):
+def clients(q: str = "", u=Depends(user)):
+    if q.strip():
+        return find_clients(q, u)
     rows = db.rows("SELECT id, name, nationality FROM clients ORDER BY name")
     hid = access.hidden(u)
     if not hid:
@@ -1711,6 +1760,46 @@ def clients(u=Depends(user)):
     for r in db.rows("SELECT id, client_id FROM matters"):
         seen.setdefault(r["client_id"], []).append(r["id"] not in hid)
     return [r for r in rows if r["id"] not in seen or any(seen[r["id"]])]
+
+
+def find_clients(q: str, u, limit: int = 6) -> list[dict]:
+    """Clients matching a name (every word, any order), phone, email, Home Office ref or passport number,
+    with what staff need to tell people apart: date of birth, contact details, their matters and the last ID check.
+    Clients whose only matters are restricted from this person are left out."""
+    words = [w for w in re.split(r"\s+", q.strip().lower()) if w][:5]
+    if not words:
+        return []
+    digits = re.sub(r"\D", "", q)
+    conds, args = [], []
+    for w in words:
+        conds.append("(lower(c.name) LIKE ? OR lower(c.email) LIKE ? OR lower(c.ho_ref)=? OR lower(c.passport_no)=?)")
+        args += [f"%{w}%", f"{w}%", w, w]
+    where = " AND ".join(conds)
+    if len(digits) >= 6:
+        where = f"({where}) OR replace(replace(c.phone,' ',''),'+44','0') LIKE ?"
+        args.append(f"%{digits[-9:]}%")
+    found = db.rows(f"""SELECT c.id, c.name, c.dob, c.nationality, c.phone, c.email, c.ho_ref FROM clients c WHERE {where}
+                        ORDER BY c.name LIMIT 40""", *args)
+    if not found:
+        return []
+    hid = access.hidden(u)
+    ids = [c["id"] for c in found]
+    ms = db.rows(f"""SELECT id, client_id, ref, title, status FROM matters WHERE client_id IN ({','.join('?' * len(ids))})
+                     ORDER BY created_at DESC""", *ids)
+    out = []
+    for c in found:
+        mine = [m for m in ms if m["client_id"] == c["id"]]
+        seen = [m for m in mine if m["id"] not in hid]
+        if mine and not seen:
+            continue
+        idc = compliance.id_status(c["id"])
+        out.append({**c, "matters": [{"id": m["id"], "ref": m["ref"], "title": m["title"], "status": m["status"]} for m in seen[:3]],
+                    "matter_count": len(seen),
+                    "id_check": {"checked_on": idc["checked_on"], "risk": idc["risk"], "checked_by": idc["checked_by"],
+                                 "documents": idc["documents"]} if idc else None})
+        if len(out) >= limit:
+            break
+    return out
 
 
 def next_ref(area: str) -> str:
@@ -1750,7 +1839,7 @@ def create_matter(body: MatterIn, u=Depends(user)):
                    "No matches found in Vellum." if not hits else "Matches found and reviewed before opening:\n" +
                    "\n".join("- " + h["detail"] for h in hits)), u["name"])
     added = workflows.on_open(mid)
-    return {"id": mid, "ref": ref, "todos_added": added}
+    return {"id": mid, "ref": ref, "todos_added": added, "client_id": cid}
 
 
 @app.get("/api/matters/{mid}")
@@ -2099,6 +2188,143 @@ def doc_to_pdf(did: int, u=Depends(user)):
                        u["name"], u["username"], d["category"])
     ocr.process_later([r["id"]])
     return r
+
+
+# ---- page tools: put PDFs together, turn pages, take pages out, split pages off ----
+
+def _pdf_of(d: dict) -> bytes:
+    """The document as a PDF: the searchable copy of a scan if there is one, Word and pictures turned into PDF."""
+    if d.get("ocr_name") and d["filename"].lower().endswith(".pdf"):
+        try:
+            return crypto.load(d["ocr_name"])
+        except Exception:
+            pass
+    try:
+        pdf = bundles.to_pdf(crypto.load(d["stored_name"]), d["filename"], d["mime"])
+    except Exception:
+        pdf = None
+    if not pdf:
+        raise HTTPException(400, f"{d['filename']} can't be turned into a PDF.")
+    return pdf
+
+
+def _pdf_only(d: dict) -> bytes:
+    if not d["filename"].lower().endswith(".pdf"):
+        raise HTTPException(400, "This works on PDFs. Use Make a PDF copy first.")
+    if d.get("deleted_at"):
+        raise HTTPException(400, "This document is in Deleted items.")
+    return crypto.load(d["stored_name"])
+
+
+@app.get("/api/documents/{did}/pages")
+def doc_pages(did: int, u=Depends(user)):
+    d = _doc(did)
+    try:
+        n = pdftools.page_count(_pdf_only(d))
+    except pdftools.PdfError as e:
+        raise HTTPException(400, str(e))
+    db.audit(u["username"], "sensitive_document_viewed" if d["sensitive"] else "document_viewed", d["matter_id"],
+             f"{d['filename']} (pages)")
+    return {"id": did, "filename": d["filename"], "pages": n}
+
+
+@app.get("/api/documents/{did}/thumb/{n}.png")
+def doc_thumb(did: int, n: int, u=Depends(user)):
+    d = _doc(did)
+    try:
+        return Response(pdftools.thumb(_pdf_only(d), n), media_type="image/png", headers={"Cache-Control": "no-store"})
+    except pdftools.PdfError as e:
+        raise HTTPException(404, str(e))
+
+
+class PagesIn(BaseModel):
+    rotate: dict[str, int] = {}
+    remove: str | list[int] | None = None
+
+
+@app.post("/api/documents/{did}/pages")
+def doc_edit_pages(did: int, body: PagesIn, u=Depends(user)):
+    """Turn pages and take pages out. The old copy stays under Earlier versions."""
+    d = _doc(did)
+    try:
+        data = pdftools.edit(_pdf_only(d), body.rotate, body.remove)
+    except pdftools.PdfError as e:
+        raise HTTPException(400, str(e))
+    replace_file(d, data, u)
+    db.audit(u["username"], "document_pages_changed", d["matter_id"],
+             f"{d['filename']}: " + "; ".join(x for x in (f"turned {len(body.rotate)} page(s)" if body.rotate else "",
+                                                           f"took out pages {body.remove}" if body.remove else "") if x))
+    return {"ok": True, "pages": pdftools.page_count(data)}
+
+
+class SplitIn(BaseModel):
+    pages: str
+    name: str = ""
+    take_out: bool = False
+
+
+@app.post("/api/documents/{did}/split")
+def doc_split(did: int, body: SplitIn, u=Depends(user)):
+    """Chosen pages become a document of their own in the same folder (and can be taken out of the original)."""
+    d = _doc(did)
+    pdf = _pdf_only(d)
+    try:
+        part = pdftools.extract(pdf, body.pages)
+        rest = pdftools.edit(pdf, None, body.pages) if body.take_out else None
+    except pdftools.PdfError as e:
+        raise HTTPException(400, str(e))
+    name = (body.name or "").strip() or f"{d['filename'].rsplit('.', 1)[0]} (pages {body.pages.replace(' ', '')})"
+    if not name.lower().endswith(".pdf"):
+        name += ".pdf"
+    new = store_document(d["matter_id"], name, part, "application/pdf", u["name"], u["username"], d["category"])
+    if d["sensitive"]:
+        db.run("UPDATE documents SET sensitive=1 WHERE id=?", new["id"])
+    if rest:
+        replace_file(d, rest, u)
+    db.audit(u["username"], "document_split", d["matter_id"], f"pages {body.pages} of {d['filename']} -> {name}")
+    ocr.process_later([new["id"]])
+    try:
+        search.index_document(new["id"])
+    except Exception:
+        pass
+    return new
+
+
+class CombineIn(BaseModel):
+    ids: list[int]
+    name: str = ""
+    folder: str | None = None
+
+
+@app.post("/api/matters/{mid}/combine")
+def combine_docs(mid: int, body: CombineIn, u=Depends(user)):
+    """Several documents on the matter as one PDF, in the order chosen, with a bookmark for each."""
+    matter_or_404(mid)
+    if len(body.ids) > 200:
+        raise HTTPException(400, "Choose up to 200 documents at a time.")
+    docs = []
+    for i in body.ids:
+        d = db.one("SELECT * FROM documents WHERE id=? AND matter_id=? AND deleted_at IS NULL", i, mid)
+        if not d:
+            raise HTTPException(400, "One of those documents isn't on this matter.")
+        docs.append(d)
+    try:
+        pdf = pdftools.combine([(d["filename"].rsplit(".", 1)[0], _pdf_of(d)) for d in docs])
+    except pdftools.PdfError as e:
+        raise HTTPException(400, str(e))
+    name = (body.name or "").strip() or f"Combined documents {date.today().isoformat()}"
+    if not name.lower().endswith(".pdf"):
+        name += ".pdf"
+    new = store_document(mid, name, pdf, "application/pdf", u["name"], u["username"], body.folder or docs[0]["category"])
+    if any(d["sensitive"] for d in docs):
+        db.run("UPDATE documents SET sensitive=1 WHERE id=?", new["id"])
+    db.audit(u["username"], "documents_combined", mid, f"{len(docs)} documents -> {name}")
+    ocr.process_later([new["id"]])
+    try:
+        search.index_document(new["id"])
+    except Exception:
+        pass
+    return new
 
 
 @app.get("/api/matters/{mid}/document-list.pdf")
@@ -2556,8 +2782,29 @@ def _period(start: str, end: str) -> tuple[str, str]:
     return s, e
 
 
+def fast_json(data) -> Response:
+    """For the long lists behind the main screens: plain rows go straight to JSON, skipping
+    FastAPI's slower item-by-item conversion (most of the time on a busy firm's lists)."""
+    return Response(json.dumps(data, default=str, separators=(",", ":")), media_type="application/json")
+
+
+REPORT_SHOWN = 100     # rows per list sent to the Reports screen; the downloads have every row
+
+
 @app.get("/api/reports")
-def reports(start: str = "", end: str = "", u=Depends(admin)):
+def reports_screen(start: str = "", end: str = "", u=Depends(admin)):
+    r = reports(start, end, u)
+    r["totals"] = {"payments": sum(x["amount_pence"] for x in r["payments"]), "owed": sum(x["unpaid"] for x in r["debtors"]),
+                   "wip": sum(x["value"] for x in r["wip_matters"]), "client_money": sum(x["held"] for x in r["client_money"])}
+    r["counts"] = {}
+    for k in ("bills", "payments", "debtors", "client_money", "wip_matters", "writeoffs", "quiet", "over_estimate"):
+        r["counts"][k] = len(r[k])
+        r[k] = r[k][:REPORT_SHOWN]
+    return fast_json(r)
+
+
+def reports(start: str = "", end: str = "", u=None):
+    """Every figure for the period (the screen shows part of each list; the downloads use all of it)."""
     r = workspace.reports(user_rate, *_period(start, end))
     unpaid_now = accounts.all_unpaid()
     off = {x["iid"]: x["w"] for x in db.rows("SELECT invoice_id AS iid, SUM(amount_pence) AS w FROM bill_writeoffs GROUP BY invoice_id")}
@@ -2568,7 +2815,7 @@ def reports(start: str = "", end: str = "", u=Depends(admin)):
     today = date.today()
     aged = {"0-30": 0, "31-60": 0, "61-90": 0, "Over 90": 0}
     debtors = []
-    all_unpaid = accounts.all_unpaid()
+    all_unpaid = unpaid_now
     for i in db.rows("""SELECT i.*, m.ref, c.name AS client FROM invoices i JOIN matters m ON m.id=i.matter_id
                         JOIN clients c ON c.id=m.client_id WHERE i.status='issued' AND COALESCE(i.kind,'bill')='bill'"""):
         unpaid = all_unpaid.get(i["id"], 0)
@@ -2605,8 +2852,12 @@ REPORT_CSV = {
     "writeoffs": ("Write-offs", ["Date", "Client", "Matter", "Bill", "Amount", "Reason", "By"],
                   lambda w: [w["on_date"], w["client"], w["ref"], w["bill"], w["amount_pence"], w["reason"], w["written_off_by"]]),
     "client_money": ("Client money held", ["Client", "Matter", "Held"], lambda c: [c["client"], c["ref"], c["held"]]),
+    "quiet": ("Open files with no work for 30 days", ["Client", "Matter", "Description", "Person acting", "Last worked on", "Days", "Next key date"],
+              lambda q: [q["client"], q["ref"], q["title"], q["person"] or "", q["last_work"], q["days"], q["next_date"] or ""]),
+    "over_estimate": ("Near or over the fee estimate", ["Client", "Matter", "Person acting", "Estimate", "Value", "Per cent used"],
+                      lambda o: [o["client"], o["ref"], o["person"] or "", o["estimate"], o["value"], o["used"]]),
 }
-_MONEY_COLS = {"Fees", "VAT", "Disbursements", "Total", "Unpaid now", "Amount", "Unpaid", "Value", "Held"}
+_MONEY_COLS = {"Fees", "VAT", "Disbursements", "Total", "Unpaid now", "Amount", "Unpaid", "Value", "Held", "Estimate"}
 
 
 @app.get("/api/reports/export")
@@ -2814,7 +3065,7 @@ def add_bank(body: BankIn, u=Depends(admin)):
 
 
 @app.get("/api/accounts")
-def accounts_overview(u=Depends(user)):
+def accounts_overview(all_bills: int = 0, u=Depends(user)):
     banks = db.rows("SELECT * FROM bank_accounts ORDER BY kind, id")
     for b in banks:
         b["balance"] = accounts.cashbook_balance(b["id"])
@@ -2829,12 +3080,24 @@ def accounts_overview(u=Depends(user)):
         i["unpaid"] = unpaid.get(i["id"], 0)
         i["written_off"] = off.get(i["id"], 0)
         i.pop("lines_json", None)
+    bills_count = sum(1 for i in bills if i["status"] == "issued")
+    if not all_bills:
+        # A busy firm has thousands of bills: send drafts, everything still unpaid and the latest 100.
+        # The full record is one click away (all_bills=1) and in Reports.
+        n = 0
+        keep = []
+        for i in bills:
+            if i["status"] == "issued":
+                n += 1
+            if i["status"] != "issued" or i["unpaid"] > 0 or n <= 100:
+                keep.append(i)
+        bills = keep
     for b in banks:
         _mask_hidden(b["transactions"], u)
-    return {"banks": banks, "ledgers": _mask_hidden(accounts.client_ledgers(), u, "id"), "bills": _mask_hidden(bills, u),
+    return fast_json({"banks": banks, "ledgers": _mask_hidden(accounts.client_ledgers(), u, "id"), "bills": _mask_hidden(bills, u),
             "reconciliations": db.rows("""SELECT r.*, a.name AS bank FROM reconciliations r JOIN bank_accounts a ON a.id=r.bank_account_id
                                           ORDER BY r.id DESC LIMIT 20"""),
-            "due": accounts.reconciliation_due(), "bills_need_approval": billing.approval_needed()}
+            "due": accounts.reconciliation_due(), "bills_need_approval": billing.approval_needed(), "bills_count": bills_count})
 
 
 class RecIn(BaseModel):

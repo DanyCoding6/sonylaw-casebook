@@ -456,13 +456,11 @@ def viewed(link: dict, r: dict, ip: str):
 
 
 def render_page(pdf: bytes, n: int) -> bytes:
-    import pypdfium2
-    doc = pypdfium2.PdfDocument(pdf)
-    if not 0 <= n < len(doc):
+    from . import pdftools
+    try:
+        img = pdftools.render(pdf, n, width=1240, max_scale=2.2)
+    except pdftools.PdfError:
         raise PortalError("Not found", 404)
-    page = doc[n]
-    scale = min(2.2, 1240 / max(page.get_width(), 1))
-    img = page.render(scale=scale).to_pil().convert("RGB")
     out = io.BytesIO()
     img.save(out, "PNG", optimize=True)
     return out.getvalue()

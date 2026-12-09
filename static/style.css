@@ -230,6 +230,9 @@ html[data-theme=white] .filled { background: #fffbe6 !important; }
 html[data-theme=white] .warn, html[data-theme=white] .warnbox { color: #5e3f00; }
 .note-ok, .okbox { background: var(--good-soft); color: #1f4f2a; border: 1px solid rgba(44, 106, 58, .18); padding: 10px 14px; border-radius: var(--r-sm); margin: 10px 0; font-size: 14px; }
 .notebox { background: var(--tint); color: var(--ink-2); border-radius: var(--r-sm); padding: 10px 14px; margin: 10px 0; font-size: 14px; }
+.notebox table.csame { margin: 8px 0 6px; background: transparent; }
+.notebox table.csame td { padding: 6px 10px 6px 0; vertical-align: top; border-top: 1px solid var(--line); }
+.notebox table.csame td:last-child { text-align: right; white-space: nowrap; }
 .hintbox { background: var(--accent-soft); color: var(--accent-ink); border-radius: var(--r-sm); padding: 10px 12px; font-size: 13.5px; margin: 12px 0 4px; }
 .empty-note { color: var(--muted); margin: 8px 0 6px; font-size: 14px; }
 .empty-list { padding: 40px 20px; text-align: center; color: var(--muted); }
@@ -1348,3 +1351,14 @@ html.desktop ::-webkit-scrollbar-thumb:hover { background-color: rgba(60, 48, 24
 html.desktop ::-webkit-scrollbar-track { background: transparent; }
 html.desktop::-webkit-scrollbar-track { margin-top: 48px; }
 /* ---------- end of desktop app block ---------- */
+/* page tools */
+.pgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 14px; max-height: 62vh; overflow: auto; padding: 2px; }
+.pg { border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--card); }
+.pg.gone { opacity: .35; }
+.pgimg { height: 220px; display: flex; align-items: center; justify-content: center; overflow: hidden; background: #fff; border-bottom: 1px solid var(--line); }
+.pgimg img { max-width: 150px; max-height: 200px; transition: transform .15s; box-shadow: 0 0 0 1px rgba(0,0,0,.08); }
+.pgbar { display: flex; gap: 10px; align-items: center; padding: 6px 8px; }
+.pgbar span { flex: 1; }
+.pgbar label { display: flex; gap: 4px; align-items: center; margin: 0; }
+.cbrow { display: flex; gap: 10px; align-items: center; padding: 6px 8px; margin: 0; border-bottom: 1px solid var(--line); cursor: pointer; font-weight: 400; }
+.cbnum { width: 18px; text-align: right; color: var(--accent); }

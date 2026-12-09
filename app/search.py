@@ -109,6 +109,18 @@ def search(q: str, limit: int = 12):
         for m in db.rows(f"SELECT m.id, m.ref, m.title, c.name FROM matters m JOIN clients c ON c.id=m.client_id WHERE {like} LIMIT 8", *args):
             results.append({"type": "matter", "id": m["id"], "title": f"{m['name']} · {m['title']}", "sub": m["ref"], "score": 50})
 
+    # people and organisations on matters (the other side, their solicitor, counsel, a caseworker)
+    ws = [w for w in words if len(w) > 2]
+    if ws:
+        like = " AND ".join(["(lower(k.name) LIKE ? OR lower(COALESCE(k.organisation,'')) LIKE ?)"] * len(ws))
+        for r in db.rows(f"""SELECT mc.matter_id, mc.role, k.name AS card, k.organisation, m.ref, m.title, c.name
+                             FROM cards k JOIN matter_cards mc ON mc.card_id=k.id JOIN matters m ON m.id=mc.matter_id
+                             JOIN clients c ON c.id=m.client_id WHERE {like} ORDER BY m.created_at DESC LIMIT 8""",
+                         *[a for w in ws for a in (f"%{w}%", f"%{w}%")]):
+            who = r["card"] + (f", {r['organisation']}" if r["organisation"] and r["organisation"] != r["card"] else "")
+            results.append({"type": "matter", "id": r["matter_id"], "title": f"{r['name']} · {r['title']}",
+                            "sub": f"{r['ref']} · {r['role']}: {who}", "score": 60})
+
     # 3. documents: filename first, then the words inside
     if rest or matter_ids:
         scope = f"AND d.matter_id IN ({','.join('?' * len(matter_ids))})" if matter_ids else ""

@@ -1,6 +1,6 @@
-# Vellum: Sony Law case management (prototype)
+# Vellum: case management for small law firms
 
-Simple, private case management for Sony Law's work: family, immigration, asylum and human rights.
+Simple, private case management for family, immigration, asylum and human rights work. The firm's own name and details come from Settings.
 **Prototype.** Demo data only. Do not put real client data in it until the "Before real use" list below is done.
 
 ## What it does
@@ -107,7 +107,7 @@ To run like the office server (HTTPS, data in ./home): `python casebook_server.p
 ## Still to do before real use
 - [ ] Try the installers on the office PCs (built and smoke-tested on GitHub's Windows machines, not yet on real office PCs).
 - [ ] Update the firm's privacy notice and data protection records; data protection impact assessment (special category data).
-- [ ] Bring Sony Law's files across from the old system.
+- [ ] Bring the firm's files across from the old system.
 - [ ] Test the AI with the firm's API key and check costs.
 - [ ] Try the meeting notetaker in a real Google Meet call (tested against a stand-in call page; Meet's page can change).
 - [ ] If clients' Google Workspace calls refuse guests, give the notetaker its own Google account.

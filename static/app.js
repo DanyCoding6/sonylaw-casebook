@@ -1140,7 +1140,9 @@ async function viewReports() {
   try { r = await api(`/api/reports?start=${R.start}&end=${R.end}`); } catch (e) { return toast(e.message, true); }
   const hm = (m) => `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
   const sum = (a, k) => a.reduce((s, x) => s + (x[k] || 0), 0);
-  const tbl = (head, rows) => rows.length ? `<table><tr>${head.map((h) => `<th ${h.startsWith("#") ? 'class="num"' : ""}>${h.replace("#", "")}</th>`).join("")}</tr>${rows.join("")}</table>` : `<p class="muted" style="padding:14px 18px;margin:0">Nothing in this period.</p>`;
+  // Long lists come in part (the first 100); the download has every line.
+  const tbl = (head, rows, all, empty) => rows.length ? `<table><tr>${head.map((h) => `<th ${h.startsWith("#") ? 'class="num"' : ""}>${h.replace("#", "")}</th>`).join("")}</tr>${rows.join("")}</table>${all > rows.length ? `<p class="muted small" style="padding:10px 18px;margin:0">Showing ${rows.length} of ${all}. The download has them all.</p>` : ""}` : `<p class="muted" style="padding:14px 18px;margin:0">${empty || "Nothing in this period."}</p>`;
+  const T = r.totals || { payments: sum(r.payments, "amount_pence"), owed: sum(r.debtors, "unpaid"), wip: sum(r.wip_matters, "value"), client_money: sum(r.client_money, "held") }, N = r.counts || {};
   const mlink = (x) => `<a href="#/matter/${x.matter_id}">${esc(x.client || "")}</a><div class="muted">${esc(x.ref || "")}</div>`;
   const dl = (what) => `<a class="dl" href="/api/reports/export?what=${what}&start=${R.start}&end=${R.end}" download>Download (Excel)</a>`;
   const label = P.find((p) => p[1] === R.start && p[2] === R.end);
@@ -1150,27 +1152,30 @@ async function viewReports() {
     <div><label class="small muted">From</label><input type="date" id="rs" value="${R.start}" max="${today()}"></div><div><label class="small muted">To</label><input type="date" id="re" value="${R.end}"></div></div>
   <div class="stats"><div><span>Billed in the period (before VAT)</span><b>${money(r.vat.sales_net)}</b></div>
     <div><span>VAT on bills in the period</span><b>${money(r.vat.vat)}</b></div>
-    <div><span>Paid to us in the period</span><b>${money(sum(r.payments, "amount_pence"))}</b></div>
-    <div><span>Owed to us now</span><b class="${sum(r.debtors, "unpaid") ? "owed" : ""}">${money(sum(r.debtors, "unpaid"))}</b></div>
-    <div><span>Unbilled time now</span><b>${money(sum(r.wip_matters, "value"))}</b></div>
-    <div><span>Client money held now</span><b>${money(sum(r.client_money, "held"))}</b></div></div>
+    <div><span>Paid to us in the period</span><b>${money(T.payments)}</b></div>
+    <div><span>Owed to us now</span><b class="${T.owed ? "owed" : ""}">${money(T.owed)}</b></div>
+    <div><span>Unbilled time now</span><b>${money(T.wip)}</b></div>
+    <div><span>Client money held now</span><b>${money(T.client_money)}</b></div></div>
   <h2>Bills and credit notes ${dl("bills")}</h2><div class="card flush">${tbl(["Date", "Number", "Client", "#Fees", "#VAT", "#Disbursements", "#Total", "#Unpaid now"],
-    r.bills.map((b) => `<tr><td>${ukDate(b.issue_date)}</td><td>${esc(b.number)}${b.kind === "credit" ? ` <span class="pill">Credit note${b.credit_of_number ? " for " + esc(b.credit_of_number) : ""}</span>` : ""}</td><td>${mlink(b)}</td><td class="num">${money(b.net_pence)}</td><td class="num">${money(b.vat_pence)}</td><td class="num">${money(b.disb_pence)}</td><td class="num"><b>${money(b.total)}</b></td><td class="num ${b.unpaid > 0 ? "owed" : ""}">${b.kind === "credit" ? "" : b.unpaid > 0 ? money(b.unpaid) : b.written_off ? "Written off" : "Paid"}</td></tr>`))}</div>
+    r.bills.map((b) => `<tr><td>${ukDate(b.issue_date)}</td><td>${esc(b.number)}${b.kind === "credit" ? ` <span class="pill">Credit note${b.credit_of_number ? " for " + esc(b.credit_of_number) : ""}</span>` : ""}</td><td>${mlink(b)}</td><td class="num">${money(b.net_pence)}</td><td class="num">${money(b.vat_pence)}</td><td class="num">${money(b.disb_pence)}</td><td class="num"><b>${money(b.total)}</b></td><td class="num ${b.unpaid > 0 ? "owed" : ""}">${b.kind === "credit" ? "" : b.unpaid > 0 ? money(b.unpaid) : b.written_off ? "Written off" : "Paid"}</td></tr>`), N.bills)}</div>
   <div class="row" style="align-items:start">
-    <div><h2>Payments received ${dl("payments")}</h2><div class="card flush">${tbl(["Date", "Client", "Bill", "#Amount"], r.payments.map((p) => `<tr><td>${ukDate(p.tx_date)}</td><td>${mlink(p)}</td><td>${esc(p.bill || "")}${p.kind === "transfer_in" ? `<div class="muted small">from client account</div>` : ""}</td><td class="num">${money(p.amount_pence)}</td></tr>`))}</div></div>
+    <div><h2>Payments received ${dl("payments")}</h2><div class="card flush">${tbl(["Date", "Client", "Bill", "#Amount"], r.payments.map((p) => `<tr><td>${ukDate(p.tx_date)}</td><td>${mlink(p)}</td><td>${esc(p.bill || "")}${p.kind === "transfer_in" ? `<div class="muted small">from client account</div>` : ""}</td><td class="num">${money(p.amount_pence)}</td></tr>`), N.payments)}</div></div>
     <div><h2>Who owes us, by age ${dl("debtors")}</h2><div class="card flush">${tbl(["Band", "#Owed"], Object.entries(r.aged).map(([k, v]) => `<tr><td>${k} days</td><td class="num ${v && k !== "0-30" ? "owed" : ""}">${money(v)}</td></tr>`))}</div>
-      <div class="card flush">${tbl(["Client", "Bill", "#Days", "#Owed"], r.debtors.map((d) => `<tr><td>${mlink(d)}</td><td>${esc(d.number)}</td><td class="num">${d.days}</td><td class="num owed">${money(d.unpaid)}</td></tr>`))}</div></div></div>
+      <div class="card flush">${tbl(["Client", "Bill", "#Days", "#Owed"], r.debtors.map((d) => `<tr><td>${mlink(d)}</td><td>${esc(d.number)}</td><td class="num">${d.days}</td><td class="num owed">${money(d.unpaid)}</td></tr>`), N.debtors)}</div></div></div>
   <div class="row" style="align-items:start">
     <div><h2>People ${dl("time")}</h2><div class="card flush">${tbl(["Person", "#Time recorded", "#Billed (before VAT)", "#Unbilled now"],
       people.map((n) => { const t = r.time_people.find((p) => p.name === n) || {}, w = r.wip_people.find((p) => p.name === n) || {}, b = r.billed_people.find((p) => p.name === n) || {};
         return `<tr><td>${esc(n)}</td><td class="num">${hm(t.minutes || 0)}</td><td class="num">${money(b.billed || 0)}</td><td class="num">${money(w.value || 0)}</td></tr>`; }))}</div></div>
     <div><h2>Unbilled time by matter ${dl("wip")}</h2><div class="card flush">${tbl(["Matter", "#Time", "#Value"], r.wip_matters.slice(0, 15).map((x) => `<tr><td>${mlink(x)}</td><td class="num">${hm(x.minutes)}</td><td class="num">${money(x.value)}</td></tr>`))}</div></div></div>
   <div class="row" style="align-items:start">
-    <div><h2>Client money held ${dl("client_money")}</h2><div class="card flush">${tbl(["Client", "#Held"], r.client_money.map((x) => `<tr><td>${mlink(x)}</td><td class="num">${money(x.held)}</td></tr>`))}</div></div>
-    <div><h2>Written off ${dl("writeoffs")}</h2><div class="card flush">${tbl(["Date", "Client", "Bill", "#Amount"], r.writeoffs.map((w) => `<tr><td>${ukDate(w.on_date)}</td><td>${mlink(w)}</td><td>${esc(w.bill)}<div class="muted small">${esc(w.reason)}</div></td><td class="num">${money(w.amount_pence)}</td></tr>`))}</div></div></div>
+    <div><h2>Client money held ${dl("client_money")}</h2><div class="card flush">${tbl(["Client", "#Held"], r.client_money.map((x) => `<tr><td>${mlink(x)}</td><td class="num">${money(x.held)}</td></tr>`), N.client_money)}</div></div>
+    <div><h2>Written off ${dl("writeoffs")}</h2><div class="card flush">${tbl(["Date", "Client", "Bill", "#Amount"], r.writeoffs.map((w) => `<tr><td>${ukDate(w.on_date)}</td><td>${mlink(w)}</td><td>${esc(w.bill)}<div class="muted small">${esc(w.reason)}</div></td><td class="num">${money(w.amount_pence)}</td></tr>`), N.writeoffs)}</div></div></div>
   <div class="row" style="align-items:start">
     <div><h2>New matters</h2><div class="card flush">${tbl(["Type", "#Opened", "#Still open"], r.opened.map((x) => `<tr><td>${areaPill(x.area)} ${esc(x.type)}</td><td class="num">${x.n}</td><td class="num">${x.open}</td></tr>`))}</div></div>
     <div><h2>How clients found us</h2><div class="card flush">${tbl(["Source", "#Matters"], r.referrers.map((x) => `<tr><td>${esc(x.referrer)}</td><td class="num">${x.n}</td></tr>`))}</div></div></div>
+  <div class="row" style="align-items:start">
+    <div><h2>Open files with no work for 30 days ${dl("quiet")}</h2><div class="card flush">${tbl(["Matter", "Person acting", "#Days", "Next key date"], (r.quiet || []).map((q) => `<tr><td>${mlink(q)}<div class="muted small">${esc(q.title)}</div></td><td>${esc(q.person || "")}</td><td class="num">${q.days}</td><td>${q.next_date ? ukDate(q.next_date) : `<span class="muted">None set</span>`}</td></tr>`), N.quiet, "Every open file has been worked on in the last 30 days.")}</div></div>
+    <div><h2>Near or over the fee estimate ${dl("over_estimate")}</h2><p class="muted small" style="margin:-4px 0 8px">Time recorded is worth 80% or more of the estimate the client was given. Tell the client and revise the estimate before it is passed.</p><div class="card flush">${tbl(["Matter", "Person acting", "#Estimate", "#Time so far", "#Used"], (r.over_estimate || []).map((o) => `<tr><td>${mlink(o)}</td><td>${esc(o.person || "")}</td><td class="num">${money(o.estimate)}</td><td class="num">${money(o.value)}</td><td class="num ${o.used >= 100 ? "owed" : ""}">${o.used}%</td></tr>`), N.over_estimate, "No open matter is near its fee estimate.")}</div></div></div>
   <h2>Conflict checks</h2><div class="card flush">${tbl(["When", "Names checked", "Result", "By"], r.conflicts.map((c) => `<tr><td class="muted">${esc((c.checked_at || "").slice(0, 16))}</td><td>${esc(c.names)}</td><td class="${c.hits ? "owed" : "paid"}">${esc(c.result || (c.hits ? c.hits + " found" : "Clear"))}</td><td class="muted">${esc(c.checked_by || "")}</td></tr>`))}</div>`;
   app.querySelectorAll(".daterange [data-a]").forEach((b) => (b.onclick = () => { REPORT_RANGE = { start: b.dataset.a, end: b.dataset.b }; viewReports(); }));
   const pick = () => { const a = $("#rs").value, b = $("#re").value; if (a && b && a <= b) { REPORT_RANGE = { start: a, end: b }; viewReports(); } };
@@ -1323,8 +1328,9 @@ function dictateButton(ta, after) {
 
 // ---------- new matter ----------
 let TYPES = null;
+const ID_DOCS = ["Passport (original seen)", "BRP / eVisa share code checked", "National ID card (original seen)", "Driving licence (original seen)", "Home Office letter / ARC card", "Other (say in notes)"];
 async function viewNew() {
-  const [clients, people] = await Promise.all([api("/api/clients"), api("/api/people")]);
+  const people = await api("/api/people");
   TYPES = TYPES || await api("/api/matter-types");
   const st = { area: null, type: null };
   app.innerHTML = `<div class="crumb"><a href="#/matters">Matters</a> › New matter</div><h1>New matter</h1><p class="sub">Start from the client's documents, or choose the area of law and type it in.</p>
@@ -1348,13 +1354,24 @@ async function viewNew() {
       <div class="row"><div><label>Court, tribunal or office</label><input name="forum"></div><div><label>Court or appeal ref</label><input name="court_ref" placeholder="e.g. PA/12345/2026"></div>
         <div><label>Next key date</label><input type="date" name="next_date"></div><div><label>What's due then</label><input name="next_date_note" placeholder="e.g. Bundle due"></div></div>
     </div>
-    <div class="card"><h3>Client</h3>
-      <label>Is this a new client?</label><select name="client_id"><option value="">Yes, a new client (fill in below)</option>${clients.map((c) => `<option value="${c.id}">Existing: ${esc(c.name)}</option>`).join("")}</select>
-      <div id="newc"><div class="row"><div><label>Full name</label><input name="name"></div><div><label>Date of birth</label><input type="date" name="dob"></div><div><label>Nationality</label><input name="nationality"></div></div>
+    <div class="card"><h3>Client</h3><input type="hidden" name="client_id">
+      <div id="cpicked" hidden></div>
+      <div id="newc"><div class="row"><div><label>Full name</label><input name="name" autocomplete="off" placeholder="Type the name: Vellum shows anyone already on file"></div><div><label>Date of birth</label><input type="date" name="dob"></div><div><label>Nationality</label><input name="nationality"></div></div>
+      <div id="csame"></div>
       <div class="row"><div><label>Email</label><input name="email" type="email"></div><div><label>Phone</label><input name="phone"></div><div><label>Language</label><input name="language" placeholder="e.g. Urdu, Tigrinya"></div></div>
       <div class="row"><div><label>Home Office ref</label><input name="ho_ref"></div><div><label>Passport number</label><input name="passport_no"></div></div>
       <label>Address</label><input name="address"></div>
       <label>Notes</label><textarea name="notes" placeholder="Anything else said at the first meeting"></textarea>
+    </div>
+    <div class="card" id="idcard"><h3>ID and money checks</h3>
+      <p class="muted" style="margin-top:0" id="idnote">Needed before work starts. Fill this in if you have seen the client's ID today, or leave it and do it from the matter later.</p>
+      <div id="idfields"><div class="row"><div><label>ID seen</label><select name="id_documents"><option value="">Not yet</option>${ID_DOCS.map((d) => `<option>${esc(d)}</option>`).join("")}</select></div>
+        <div><label>Risk</label><select name="id_risk"><option value="">Choose…</option><option>Low</option><option>Medium</option><option>High</option></select></div>
+        <div><label>Met in person?</label><select name="id_met"><option value="1">Yes</option><option value="0">No, video or remote</option></select></div></div>
+      <div class="row"><div><label>Politically exposed person, or their family or close associate?</label><select name="id_pep"><option>No</option><option>Yes</option></select></div>
+        <div><label>Checked on the <a href="https://www.gov.uk/government/publications/the-uk-sanctions-list" target="_blank" rel="noopener">UK Sanctions List</a>?</label><select name="id_sanctions"><option>Not on the list</option><option>Possible match</option><option>Not checked</option></select></div></div>
+      <div class="row"><div><label>Proof of address</label><input name="id_address" placeholder="e.g. Council tax bill, March 2026"></div>
+        <div><label>Where is the money for fees coming from?</label><input name="id_funds" placeholder="e.g. Client's wages; sponsor (husband) paying"></div></div></div>
     </div>
     <div class="card"><h3>Other side and conflict check</h3>
       <p class="muted" style="margin-top:0">Vellum checks every name against all clients, everyone on other matters and the documents.</p>
@@ -1385,11 +1402,11 @@ async function viewNew() {
     msg.innerHTML = `<div class="intake-status"><span class="spin"></span> Reading ${files.length} document${files.length === 1 ? "" : "s"}… this takes about half a minute.</div>`;
     ib.classList.add("busy");
     const fd = new FormData(); files.slice(0, 40).forEach((x) => fd.append("files", x, x.name));
-    fd.append("fields", JSON.stringify(formFields(f).filter((x) => !["client_id", "fee_earner", "person_acting", "person_assisting", "funding"].includes(x.name))));
+    fd.append("fields", JSON.stringify(formFields(f).filter((x) => !["client_id", "fee_earner", "person_acting", "person_assisting", "funding"].includes(x.name) && !x.name.startsWith("id_"))));
     try {
       const r = await api("/api/intake", { method: "POST", body: fd });
       if (r.area && TYPES.areas[r.area]) { pickArea(r.area); if (r.matter_type) pickType(r.matter_type); else { f.hidden = false; } }
-      f.client_id.value = ""; $("#newc").hidden = false;
+      unpickClient();
       const n = fillForm(f, r.values);
       msg.innerHTML = `<div class="intake-status ok"><b>Filled ${n} box${n === 1 ? "" : "es"} from ${r.read} document${r.read === 1 ? "" : "s"}.</b> Check the highlighted boxes. All ${files.length} file${files.length === 1 ? "" : "s"} will be saved to the matter when you create it.
         ${r.notes ? `<div class="small" style="margin-top:4px;white-space:pre-wrap">${esc(r.notes)}</div>` : ""}${r.skipped.length ? `<div class="small muted">Not read (still saved): ${r.skipped.map(esc).join(", ")}</div>` : ""}</div>`;
@@ -1418,10 +1435,38 @@ async function viewNew() {
     f.scrollIntoView({ behavior: "smooth", block: "start" });
   };
   document.querySelectorAll("#areas .choice").forEach((b) => (b.onclick = () => pickArea(b.dataset.area)));
-  f.client_id.onchange = () => { $("#newc").hidden = !!f.client_id.value; runConflicts(); };
+  // ---- existing clients: typing a name shows anyone already on file, so nobody is added twice ----
+  const idLine = (c) => c.id_check ? `ID checked ${ukDate(c.id_check.checked_on)} by ${esc(c.id_check.checked_by)} (${esc(c.id_check.risk)} risk)` : "No ID check on file";
+  const pickClient = (c) => {
+    st.client = c; f.client_id.value = c.id; $("#newc").hidden = true; $("#csame").innerHTML = "";
+    $("#cpicked").hidden = false;
+    $("#cpicked").innerHTML = `<div class="okbox"><b>Existing client: ${esc(c.name)}</b>${c.dob ? ` · born ${ukDate(c.dob)}` : ""}${c.phone ? ` · ${esc(c.phone)}` : ""}
+      <div class="small">${c.matter_count ? `${c.matter_count} other matter${c.matter_count === 1 ? "" : "s"}: ${c.matters.map((m) => `${esc(m.ref)} ${esc(m.title)}`).join(", ")}. ` : ""}${idLine(c)}.</div>
+      <button type="button" class="link" id="cunpick">Not this person</button></div>`;
+    $("#cunpick").onclick = unpickClient;
+    const fresh = c.id_check && (Date.now() - new Date(c.id_check.checked_on)) / 864e5 < 365;
+    $("#idnote").textContent = fresh ? `${c.name}'s ID was checked on ${ukDate(c.id_check.checked_on)} (${c.id_check.risk} risk). Only fill this in if something has changed.` : `${c.id_check ? "The last ID check was over a year ago. " : ""}Needed before work starts. Fill this in if you have seen the client's ID today, or leave it and do it from the matter later.`;
+    runConflicts();
+  };
+  const unpickClient = () => { st.client = null; f.client_id.value = ""; $("#newc").hidden = false; $("#cpicked").hidden = true; $("#cpicked").innerHTML = "";
+    $("#idnote").textContent = "Needed before work starts. Fill this in if you have seen the client's ID today, or leave it and do it from the matter later."; runConflicts(); };
+  let cst; f.name.addEventListener("input", () => { clearTimeout(cst); cst = setTimeout(async () => {
+    const q = f.name.value.trim(), box = $("#csame");
+    if (q.length < 3) { box.innerHTML = ""; return; }
+    let found = [];
+    try { found = await api("/api/clients?q=" + encodeURIComponent(q)); } catch (e) { return; }
+    if (f.name.value.trim() !== q) return;
+    box.innerHTML = !found.length ? "" : `<div class="notebox"><b>Already a client?</b> ${found.length === 1 ? "This person is on file:" : "These people are on file:"}
+      <table class="csame">${found.map((c, i) => `<tr><td><b>${esc(c.name)}</b>${c.dob ? `<div class="muted small">born ${ukDate(c.dob)}</div>` : ""}</td>
+        <td class="small">${esc([c.phone, c.email].filter(Boolean).join(" · "))}${c.ho_ref ? `<div class="muted">HO ref ${esc(c.ho_ref)}</div>` : ""}</td>
+        <td class="small">${c.matter_count ? c.matters.map((m) => `${esc(m.ref)} ${esc(m.title)}${m.status !== "Open" ? ` <span class="muted">(${esc(m.status.toLowerCase())})</span>` : ""}`).join("<br>") : `<span class="muted">No matters</span>`}</td>
+        <td class="small muted">${idLine(c)}</td><td><button type="button" class="secondary" data-usec="${i}">Use this client</button></td></tr>`).join("")}</table>
+      <div class="small muted">Not them? Carry on filling in the new client.</div></div>`;
+    box.querySelectorAll("[data-usec]").forEach((b) => (b.onclick = () => pickClient(found[+b.dataset.usec])));
+  }, 300); });
   const conflictNames = () => {
     const v = Object.fromEntries(new FormData(f));
-    const client = v.client_id ? f.client_id.selectedOptions[0].textContent.replace(/^Existing: /, "") : v.name;
+    const client = v.client_id && st.client ? st.client.name : v.name;
     return [client, v.other_side, ...(v.more_names || "").split(",")].map((x) => (x || "").trim()).filter((x) => x.length > 2);
   };
   let ct; const runConflicts = () => { clearTimeout(ct); ct = setTimeout(async () => {
@@ -1453,6 +1498,7 @@ async function viewNew() {
       person_responsible: v.fee_earner, person_acting: v.person_acting || null, person_assisting: v.person_assisting || null,
       referrer: v.referrer || null, fee_estimate: v.fee_estimate ? parseFloat(v.fee_estimate.replace(/[£,]/g, "")) : null,
       other_side: v.other_side, conflict_names: conflictNames() };
+    if (v.id_documents && !v.id_risk) return toast("Choose the risk for the ID check, or set ID seen to Not yet", true);
     if (v.client_id) body.client_id = +v.client_id;
     else {
       if (!v.name) return toast("Add the client's name", true);
@@ -1461,6 +1507,12 @@ async function viewNew() {
     try {
       const r = await api("/api/matters", { method: "POST", body });
       if (v.notes.trim()) await api(`/api/matters/${r.id}`, { method: "PATCH", body: { notes: v.notes } });
+      if (v.id_documents) {
+        try { await api(`/api/clients/${r.client_id}/id-check`, { method: "POST", body: { matter_id: r.id, documents: v.id_documents, risk: v.id_risk, met_in_person: v.id_met === "1",
+          pep: v.id_pep, sanctions: v.id_sanctions, address_doc: v.id_address, funds_source: v.id_funds } });
+          if (v.id_pep === "Yes" || v.id_sanctions === "Possible match") toast("Saved as high risk. A senior person must sign off before any work starts.", true);
+        } catch (e2) { toast("The matter is open, but the ID check wasn't saved: " + e2.message, true); }
+      }
       if (intakeFiles.length) {
         toast(`Matter ${r.ref} opened. Saving ${intakeFiles.length} document(s)…`);
         for (let i = 0; i < intakeFiles.length; i += 15) {
@@ -1491,7 +1543,7 @@ async function viewMatter(id, tab) {
       ${m.owed > 0 ? `<span class="owed">${money(m.owed)} owed</span>` : ""}</div></div>
     <div class="mh-actions"><button class="secondary" id="dictate" title="Speak a file note: Vellum types it up for you to check">Dictate</button><button class="secondary" id="timer">${timerLabel(id)}</button><button id="askclaude">Ask Claude</button><button class="icon" id="mmore" title="More"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg></button></div></div>
   ${m.status === "Closed" ? `<div class="notebox" style="margin:0 0 14px">This file was closed on ${ukDate(m.closed_at)}${m.closed_by ? " by " + esc(m.closed_by) : ""}. Keep it until <b>${ukDate(m.destroy_after)}</b>${m.destroyed_at ? `. Documents destroyed on ${ukDate(m.destroyed_at)}.` : ", then it can be destroyed from Risk and compliance."}</div>` : ""}
-  <div class="tabs">${TABS.map(([k, l]) => `<a href="#/matter/${id}/${k}" class="${k === tab ? "on" : ""}">${l}${k === "overview" ? ` (${m.documents.length + m.notes.length})` : ""}</a>`).join("")}</div>
+  <div class="tabs">${TABS.map(([k, l]) => `<a href="#/matter/${id}/${k}" class="${k === tab ? "on" : ""}">${l}${k === "overview" && m.documents.length + m.notes.length ? ` (${m.documents.length + m.notes.length})` : ""}</a>`).join("")}</div>
   <div id="tab"></div>`;
   $("#timer").onclick = () => toggleTimer(m);
   $("#dictate").onclick = () => startMeeting(m, "note");
@@ -2046,7 +2098,7 @@ function renderCorr(box, m) {
       <button class="icon" id="cmore" title="More">${ICON.more}</button></div>
     <div class="corr-main ${CORR.nav ? "" : "nonav"}">
       <nav class="corr-nav">
-        <a class="${!CORR.folder && !CORR.deleted ? "on" : ""}" data-f="">${FOLDER_ICON}<span>Everything</span><b>${all.length}</b></a>
+        <a class="${!CORR.folder && !CORR.deleted ? "on" : ""}" data-f="">${FOLDER_ICON}<span>Everything</span>${all.length ? `<b>${all.length}</b>` : ""}</a>
         ${folders.map((f) => `<a class="${f === CORR.folder && !CORR.deleted ? "on" : ""} ${count(f) ? "" : "empty"}" data-f="${esc(f)}">${FOLDER_ICON}<span>${esc(f)}</span><b>${count(f) || ""}</b></a>`).join("")}
         <a class="${CORR.folder === "__notes" ? "on" : ""}" data-f="__notes">${ICONS.note}<span>Comments and notes</span><b>${m.notes.length || ""}</b></a>
         <a class="${CORR.deleted ? "on" : ""} muted" data-del>${ICON.trash}<span>Deleted items</span><b>${m.deleted_documents.length || ""}</b></a>
@@ -2107,6 +2159,7 @@ function newMenu(m) {
     { label: "Type a file note", fn: () => newComment(m) },
     "-", "Add",
     { label: "Files from this computer", fn: upload },
+    { label: "One PDF from several documents…", fn: () => pdfCombine(m) },
     { label: "Find a file on this computer…", fn: () => searchComputer("", m.id) },
     { label: "Bundle for court or tribunal", fn: () => (location.hash = `#/matter/${m.id}/bundles`) },
     { label: "Time", fn: () => quickTime(m) },
@@ -2130,6 +2183,7 @@ function docMenu(m, d, folders) {
     { label: "Ask the client to sign…", fn: () => askToSign(m, d) },
     "-", "File it",
     { label: d.pinned ? "Unpin" : "Pin to the top", fn: () => patchDoc(d.id, { pinned: d.pinned ? 0 : 1 }) },
+    ...(/\.pdf$/i.test(d.filename) ? [{ label: "Turn or take out pages…", fn: () => pdfPages(m, d) }, { label: "Split pages off…", fn: () => pdfSplit(m, d) }] : []),
     { label: "Rename", fn: async () => { const n = await askText("New name:", d.filename); if (n && n.trim()) patchDoc(d.id, { filename: n.trim() }); } },
     { label: "Move to a folder…", fn: () => pickFolder(folders, (f) => patchDoc(d.id, { category: f })) },
     { label: "Move to another matter…", fn: () => pickMatter(m.id, (mid, ref) => patchDoc(d.id, { matter_id: mid }, `Moved to ${ref}`)) },
@@ -2148,6 +2202,58 @@ function docMenu(m, d, folders) {
     { label: "Explain a bank statement", fn: ai("bank_statements") },
     { label: "Ask Claude about it", fn: () => askAssistant(m.id, `Read document id=${d.id} and tell me what it is, what matters in it, and anything we need to do.`) },
     "-", { label: "Delete", danger: true, fn: () => delDoc(d.id) }];
+}
+// ---- page tools ----
+// Turn pages the right way up and take pages out. The old copy stays under Earlier versions.
+async function pdfPages(m, d) {
+  let info; try { info = await api(`/api/documents/${d.id}/pages`); } catch (e) { return toast(e.message, true); }
+  const turn = {}, out = new Set();
+  const b = openModal(`Pages of ${d.filename}`, `<p class="muted" style="margin-top:0">Turn any page that is the wrong way up, and tick pages to take out. The old copy is kept under Earlier versions.</p>
+    <div class="pgrid">${Array.from({ length: info.pages }, (_, i) => `<div class="pg" data-p="${i + 1}"><div class="pgimg"><img loading="lazy" alt="Page ${i + 1}" src="/api/documents/${d.id}/thumb/${i}.png"></div>
+      <div class="pgbar"><span class="small">Page ${i + 1}</span><button type="button" class="link" data-turn="${i + 1}">Turn</button><label class="small"><input type="checkbox" data-out="${i + 1}"> Take out</label></div></div>`).join("")}</div>
+    <div class="modal-foot"><span class="muted small" id="pgsum"></span><button id="pgsave" disabled>Save the changes</button></div>`, { wide: true });
+  const sum = () => { const t = Object.values(turn).filter((x) => x % 360).length;
+    b.querySelector("#pgsum").textContent = [t ? `${t} page${t === 1 ? "" : "s"} turned` : "", out.size ? `${out.size} to take out` : ""].filter(Boolean).join(", ");
+    b.querySelector("#pgsave").disabled = !t && !out.size; };
+  b.querySelectorAll("[data-turn]").forEach((x) => (x.onclick = () => { const p = x.dataset.turn; turn[p] = ((turn[p] || 0) + 90) % 360;
+    x.closest(".pg").querySelector("img").style.transform = `rotate(${turn[p]}deg)${turn[p] % 180 ? " scale(.72)" : ""}`; sum(); }));
+  b.querySelectorAll("[data-out]").forEach((x) => (x.onchange = () => { x.checked ? out.add(+x.dataset.out) : out.delete(+x.dataset.out); x.closest(".pg").classList.toggle("gone", x.checked); sum(); }));
+  b.querySelector("#pgsave").onclick = async () => {
+    const rotate = Object.fromEntries(Object.entries(turn).filter(([, v]) => v % 360));
+    try { const r = await api(`/api/documents/${d.id}/pages`, { method: "POST", body: { rotate, remove: [...out] } });
+      closeModal(); toast(`Saved. ${r.pages} page${r.pages === 1 ? "" : "s"} now.`); route(); } catch (e) { toast(e.message, true); }
+  };
+}
+// Some pages become a document of their own (for example one exhibit out of a long scan).
+function pdfSplit(m, d) {
+  const b = openModal("Split pages off", `<form class="form" id="spf"><p class="muted" style="margin-top:0">The pages you choose become a new PDF in the same folder.</p>
+    <div class="row"><div><label>Pages</label><input name="pages" required placeholder="e.g. 3-5, 9"></div><div style="flex:2"><label>Name of the new document</label><input name="name" placeholder="e.g. Marriage certificate"></div></div>
+    <label class="check"><input type="checkbox" name="take_out" style="width:auto"> Also take these pages out of ${esc(d.filename)}</label>
+    <div class="modal-foot"><button>Split them off</button></div></form>`);
+  const f = b.querySelector("#spf"); f.pages.focus();
+  f.onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(f));
+    try { const r = await api(`/api/documents/${d.id}/split`, { method: "POST", body: { pages: v.pages, name: v.name, take_out: !!v.take_out } });
+      closeModal(); toast(`Saved as ${r.filename}`); route(); } catch (err) { toast(err.message, true); } };
+}
+// Several documents as one PDF, in the order ticked, with a bookmark for each.
+function pdfCombine(m) {
+  const docs = (m.documents || []).filter((x) => !x.deleted_at);
+  if (docs.length < 2) return toast("There need to be at least two documents on the matter.", true);
+  const order = [];
+  const b = openModal("One PDF from several documents", `<form class="form" id="cbf"><p class="muted" style="margin-top:0">Tick the documents in the order they should go. Word documents, emails and photos are turned into PDF. Each one gets a bookmark.</p>
+    <input id="cbq" placeholder="Type part of a name to find it" autocomplete="off"><div class="pick tall" id="cbl"></div>
+    <label>Name of the new PDF</label><input name="name" placeholder="e.g. Evidence of relationship">
+    <div class="modal-foot"><span class="muted small" id="cbn"></span><button id="cbgo" disabled>Make the PDF</button></div></form>`, { wide: true });
+  const draw = (q) => { b.querySelector("#cbl").innerHTML = docs.filter((x) => x.filename.toLowerCase().includes(q.toLowerCase())).slice(0, 200)
+    .map((x) => `<label class="cbrow"><input type="checkbox" data-id="${x.id}" ${order.includes(x.id) ? "checked" : ""} style="width:auto"><b class="cbnum">${order.includes(x.id) ? order.indexOf(x.id) + 1 : ""}</b><span>${esc(x.filename)}</span><small class="muted" style="margin-left:auto">${esc(x.category || "")} · ${ukDate((x.uploaded_at || "").slice(0, 10))}</small></label>`).join("")
+    || `<p class="muted">Nothing matches.</p>`;
+    b.querySelectorAll("#cbl [data-id]").forEach((c) => (c.onchange = () => { const id = +c.dataset.id; const i = order.indexOf(id);
+      if (c.checked && i < 0) order.push(id); if (!c.checked && i >= 0) order.splice(i, 1); draw(b.querySelector("#cbq").value); }));
+    b.querySelector("#cbn").textContent = order.length ? `${order.length} chosen` : ""; b.querySelector("#cbgo").disabled = order.length < 2; };
+  draw(""); b.querySelector("#cbq").oninput = (e) => draw(e.target.value);
+  b.querySelector("#cbf").onsubmit = async (e) => { e.preventDefault(); const btn = b.querySelector("#cbgo"); btn.disabled = true; btn.textContent = "Making the PDF…";
+    try { const r = await api(`/api/matters/${m.id}/combine`, { method: "POST", body: { ids: order, name: e.target.name.value } });
+      closeModal(); toast(`Saved as ${r.filename}`); route(); } catch (err) { toast(err.message, true); btn.disabled = false; btn.textContent = "Make the PDF"; } };
 }
 // Compare two documents: what was added (green) and taken out (red), like a Word redline.
 function compareDocs(m, d) {
@@ -2305,10 +2411,22 @@ function newAIDocument(m, { kind = "", to = "" } = {}) {
 async function letterFromTemplate(m, linkId) {
   const tpls = await api("/api/templates");
   if (!tpls.length) return toast("No letter templates yet. The admin adds them in Settings.", true);
-  const b = openModal("Letter from a template", `<form class="form" id="lf"><label>Template</label><select name="t">${tpls.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join("")}</select>
+  const opt = (t) => `<option value="${t.id}">${esc(t.name)}</option>`;
+  const mine = tpls.filter((t) => t.area === m.area), any = tpls.filter((t) => !t.area), rest = tpls.filter((t) => t.area && t.area !== m.area);
+  const grp = (label, ts) => ts.length ? `<optgroup label="${label}">${ts.map(opt).join("")}</optgroup>` : "";
+  const b = openModal("Letter from a template", `<form class="form" id="lf"><label>Template</label><select name="t">${grp(m.area === "family" ? "Family" : m.area === "immigration" ? "Immigration and asylum" : "This kind of matter", mine)}${grp("Any matter", any)}${grp("Other areas", rest)}</select>
+    <p class="muted small" style="margin:4px 0 0">The client's details, our reference and the people on the file go in by themselves. Finish anything in [square brackets] in Word.</p>
     <label>To</label><select name="to"><option value="">${esc(m.client.name)} (client)</option>${m.cards.map((k) => `<option value="${k.link_id}" ${k.link_id === linkId ? "selected" : ""}>${esc(k.name)} (${esc(k.role)})</option>`).join("")}</select>
+    <div id="lfto" class="small muted"></div>
     <div class="modal-foot"><button>Make the letter</button></div></form>`);
-  b.querySelector("#lf").onsubmit = async (e) => {
+  const lf = b.querySelector("#lf");
+  // Starter letters know who they usually go to: pick that person on the file, or say they aren't on it yet.
+  const pickTo = () => { if (linkId) return; const t = tpls.find((x) => x.id === +lf.t.value) || {}, roles = t.goes_to || [];
+    const k = roles.map((r) => m.cards.find((c) => c.role === r)).find(Boolean);
+    lf.to.value = k ? k.link_id : "";
+    b.querySelector("#lfto").textContent = roles.length && !k ? `This letter is addressed to the client until you add ${{ "Home Office": "the Home Office", "Court or tribunal": "the court or tribunal" }[roles[0]] || "the other side or their solicitor"} under People and organisations on the File tab.` : ""; };
+  lf.t.onchange = pickTo; pickTo();
+  lf.onsubmit = async (e) => {
     e.preventDefault(); const v = Object.fromEntries(new FormData(e.target));
     try { const d = await api(`/api/matters/${m.id}/letter`, { method: "POST", body: { template_id: +v.t, card_link_id: v.to ? +v.to : null } });
       closeModal(); toast("Letter saved to the matter. Opening it in Word…"); location.href = `/api/documents/${d.id}/file?download=1`; setTimeout(route, 800); }
@@ -2679,8 +2797,10 @@ async function xeroCard(box) {
 }
 window.xeroRetry = async (k, id) => { try { await api(`/api/xero/retry/${k}/${id}`, { method: "POST" }); viewAccounts(); } catch (e) { toast(e.message, true); } };
 
+let ACC_ALL_BILLS = false, ACC_ALL_LEDGERS = false, READY_MINE = false;
 async function viewAccounts() {
-  const a = await api("/api/accounts");
+  const [a, R2B] = await Promise.all([api("/api/accounts" + (ACC_ALL_BILLS ? "?all_bills=1" : "")), api("/api/ready-to-bill" + (READY_MINE ? "?mine=1" : "")).catch(() => ({ items: [], count: 0 }))]);
+  const ready = R2B.items;
   const admin = ME.role === "admin";
   const preqs = await api("/api/payment-requests");
   app.innerHTML = `<h1>Accounts</h1><p class="sub">Client and office bank accounts, following the SRA Accounts Rules. Your accountant should check the set-up and the first reconciliations.</p>
@@ -2689,6 +2809,13 @@ async function viewAccounts() {
   <div class="grid">${a.banks.map((b) => `<div class="card"><div class="muted">${b.kind === "client" ? "Client account" : "Office account"}${b.account_no ? " · ending " + esc(b.account_no) : ""}</div><h3>${esc(b.name)}</h3><div class="stat">${money(b.balance)}</div>
     <div class="muted">Cash book balance. ${b.last_rec ? `Last reconciled to ${ukDate(b.last_rec.statement_date)}${b.last_rec.signed_off_by ? ", signed off by " + esc(b.last_rec.signed_off_by) : " (not signed off)"}` : "Not reconciled yet."}</div>
     ${admin ? `<div class="row" style="margin-top:10px;gap:8px"><label class="btn secondary small" style="cursor:pointer">Import a bank statement<input type="file" accept=".csv,text/csv" data-stmt="${b.id}" hidden></label><button class="link" data-lines="${b.id}">Statement lines</button></div>` : ""}</div>`).join("") || `<div class="card"><p>No bank accounts yet.</p></div>`}</div>
+  ${ready.length || READY_MINE ? `<div class="card" id="readycard"><div class="cardhead"><h3>Ready to bill</h3><label class="small" style="display:flex;gap:6px;align-items:center;margin:0"><input type="checkbox" id="readymine" style="width:auto" ${READY_MINE ? "checked" : ""}> Only my matters</label></div>
+    <p class="muted small" style="margin-top:-4px">Matters with time not yet billed, most first. Tick them and Vellum drafts a bill for each with all the unbilled time and VAT on fees, to check and issue as usual.</p>
+    ${ready.length ? `<table><tr><th style="width:28px"></th><th>Client</th><th>Person acting</th><th>Unbilled since</th><th class="num">Time</th><th class="num">Value</th><th class="num">Client money held</th></tr>
+    ${ready.slice(0, 25).map((r) => `<tr><td>${r.draft ? "" : `<input type="checkbox" data-ready="${r.matter_id}" style="width:auto">`}</td><td><a href="#/matter/${r.matter_id}/accounts">${esc(r.client)}</a> <span class="muted">${esc(r.ref)}</span>${r.draft ? ` <span class="pill">Draft bill waiting</span>` : ""}${r.status !== "Open" ? ` <span class="pill">${esc(r.status)}</span>` : ""}</td>
+      <td class="muted">${esc(r.person || "")}</td><td>${ukDate(r.since)}</td><td class="num">${Math.floor(r.minutes / 60)}h ${String(r.minutes % 60).padStart(2, "0")}m</td><td class="num">${money(r.value)}</td><td class="num">${r.client_money ? money(r.client_money) : ""}</td></tr>`).join("")}</table>
+    ${R2B.count > 25 ? `<p class="muted small">The 25 largest of ${R2B.count} matters with unbilled time (${money(R2B.value)} in all). Reports has the full list.</p>` : ""}
+    <p style="margin:10px 0 0"><button id="readygo" disabled>Draft the bills</button></p>` : `<p class="muted">No unbilled time on your matters.</p>`}</div>` : ""}
   ${(() => { const d = a.bills.filter((i) => i.status === "draft"); return d.length ? `<div class="card"><h3>Draft bills</h3><p class="muted small" style="margin-top:-4px">${a.bills_need_approval ? "Waiting for a manager to check and issue them." : "Not issued yet."}</p><table>${d.map((i) => `<tr class="click" data-href="#/matter/${i.matter_id}/accounts"><td>${esc(i.client)} <span class="muted">${esc(i.ref)}</span></td><td class="muted">by ${esc(i.created_by || "")}</td><td class="num">${money(i.net_pence + i.vat_pence + i.disb_pence)}</td></tr>`).join("")}</table></div>` : ""; })()}
   ${admin ? `<details class="card"><summary><b>Add a bank account</b></summary><form id="bf" class="row" style="margin-top:10px" data-nomic>
     <div><label>Name</label><input name="name" required placeholder="e.g. Barclays client account"></div><div><label>Type</label><select name="kind"><option value="client">Client account</option><option value="office">Office account</option></select></div>
@@ -2702,11 +2829,16 @@ async function viewAccounts() {
     ${a.reconciliations.map((r) => `<tr><td>${esc(r.bank)}</td><td>${ukDate(r.statement_date)}</td><td class="num">${money(r.statement_pence)}</td><td class="num">${money(r.cashbook_pence)}</td><td class="num">${r.ledgers_pence === null ? "n/a" : money(r.ledgers_pence)}</td>
       <td class="${r.difference_pence ? "owed" : "paid"}">${r.difference_pence ? "Doesn't balance" : "Balances"}${r.explanation ? `<div class="muted">${esc(r.explanation)}</div>` : ""}</td>
       <td>${r.signed_off_by ? esc(r.signed_off_by) : admin ? `<button class="secondary" data-call="signOff" data-a1="${r.id}">Sign off</button>` : "Waiting"}</td></tr>`).join("")}</table></div>
-  <div class="card"><h3>Client money held, by client</h3><table><tr><th>Client</th><th>Matter</th><th class="num">Held</th></tr>
-    ${a.ledgers.map((l) => `<tr class="click" data-href="#/matter/${l.id}/accounts"><td>${esc(l.name)}</td><td>${esc(l.ref)} ${esc(l.title)}</td><td class="num ${l.balance < 0 ? "owed" : ""}">${money(l.balance)}${l.balance < 0 ? " OVERDRAWN" : ""}</td></tr>`).join("")}
+  <div class="card"><div class="cardhead"><h3>Client money held, by client</h3>${a.ledgers.length > 100 ? `<input id="ledq" type="search" placeholder="Find a client or ref" autocomplete="off" style="max-width:320px">` : ""}</div>
+    ${a.ledgers.length > 100 && !ACC_ALL_LEDGERS ? `<p class="muted small" style="margin-top:0">Showing the 100 largest of ${a.ledgers.length}. <button class="link" id="allled">Show all ${a.ledgers.length}</button></p>` : ""}
+    <table id="ledtbl"><tr><th>Client</th><th>Matter</th><th class="num">Held</th></tr>
+    ${(a.ledgers.length > 100 && !ACC_ALL_LEDGERS ? [...a.ledgers].sort((x, y) => Math.abs(y.balance) - Math.abs(x.balance)).slice(0, 100) : a.ledgers).map((l) => `<tr data-q="${esc((l.name + " " + l.ref + " " + l.title).toLowerCase())}" class="click" data-href="#/matter/${l.id}/accounts"><td>${esc(l.name)}</td><td>${esc(l.ref)} ${esc(l.title)}</td><td class="num ${l.balance < 0 ? "owed" : ""}">${money(l.balance)}${l.balance < 0 ? " OVERDRAWN" : ""}</td></tr>`).join("")}
     <tr><td colspan="2"><b>Total</b></td><td class="num"><b>${money(a.ledgers.reduce((x, l) => x + l.balance, 0))}</b></td></tr></table></div>
-  <div class="card"><h3>All bills and credit notes</h3><table><tr><th>Number</th><th>Date</th><th>Client</th><th>Status</th><th class="num">Total</th><th class="num">Unpaid</th></tr>
-    ${a.bills.filter((i) => i.status === "issued").map((i) => { const [st, cls] = billState(i); return `<tr><td>${i.document_id ? `<a href="#/doc/${i.document_id}">${esc(i.number)}</a>` : esc(i.number)}</td><td>${ukDate(i.issue_date)}</td><td>${esc(i.client)} <span class="muted">${esc(i.ref)}</span></td><td><span class="pill ${cls}">${st}</span></td><td class="num">${money(i.net_pence + i.vat_pence + i.disb_pence)}</td><td class="num ${i.unpaid > 0 ? "owed" : ""}">${i.kind === "credit" ? "" : i.unpaid > 0 ? money(i.unpaid) : "Paid"}</td></tr>`; }).join("")}</table></div>
+  ${(() => { const shown = a.bills.filter((i) => i.status === "issued").length, all = a.bills_count || shown; return `<div class="card"><div class="cardhead"><h3>${shown < all ? "Bills and credit notes" : "All bills and credit notes"}</h3>
+    <input id="billq" type="search" placeholder="Find a bill: number, client or ref" autocomplete="off" style="max-width:320px"></div>
+    ${shown < all ? `<p class="muted small" style="margin-top:0">Showing everything unpaid and the latest 100 of ${all} bills. <button class="link" id="allbills">Show all ${all}</button></p>` : ""}
+    <table id="billtbl"><tr><th>Number</th><th>Date</th><th>Client</th><th>Status</th><th class="num">Total</th><th class="num">Unpaid</th></tr>`; })()}
+    ${a.bills.filter((i) => i.status === "issued").map((i) => { const [st, cls] = billState(i); return `<tr data-q="${esc((i.number + " " + i.client + " " + i.ref).toLowerCase())}"><td>${i.document_id ? `<a href="#/doc/${i.document_id}">${esc(i.number)}</a>` : esc(i.number)}</td><td>${ukDate(i.issue_date)}</td><td>${esc(i.client)} <span class="muted">${esc(i.ref)}</span></td><td><span class="pill ${cls}">${st}</span></td><td class="num">${money(i.net_pence + i.vat_pence + i.disb_pence)}</td><td class="num ${i.unpaid > 0 ? "owed" : ""}">${i.kind === "credit" ? "" : i.unpaid > 0 ? money(i.unpaid) : "Paid"}</td></tr>`; }).join("")}</table></div>
   ${a.banks.map((b) => `<details class="card"><summary><b>Cash book: ${esc(b.name)}</b></summary><table><tr><th>Date</th><th>Client</th><th>Details</th><th class="num">Amount</th></tr>
     ${b.transactions.map((t) => `<tr><td>${ukDate(t.tx_date)}</td><td>${esc(t.client || "")} <span class="muted">${esc(t.ref || "")}</span></td><td>${esc(t.description)}</td><td class="num">${money(t.amount_pence)}</td></tr>`).join("")}</table></details>`).join("")}
   ${admin ? `<div class="card" id="xerocard"></div><p><a class="btn secondary" href="/api/accounts/export">Download cash book for the accountant (CSV)</a></p>` : ""}`;
@@ -2719,6 +2851,21 @@ async function viewAccounts() {
     } catch (e) { toast(e.message, true); } inp.value = "";
   }));
   app.querySelectorAll("[data-lines]").forEach((x) => (x.onclick = () => statementLines(+x.dataset.lines)));
+  if ($("#allbills")) $("#allbills").onclick = () => { ACC_ALL_BILLS = true; viewAccounts(); };
+  if ($("#readymine")) $("#readymine").onchange = (e) => { READY_MINE = e.target.checked; viewAccounts(); };
+  app.querySelectorAll("[data-ready]").forEach((x) => (x.onchange = () => { const n = app.querySelectorAll("[data-ready]:checked").length;
+    $("#readygo").disabled = !n; $("#readygo").textContent = n ? `Draft ${n} bill${n === 1 ? "" : "s"}` : "Draft the bills"; }));
+  if ($("#readygo")) $("#readygo").onclick = async (e) => { const ids = [...app.querySelectorAll("[data-ready]:checked")].map((x) => +x.dataset.ready);
+    e.target.disabled = true; e.target.textContent = "Drafting…"; let n = 0;
+    for (const id of ids) { try { await api(`/api/matters/${id}/invoices`, { method: "POST", body: { include_time: true, vat: true, draft: true } }); n++; } catch (err) { toast(err.message, true); } }
+    toast(`${n} draft bill${n === 1 ? "" : "s"} made. Check each one under Draft bills, then issue it.`); viewAccounts(); };
+  if ($("#allled")) $("#allled").onclick = () => { ACC_ALL_LEDGERS = true; viewAccounts(); };
+  if ($("#ledq")) $("#ledq").oninput = (e) => { const q = e.target.value.trim().toLowerCase();
+    if (q && !ACC_ALL_LEDGERS) { ACC_ALL_LEDGERS = true; viewAccounts().then(() => { const i = $("#ledq"); if (i) { i.value = q; i.focus(); i.dispatchEvent(new Event("input")); } }); return; }
+    app.querySelectorAll("#ledtbl tr[data-q]").forEach((r) => (r.hidden = !!q && !r.dataset.q.includes(q))); };
+  if ($("#billq")) $("#billq").oninput = (e) => { const q = e.target.value.trim().toLowerCase();
+    if (q && !ACC_ALL_BILLS && $("#allbills")) { ACC_ALL_BILLS = true; viewAccounts().then(() => { const i = $("#billq"); if (i) { i.value = q; i.focus(); i.dispatchEvent(new Event("input")); } }); return; }
+    app.querySelectorAll("#billtbl tr[data-q]").forEach((r) => (r.hidden = !!q && !r.dataset.q.includes(q))); };
   const xq = new URLSearchParams(location.hash.split("?")[1] || "").get("xero");
   if (xq) toast(xq === "connected" ? "Xero connected. Now match the accounts." : xq === "cancelled" ? "Xero wasn't connected" : xq, xq !== "connected");
   if ($("#bf")) $("#bf").onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(e.target)); v.opening = +v.opening || 0; await api("/api/accounts/banks", { method: "POST", body: v }); viewAccounts(); };
@@ -3358,7 +3505,7 @@ async function viewStaff(sec) {
         <button>Add</button></form></div>`,
     templates: `<div class="set-card"><p style="margin-top:0">Make a letter in Word as usual, and type fields in double curly brackets where the client's details go, e.g. <b>{{client_name}}</b>. Save it as a .docx and add it here. <a href="/api/templates/sample">Download an example</a>.</p>
         <details><summary>All the fields you can use</summary><table>${Object.entries(fields).map(([k, v]) => `<tr><td><code>{{${k}}}</code></td><td>${esc(v)}</td></tr>`).join("")}</table></details></div>
-      ${tpls.length ? `<div class="set-card flush"><table><tr><th>Template</th><th>Added by</th><th></th></tr>${tpls.map((t) => `<tr><td><b>${esc(t.name)}</b></td><td class="muted">${esc(t.uploaded_by)}</td><td class="right"><button class="link" data-call="delTpl" data-a1="${t.id}">Remove</button></td></tr>`).join("")}</table></div>` : ""}
+      ${tpls.length ? `<div class="set-card flush"><table><tr><th>Template</th><th>For</th><th>Added by</th><th></th></tr>${tpls.map((t) => `<tr><td><b>${esc(t.name)}</b></td><td class="muted">${t.area === "immigration" ? "Immigration and asylum" : t.area === "family" ? "Family" : "Any matter"}</td><td class="muted">${esc(t.uploaded_by)}</td><td class="right"><a href="/api/templates/${t.id}/file" download>Download to change</a> · <button class="link" data-call="delTpl" data-a1="${t.id}">Remove</button></td></tr>`).join("")}</table></div>` : ""}
       <div class="set-card"><h3>Add a template</h3><form id="tplf" class="row"><div><label>Template name</label><input name="name" required placeholder="e.g. Client care letter"></div><div><label>Word file (.docx)</label><input name="file" type="file" accept=".docx" required></div><div style="flex:0"><button>Add template</button></div></form></div>`,
     technical: `<p class="set-sub" style="margin-top:-6px">For whoever looks after Vellum's set-up. Day-to-day work never needs this page.</p><form id="ff" data-nomic>
       <div class="set-card"><h3>Signing in</h3><p class="set-sub">Everyone signs in with a password and a 6-digit code from their phone, and must sign in again at least every 12 hours.</p>
@@ -4340,9 +4487,11 @@ async function setupCard(box) {
 
 async function viewToday() {
   const t0 = today();
+  const tsLoad = api("/api/timesheet?day=" + t0).catch(() => ({ suggestions: [] }));
   const [pr, d, todo, cc, enq, al, jobs] = await Promise.all([api("/api/today"), api("/api/dashboard"), api("/api/todo"),
     api("/api/clientcare/due").catch(() => ({ updates: [], chasers: [] })), api("/api/enquiries?status=open").catch(() => ({ items: [] })), api("/api/alerts").catch(() => ({ items: [], unread: 0 })),
     api("/api/agent-jobs/mine").catch(() => [])]);
+  const ts = await tsLoad;
   TODAY.at = Date.now();
   const h = new Date().getHours();
   const enqDue = enq.items.filter((e) => e.follow_up && e.follow_up <= t0 && (!e.assigned_to || e.assigned_to === ME.name));
@@ -4357,7 +4506,7 @@ async function viewToday() {
     <form class="askbar" id="askbar" data-nomic><span class="ask-mark">${ICON.spark}</span><input id="askbarq" autocomplete="off" placeholder="Ask Vellum about a client or matter, or say what to do">
       <button type="button" class="icon" id="askbarmic" title="Say it" aria-label="Say it">${ICON.mic}</button><button class="ask-send" aria-label="Ask">${ICON.send}</button></form>
     ${d.reconciliation_due && d.reconciliation_due.length ? `<div class="warnbox tdwarn"><b>Client account reconciliation is due.</b> The accounts rules need one at least every 5 weeks. <a href="#/accounts">Do it now</a></div>` : ""}
-    <div class="td-tabs"><button data-tt="priorities" class="${TODAY.tab === "priorities" ? "on" : ""}">Priorities</button><button data-tt="tasks" class="${TODAY.tab === "tasks" ? "on" : ""}">Your to-dos (${mineOpen})</button></div>
+    <div class="td-tabs"><button data-tt="priorities" class="${TODAY.tab === "priorities" ? "on" : ""}">Priorities</button><button data-tt="tasks" class="${TODAY.tab === "tasks" ? "on" : ""}">Your to-dos${mineOpen ? ` (${mineOpen})` : ""}</button></div>
     <div class="td2">
       <div class="td-main" id="tdmain"></div>
       <aside class="td-side">
@@ -4365,6 +4514,9 @@ async function viewToday() {
           <div id="tdside" class="alert-list"></div></section>
         ${jobs.length ? `<section class="tdcard"><header><h2>Jobs Vellum is doing for you</h2></header>
           ${jobs.map((j) => `<a class="loop-row" href="#/agent/${j.id}"><div class="grow"><div>${esc(j.title)}</div><div class="muted">${esc(j.ref)} · ${esc(j.client)}</div></div>${jobPill(j.status)}</a>`).join("")}</section>` : ""}
+        ${ts.suggestions.length ? `<section class="tdcard" id="tdtime"><header><h2>Time not recorded yet</h2><span class="muted small">${(() => { const n = ts.suggestions.reduce((a, x) => a + x.minutes, 0); return n < 60 ? `${n} min` : `${Math.floor(n / 60)}h ${String(n % 60).padStart(2, "0")}m`; })()}</span></header>
+          ${ts.suggestions.slice(0, 5).map((x) => `<div class="loop-row"><a href="#/matter/${x.matter_id}/work" class="grow"><div>${esc(x.client || x.ref || "")}</div><div class="muted">${esc(x.description)}</div></a><span class="small">${x.minutes} min</span></div>`).join("")}
+          <div class="row" style="gap:8px;margin-top:8px"><button class="small" id="tdtsave">Save ${ts.suggestions.length === 1 ? "it" : `all ${ts.suggestions.length}`}</button><a class="btn secondary small" href="#/time">Check first</a></div></section>` : ""}
         <section class="tdcard"><header><h2>Keep clients in the loop</h2>${loop.length > 6 ? `<span class="muted small">${loop.length} matters</span>` : ""}</header>
           ${loop.length ? loop.slice(0, 6).map((x) => `<div class="loop-row"><a href="#/matter/${x.id}" class="grow"><div>${esc(x.client)}</div>
               <div class="muted">${x.kind === "chase" ? `Still waiting for ${x.items} document${x.items === 1 ? "" : "s"} · asked ${daysAgo(x.days)}` : `No news for ${x.days} days${x.stage ? " · " + esc(x.stage) : ""}`}</div></a>
@@ -4377,6 +4529,9 @@ async function viewToday() {
             + (d.unpaid.length > 6 ? `<a class="muted small" href="${ME.role === "admin" ? "#/reports" : "#/matters"}" style="display:block;margin:8px 0 0">and ${d.unpaid.length - 6} more</a>` : "") : `<p class="empty-note">Everyone has paid.</p>`}</section>
       </aside></div></div>`;
   if ($("#setupcard")) setupCard($("#setupcard"));
+  if ($("#tdtsave")) $("#tdtsave").onclick = async (e) => { e.target.disabled = true; let n = 0;
+    for (const x of ts.suggestions) { try { await api(`/api/matters/${x.matter_id}/time`, { method: "POST", body: { minutes: x.minutes, description: x.description, entry_date: t0 } }); n++; } catch (err) { toast(err.message, true); } }
+    toast(`Saved ${n} time entr${n === 1 ? "y" : "ies"}`); $("#tdtime").remove(); };
   // Ask Vellum
   const af = $("#askbar");
   af.onsubmit = (e) => { e.preventDefault(); const t = $("#askbarq").value.trim(); if (!t) return openAsk(); $("#askbarq").value = ""; openAsk({ text: t, fresh: true }); };

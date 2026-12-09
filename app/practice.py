@@ -140,6 +140,16 @@ FIELDS = {
     "next_date": "Next key date", "today": "Today's date", "firm_name": "Firm name",
     "recipient_name": "Who the letter is to", "recipient_organisation": "Their organisation",
     "recipient_address": "Their address", "recipient_email": "Their email", "recipient_reference": "Their reference",
+    "dear": "Greeting (Dear Amina / Dear Sir or Madam)",
+    "client_phone": "Client's phone", "client_passport": "Client's passport number", "client_language": "Client's language",
+    "matter_type": "Type of matter", "opened": "Date the matter was opened", "fee_estimate": "Fee estimate given",
+    "person_acting": "Person dealing with the matter", "person_acting_title": "Their job title",
+    "person_responsible": "Person responsible (supervising)", "other_side": "Other side",
+    "other_side_solicitor": "Other side's solicitor", "documents_needed": "Documents still needed from the client (a list)",
+    "client_money_held": "Client money we hold", "amount_owed": "Amount the client owes us",
+    "firm_address": "Firm's address", "firm_phone": "Firm's phone", "firm_email": "Firm's email",
+    "firm_sra": "Firm's SRA number", "retention_years": "Years we keep closed files",
+    "yours": "Sign-off (Yours sincerely / Yours faithfully)", "firm_regulated": "Line saying who regulates the firm",
 }
 
 
@@ -164,6 +174,59 @@ def merge_values(matter: dict, client: dict, recipient: dict | None = None) -> d
         "recipient_address": (recipient or {}).get("address") or client.get("address") or "",
         "recipient_email": (recipient or {}).get("email") or client.get("email") or "",
         "recipient_reference": (recipient or {}).get("matter_reference") or (recipient or {}).get("reference") or "",
+        **_more_values(matter, client, recipient),
+    }
+
+
+def _more_values(matter: dict, client: dict, recipient: dict | None) -> dict:
+    """The rest of the letter fields: people on the matter, money, what the client still has to send, the firm."""
+    from . import accounts, clientcare
+    mid = matter.get("id")
+    cards = db.rows("""SELECT mc.role, mc.reference AS matter_reference, c.* FROM matter_cards mc JOIN cards c ON c.id=mc.card_id
+                       WHERE mc.matter_id=? ORDER BY mc.id""", mid) if mid else []
+    def card(*roles):
+        return next((c for c in cards if (c["role"] or "").lower() in roles), None)
+    other = card("other side")
+    their_sol = card("other side's solicitor", "other side solicitor", "their solicitor")
+    acting = matter.get("person_acting") or matter.get("person_responsible") or matter.get("fee_earner") or ""
+    title = db.one("SELECT job_title FROM users WHERE name=?", acting) if acting else None
+    if recipient:
+        org = recipient.get("kind") == "organisation" or (recipient.get("organisation") and not recipient.get("name"))
+        dear = "Dear Sir or Madam" if org or recipient.get("organisation") else f"Dear {recipient.get('name')}"
+    else:
+        dear = f"Dear {(client.get('name') or '').split(' ')[0]}".rstrip()
+    try:
+        needs = [n["item"] for n in clientcare.needs(mid, open_only=True)] if mid else []
+    except Exception:
+        needs = []
+    if not needs and mid:
+        try:
+            needs = clientcare.usual_needs(matter)
+        except Exception:
+            needs = []
+    summary = accounts.matter_summary(mid) if mid else {"client_money": 0, "owed": 0}
+    def opened(s):
+        try:
+            return ukdate(date.fromisoformat((s or "")[:10])) if s else ""
+        except ValueError:
+            return ""
+    return {
+        "dear": dear, "client_phone": client.get("phone") or "", "client_passport": client.get("passport_no") or "",
+        "client_language": client.get("language") or "", "matter_type": matter.get("matter_type") or matter.get("title") or "",
+        "opened": opened(matter.get("created_at")),
+        "fee_estimate": money(matter["fee_estimate_pence"]) if matter.get("fee_estimate_pence") else "",
+        "person_acting": acting, "person_acting_title": (title or {}).get("job_title") or "",
+        "person_responsible": matter.get("person_responsible") or matter.get("fee_earner") or "",
+        "other_side": (other or {}).get("name") or "",
+        "other_side_solicitor": " of ".join(x for x in ((their_sol or {}).get("name"), (their_sol or {}).get("organisation")) if x),
+        "documents_needed": "\n".join("- " + n for n in needs),
+        "client_money_held": money(summary["client_money"]), "amount_owed": money(max(0, summary["owed"])),
+        "firm_address": db.setting("firm_address", ""), "firm_phone": db.setting("firm_phone", ""),
+        "firm_email": db.setting("firm_email", ""), "firm_sra": db.setting("firm_sra", ""),
+        "retention_years": db.setting("retention_years", "6") or "6",
+        "yours": "Yours faithfully" if dear == "Dear Sir or Madam" else "Yours sincerely",
+        "firm_regulated": (f"Authorised and regulated by the Solicitors Regulation Authority, SRA number {db.setting('firm_sra', '')}"
+                           if db.setting("firm_sra", "") else ""),
     }
 
 
@@ -177,6 +240,19 @@ def _fill_paragraph(p, values):
     new = PLACEHOLDER.sub(lambda m: values.get(m.group(1).lower(), m.group(0)), text)
     if new == text or not p.runs:
         return
+    known = [m.group(1).lower() for m in PLACEHOLDER.finditer(text)]
+    if all(k in values and not values[k] for k in known):
+        # every field on this line is empty: a line that was only those fields (or "Your ref: {{...}}") goes
+        bare = PLACEHOLDER.sub("", text).strip(" ·,-:\t")
+        if len(bare) <= 20 and (not bare or text.strip().endswith("}}")):
+            el = p._element
+            parent = el.getparent()
+            # a header, footer or table cell must keep at least one paragraph: empty it instead
+            if parent is not None and len(parent.findall(el.tag)) > 1:
+                parent.remove(el)
+                return
+            new = ""
+    new = re.sub(r"( · )+$|^( · )+", "", new.strip()) if " · " in new else new
     # keep the first run's formatting; Word often splits {{ }} across runs
     p.runs[0].text = new
     for r in p.runs[1:]:
@@ -254,9 +330,8 @@ MATTER_TYPES = {
             ("Separation agreement", ""), ("Cohabitation dispute", "County Court"), ("Other family", "Family Court"),
         ]},
     "other": {
-        "label": "Other", "hint": "Wills, probate, employment, civil",
-        "types": [("Wills", ""), ("Probate", ""), ("Employment", "Employment Tribunal"),
-                  ("Civil dispute", "County Court"), ("General advice", ""), ("Other", "")],
+        "label": "Other", "hint": "General advice and anything else",
+        "types": [("General advice", ""), ("Other", "")],
     },
 }
 FUNDING = ("Private: hourly rate", "Private: fixed fee", "Pro bono")

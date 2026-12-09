@@ -162,7 +162,8 @@ transactions(matter_id, bank_account_id); transactions(invoice_id); transactions
 transactions(reverses_id); documents(matter_id, deleted_at); tasks(matter_id); tasks(assigned_to, done);
 audit(matter_id, at); audit(at); audit(action, at); time_entries(matter_id); invoices(matter_id); notes(matter_id);
 matters(client_id); matters(status, next_date); document_versions(document_id); portal_docs(matter_id);
-client_needs(matter_id); signature_requests(matter_id); cal_events(user_id, start_utc); ledger(matter_id)
+client_needs(matter_id); signature_requests(matter_id); cal_events(user_id, start_utc); ledger(matter_id);
+time_entries(entry_date, user_name, minutes); time_entries(invoice_id); invoices(issue_date)
 """
 
 

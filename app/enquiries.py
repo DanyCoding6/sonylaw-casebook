@@ -41,13 +41,6 @@ USUAL_SERVICES = [
     ("family", "Financial remedy", "Financial settlement on divorce",
      "Financial disclosure, negotiation, and drafting a consent order for the court.",
      "Contested hearings, valuations and pension reports.", "Usually 4 to 12 months.", "Court fee | \nValuation fees (if needed) | "),
-    ("other", "Wills", "Single will", "Taking your instructions, drafting the will, a meeting to sign it, and storing the original.",
-     "Trusts and complex tax planning.", "Usually 2 to 4 weeks.", ""),
-    ("other", "Probate", "Obtaining the grant of probate", "Applying for the grant of probate where the estate is straightforward and no inheritance tax is due.",
-     "Collecting and distributing the estate, disputes, and inheritance tax returns.", "Usually 2 to 4 months, depending on the Probate Service.",
-     "Probate application fee | \nCopies of the grant | "),
-    ("other", "Employment", "Settlement agreement advice", "Advising you on the terms and effect of a settlement agreement and signing the adviser's certificate.",
-     "Negotiating better terms (charged separately unless agreed).", "Usually 2 to 5 working days.", ""),
 ]
 
 

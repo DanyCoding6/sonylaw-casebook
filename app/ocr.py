@@ -34,17 +34,16 @@ def needs_ocr(pdf: bytes) -> bool:
 
 
 def make_searchable(pdf: bytes) -> bytes:
-    import pypdfium2
     import pytesseract
+    from . import pdftools
     pytesseract.pytesseract.tesseract_cmd = tesseract_cmd()
     reader = PdfReader(io.BytesIO(pdf))
-    doc = pypdfium2.PdfDocument(pdf)
     out = PdfWriter()
     for i, page in enumerate(reader.pages):
         if len((page.extract_text() or "").strip()) >= 25:
             out.add_page(page)        # already has text: keep as is
             continue
-        img = doc[i].render(scale=200 / 72).to_pil()
+        img = pdftools.render(pdf, i, scale=200 / 72)
         ocr_pdf = pytesseract.image_to_pdf_or_hocr(img, extension="pdf", config="--dpi 200")
         new = PdfReader(io.BytesIO(ocr_pdf)).pages[0]
         # keep the original page size

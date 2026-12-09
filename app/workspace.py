@@ -268,24 +268,37 @@ def suggest_time(user, day: str):
 
 # ---------- reports ----------
 
-def reports(user_rate, start: str | None = None, end: str | None = None):
-    """The firm's figures for a period (default: this year so far). Unbilled time and money held are as at today."""
+# Unbilled time, valued and added up by the database: each entry at its own rate (else the person's, else the
+# firm's), rounded to the penny one entry at a time (halves to even, as Python's round()), as main.user_rate does.
+WIP_SQL = """WITH w AS (SELECT t.matter_id, t.user_name, t.minutes, t.entry_date, t.minutes * COALESCE(NULLIF(t.rate_pence, 0),
+                 (SELECT NULLIF(hourly_rate_pence, 0) FROM users WHERE name=t.user_name), ?) AS mr
+                 FROM time_entries t WHERE t.invoice_id IS NULL)
+             SELECT {cols}, SUM(minutes) AS minutes, MIN(entry_date) AS since,
+                 SUM(CASE WHEN mr % 60 = 30 THEN mr / 60 + (mr / 60) % 2 ELSE (mr * 2 + 60) / 120 END) AS value
+             FROM w GROUP BY {group}"""
+
+
+def firm_rate() -> int:
+    return round(float(db.setting("hourly_rate", "0") or 0) * 100)
+
+
+def wip_by_matter(rate: int | None = None) -> list[dict]:
+    """Each matter's unbilled time: minutes, value, and the date of the oldest entry."""
+    return db.rows("SELECT g.*, m.ref, m.title, m.status, COALESCE(m.person_acting, m.fee_earner) AS person, c.name AS client FROM (" +
+                   WIP_SQL.format(cols="w.matter_id", group="w.matter_id") +
+                   ") g JOIN matters m ON m.id=g.matter_id JOIN clients c ON c.id=m.client_id",
+                   firm_rate() if rate is None else rate)
+
+
+def reports(user_rate=None, start: str | None = None, end: str | None = None):
+    """The firm's figures for a period (default: this year so far). Unbilled time and money held are as at today.
+    (Rates are the same rule as main.user_rate, worked out in the database.)"""
     today = datetime.date.today()
     start = start or today.replace(month=1, day=1).isoformat()
     end = end or today.isoformat()
-    wip = db.rows("""SELECT t.matter_id, t.user_name, t.minutes, t.rate_pence, m.ref, m.title, c.name AS client
-                     FROM time_entries t JOIN matters m ON m.id=t.matter_id JOIN clients c ON c.id=m.client_id
-                     WHERE t.invoice_id IS NULL""")
-    by_matter, by_person = {}, {}
-    for t in wip:
-        v = round(t["minutes"] / 60 * (t["rate_pence"] or user_rate(t["user_name"])))
-        bm = by_matter.setdefault(t["matter_id"], {"matter_id": t["matter_id"], "ref": t["ref"], "client": t["client"],
-                                                   "title": t["title"], "minutes": 0, "value": 0})
-        bm["minutes"] += t["minutes"]
-        bm["value"] += v
-        bp = by_person.setdefault(t["user_name"] or "?", {"name": t["user_name"] or "?", "minutes": 0, "value": 0})
-        bp["minutes"] += t["minutes"]
-        bp["value"] += v
+    rate = firm_rate()
+    wip_matters = wip_by_matter(rate)
+    wip_people = db.rows(WIP_SQL.format(cols="COALESCE(w.user_name, '?') AS name", group="COALESCE(w.user_name, '?')"), rate)
     bills = db.rows("""SELECT i.id, i.number, i.issue_date, i.kind, i.credit_of, i.net_pence, i.vat_pence, i.disb_pence, i.sent_at,
                        i.created_by, i.matter_id, m.ref, c.name AS client, o.number AS credit_of_number
                        FROM invoices i JOIN matters m ON m.id=i.matter_id JOIN clients c ON c.id=m.client_id
@@ -293,8 +306,8 @@ def reports(user_rate, start: str | None = None, end: str | None = None):
                        WHERE i.status='issued' AND i.issue_date BETWEEN ? AND ? ORDER BY i.issue_date, i.number""", start, end)
     return {
         "start": start, "end": end,
-        "wip_matters": sorted(by_matter.values(), key=lambda r: -r["value"]),
-        "wip_people": sorted(by_person.values(), key=lambda r: -r["value"]),
+        "wip_matters": sorted(wip_matters, key=lambda r: -r["value"]),
+        "wip_people": sorted(wip_people, key=lambda r: -r["value"]),
         "bills": bills,
         "billed_people": db.rows("""SELECT COALESCE(created_by,'?') AS name, SUM(net_pence) AS billed FROM invoices
                  WHERE status='issued' AND issue_date BETWEEN ? AND ? GROUP BY created_by ORDER BY billed DESC""", start, end),
@@ -317,4 +330,42 @@ def reports(user_rate, start: str | None = None, end: str | None = None):
         "referrers": db.rows("""SELECT COALESCE(NULLIF(referrer,''),'Not recorded') AS referrer, COUNT(*) AS n FROM matters
                  WHERE substr(created_at,1,10) BETWEEN ? AND ? GROUP BY 1 ORDER BY n DESC""", start, end),
         "conflicts": db.rows("SELECT * FROM conflict_checks WHERE substr(checked_at,1,10) BETWEEN ? AND ? ORDER BY id DESC LIMIT 30", start, end),
+        "quiet": quiet_files(),
+        "over_estimate": over_estimate(rate),
     }
+
+
+QUIET_DAYS = 30
+
+
+def quiet_files(days: int = QUIET_DAYS) -> list[dict]:
+    """Open matters nobody has worked on for a while (looking at a document doesn't count), oldest first."""
+    cutoff = (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
+    rows = db.rows("""SELECT m.id AS matter_id, m.ref, m.title, c.name AS client, COALESCE(m.person_acting, m.fee_earner) AS person,
+                          m.next_date, m.created_at,
+                          (SELECT MAX(a.at) FROM audit a WHERE a.matter_id=m.id
+                             AND a.action NOT IN ('document_viewed', 'sensitive_document_viewed', 'matter_opened')) AS last_work
+                      FROM matters m JOIN clients c ON c.id=m.client_id WHERE m.status='Open'""")
+    out = []
+    for r in rows:
+        last = (r["last_work"] or r["created_at"] or "")[:10]
+        if last and last < cutoff:
+            r["last_work"] = last
+            r["days"] = (datetime.date.today() - datetime.date.fromisoformat(last)).days
+            out.append(r)
+    return sorted(out, key=lambda r: -r["days"])
+
+
+def over_estimate(rate: int, share: float = 0.8) -> list[dict]:
+    """Open matters where the time recorded is worth 80% or more of the fee estimate the client was given,
+    so the client can be told (and the estimate revised) before it is passed."""
+    rows = db.rows("""SELECT g.matter_id, g.value, m.ref, m.title, m.fee_estimate_pence AS estimate, c.name AS client,
+                          COALESCE(m.person_acting, m.fee_earner) AS person FROM (
+                        SELECT t.matter_id, SUM(CASE WHEN mr % 60 = 30 THEN mr / 60 + (mr / 60) % 2 ELSE (mr * 2 + 60) / 120 END) AS value
+                        FROM (SELECT matter_id, minutes * COALESCE(NULLIF(rate_pence, 0),
+                                (SELECT NULLIF(hourly_rate_pence, 0) FROM users WHERE name=te.user_name), ?) AS mr
+                              FROM time_entries te WHERE matter_id IN (SELECT id FROM matters WHERE status='Open' AND fee_estimate_pence > 0)) t
+                        GROUP BY t.matter_id) g
+                      JOIN matters m ON m.id=g.matter_id JOIN clients c ON c.id=m.client_id""", rate)
+    out = [dict(r, used=round(100 * r["value"] / r["estimate"])) for r in rows if r["estimate"] and r["value"] >= share * r["estimate"]]
+    return sorted(out, key=lambda r: -r["used"])

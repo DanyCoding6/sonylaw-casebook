@@ -332,16 +332,15 @@ for t in TOOLS:
 def _pdf_pages(data: bytes, max_pages=12, width=1400):
     """A scanned PDF as JPEG page images, for Claude to read."""
     import io
-    import pypdfium2
-    pdf = pypdfium2.PdfDocument(data)
+    from . import pdftools
+    total = pdftools.page_total(data)
     out = []
-    for i in range(min(len(pdf), max_pages)):
-        page = pdf[i]
-        img = page.render(scale=width / max(page.get_width(), 1)).to_pil().convert("RGB")
+    for i in range(min(total, max_pages)):
+        img = pdftools.render(data, i, width=width)
         buf = io.BytesIO()
         img.save(buf, "JPEG", quality=72)
         out.append(base64.b64encode(buf.getvalue()).decode())
-    return out, len(pdf)
+    return out, total
 
 
 def _blocks(out):
