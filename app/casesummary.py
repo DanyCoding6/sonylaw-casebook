@@ -52,16 +52,17 @@ PROSPECTS = ["strong", "arguable", "weak", "unclear"]
 ASK = ["client", "previous representatives", "Home Office", "tribunal or court", "other"]
 
 SCHEMA = {"type": "object", "additionalProperties": False,
-          "required": ["route", "summary", "history", "current_status", "key_dates", "options", "recommended",
+          "required": ["route", "points", "history", "current_status", "key_dates", "options", "recommended",
                        "worth_checking", "missing", "file_complete", "file_complete_note", "advice_date", "rule_changes", "route_detail", "type_check"],
           "properties": {
               "route": {"type": "string", "description": "One line: what kind of case this is and the stage it is at"},
-              "summary": {"type": "string", "description": "3 to 6 sentences"},
+              "points": {"type": "array", "items": {"type": "string"},
+                         "description": "The main points at a glance: 4 to 8 short bullets, each one line"},
               "history": {"type": "array", "items": {"type": "object", "additionalProperties": False,
                                                       "required": ["date", "event", "source"],
                                                       "properties": {"date": {"type": "string"}, "event": {"type": "string"},
                                                                      "source": {"type": "string"}}}},
-              "current_status": {"type": "string"},
+              "current_status": {"type": "string", "description": "One short sentence"},
               "key_dates": {"type": "array", "items": {"type": "object", "additionalProperties": False,
                             "required": ["date", "what", "kind", "how_worked_out", "source", "rule", "counted_from"],
                             "properties": {"date": {"type": "string", "description": "YYYY-MM-DD"},
@@ -103,7 +104,9 @@ document. Today is {today}.
 
 - route: what kind of case it is and where it stands, in one line (e.g. "Spouse visa: client has overstayed since
   3 May 2026, nothing pending", "Asylum appeal: First-tier Tribunal hearing listed").
-- summary: who the client is, what they want, the history in brief and where things stand now. 3 to 6 sentences.
+- points: the main points at a glance, for a solicitor who has 20 seconds. 4 to 8 bullets, each one line of under
+  20 words, in plain words, no padding and nothing said twice. Cover, where they apply: {points_word}
+  The detail behind each point goes in the sections below, not here.
 - history: {history_word}, oldest first: {history_items}. Name the document each comes from in source.
 - current_status: {status_word}
 - route_detail: {route_word}
@@ -123,8 +126,9 @@ document. Today is {today}.
   extension application; a partner or parent route under Appendix FM; private life; a human rights claim;
   an appeal, administrative review, judicial review or fresh claim; for family cases, negotiation, mediation or
   an application to court). For each: what it involves, which requirements look met on the file and which don't,
-  the deadline, prospects (strong / arguable / weak / unclear) and the risks and costs.
-- recommended: the option that looks best on the file and why, in two or three sentences. This is a draft view for
+  the deadline, prospects (strong / arguable / weak / unclear) and the risks and costs, each in a phrase or one
+  short sentence.
+- recommended: the option that looks best on the file and why, in one or two short sentences. This is a draft view for
   the solicitor, not advice to the client.
 - worth_checking: points a busy solicitor could miss. For example: a sponsor receiving PIP, DLA, Carer's Allowance,
   Attendance Allowance or another benefit listed in Appendix FM E-ECP.3.3 / E-LTRP.3.3 (then the minimum income
@@ -140,7 +144,7 @@ document. Today is {today}.
 - missing: what isn't on file but is needed for a full review, e.g. the Home Office decisions and the applications
   they decided, appeal determinations, grants of leave, passports, BRP or eVisa details, previous representatives'
   attendance notes and letters, court orders. Say who to ask for each.
-- file_complete: does this look like the whole file? Explain in file_complete_note in one or two sentences.
+- file_complete: does this look like the whole file? Explain in file_complete_note in one sentence.
 - advice_date and rule_changes: the advice must be for the rules that will apply when the next application or appeal
   is actually made. That is today unless the matter record gives a planned date, or the documents say when the client
   will apply (e.g. "I will submit in April"). Put that date in advice_date. If the Immigration Rules, fees, forms or
@@ -154,6 +158,8 @@ document. Today is {today}.
   the earlier evidence isn't on file, say so and whether to ask the client for it or for a new test. Put this in
   worth_checking or missing as fits.
 
+Keep every section short: phrases and short sentences, no padding, no repeating one section in another. Being brief
+must not mean leaving anything out: every point above still gets its place.
 Only state facts found in the material, naming the document. Where something is unclear, say so and add [CHECK].
 Rules Vellum can count exactly:
 {rules}"""
@@ -168,7 +174,13 @@ AREA_TEXT = {
         history_items=("each entry to the UK, visa or leave granted (type and dates), application made (type and date), "
                        "decision (date and outcome), appeal or review and its result, periods of overstaying, detention, "
                        "removal or deportation steps, and asylum or protection claims"),
-        status_word=("the client's immigration status today in one or two sentences (e.g. leave until a date; 3C leave "
+        points_word=("the route and stage (e.g. Appendix FM partner 5-year or 10-year route, months completed); status today "
+                     "and when leave ends; the next application and the earliest date it can go in; the nearest deadline; the "
+                     "option that looks best; the biggest risk or gap (e.g. the financial requirement: Category A or B, or a "
+                     "specified benefit so adequate maintenance applies instead; the English test level and whether earlier "
+                     "evidence can be reused; a newer document elsewhere on file); what key evidence is missing; a matter type "
+                     "that doesn't fit the file."),
+        status_word=("the client's immigration status today in one short sentence (e.g. leave until a date; 3C leave "
                      "while an application or appeal is pending; overstayer since a date; appeal rights exhausted)."),
         route_word=("the exact route and category the client is on, worked out from grant letters, earlier application forms "
                     "and cover letters, and the next application on it. Routes that sound alike have different rules, so name "
@@ -188,7 +200,10 @@ AREA_TEXT = {
         history_word="the history of the relationship and the case",
         history_items=("marriage or cohabitation, separation, births, court applications, hearings, orders, "
                        "undertakings, MIAMs and mediation, police or social services involvement"),
-        status_word="where the case stands today in one or two sentences (e.g. proceedings issued, next hearing, order in force).",
+        points_word=("the type of proceedings and the stage; what the client wants; the next hearing or step and its date; "
+                     "the nearest deadline (e.g. in directions); the option that looks best; the biggest risk (e.g. safeguarding, "
+                     "non-disclosure, delay); what key documents are missing; a matter type that doesn't fit the file."),
+        status_word="where the case stands today in one short sentence (e.g. proceedings issued, next hearing, order in force).",
         route_word=("the type of proceedings and the stage (e.g. child arrangements under the Children Act 1989 s.8, at the "
                     "FHDRA stage; financial remedy at First Appointment), the next step and what it requires, and what on the "
                     "file shows this in basis."),
@@ -766,7 +781,7 @@ def to_markdown(s: dict, m: dict, client_name: str) -> str:
     out = [f"# Case summary: {client_name}, {m['title']}", "",
            f"Ref {m['ref']}. Written by AI on {s['finished_at'][:10]} from {s['docs_count']} documents"
            + (f"; checked by {s['checked_by']} on {s['checked_at'][:10]}" if s.get("checked_by") else "; not yet checked by a solicitor") + ".",
-           "", f"**{d['route']}**", "", d["summary"], "",
+           "", f"**{d['route']}**", "", *([f"- {x}" for x in d["points"]] if d.get("points") else [d.get("summary") or ""]), "",
            *([f"**The matter type may be wrong:** {d['type_check']['note']}", ""] if d.get("type_check", {}).get("fits") == "no" else []),
            "## Position today", "", d["current_status"], "",
            *(["## Route", "", f"{d['route_detail']['route']}. {d['route_detail']['stage']}", "",

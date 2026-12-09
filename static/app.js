@@ -1840,19 +1840,20 @@ function caseSummaryHtml(m) {
     ${failed && !busy ? `<p class="small bad-text">The last update failed: ${esc(failed)}</p>` : ""}
     <p class="csum-route">${esc(d.route)}</p>
     ${d.type_check && d.type_check.fits === "no" ? `<div class="csum-mismatch"><b>Check the matter type.</b> This matter is set up as ${esc(m.matter_type || m.title)}, but ${esc(d.type_check.note)} <button class="link small" id="cstype">Change the matter type</button></div>` : ""}
-    <p class="csum-text">${ctext(d.summary)}</p>
+    ${csPoints(d)}
     <div class="csum-grid">
       <div><h4>Key dates</h4>${soon.length ? `<ul class="csd">${soon.slice(0, 5).map(dateRow).join("")}</ul>` : `<p class="muted small">No deadlines found.</p>`}
         ${soon.length > 5 ? `<p class="muted small">${soon.length - 5} more in the full summary.</p>` : ""}</div>
-      <div><h4>Position today</h4><p class="small">${ctext(d.current_status)}</p>
-        ${d.route_detail ? `<h4>Route</h4><p class="small"><b>${esc(d.route_detail.route)}.</b> ${esc(d.route_detail.stage)}</p>${d.route_detail.requirements.length ? `<ul class="small csreq">${d.route_detail.requirements.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>` : ""}<p class="muted small">From: ${esc(d.route_detail.basis)}</p>` : ""}
+      <div><h4>Best option on the file</h4><p class="small"><b>${esc(d.recommended.option)}</b>${rec ? ` <span class="pill ${PROSPECT[rec.prospects]}">${esc(rec.prospects)}</span>` : ""}<br>${ctext(d.recommended.why)}</p>
         <h4>Rules applied</h4><p class="small${d.rule_changes ? " csum-rules" : ""}">${d.advice_date && d.advice_date > today0 ? `For an application made on <b>${ukDate(d.advice_date)}</b>.` : "For an application made now."}${d.rule_changes ? " " + ctext(d.rule_changes) : ""}
-          <button class="link small" id="csapply">${m.apply_on ? "Change the application date" : "Applying later?"}</button></p>
-        <h4>Best option on the file</h4><p class="small"><b>${esc(d.recommended.option)}</b>${rec ? ` <span class="pill ${PROSPECT[rec.prospects]}">${esc(rec.prospects)}</span>` : ""}<br>${ctext(d.recommended.why)}</p></div>
+          <button class="link small" id="csapply">${m.apply_on ? "Change the application date" : "Applying later?"}</button></p></div>
     </div>
     ${d.missing.length ? `<p class="small csum-missline"><b>Missing for a full review:</b> ${esc(d.missing.slice(0, 3).map((x) => x.item).join("; "))}${d.missing.length > 3 ? ` and ${d.missing.length - 3} more` : ""}.
       ${d.missing.some((x) => x.ask === "client") ? `<button class="link small" data-askmiss="client">Email the client for these</button>` : ""}${d.missing.some((x) => x.ask === "previous representatives") ? ` <button class="link small" data-askmiss="previous representatives">Ask the previous firm for the file</button>` : ""}</p>` : ""}
-    <details class="csum-more"><summary>Full summary: ${esc(hist.toLowerCase())}, ${d.options.length} option${d.options.length === 1 ? "" : "s"}, ${d.missing.length} thing${d.missing.length === 1 ? "" : "s"} missing</summary>
+    <details class="csum-more"><summary>Full summary: position, route, ${esc(hist.toLowerCase())}, ${d.options.length} option${d.options.length === 1 ? "" : "s"}${d.worth_checking.length ? ", points worth checking" : ""}, ${d.missing.length} thing${d.missing.length === 1 ? "" : "s"} missing</summary>
+      ${d.points && d.summary ? `<p class="small">${ctext(d.summary)}</p>` : ""}
+      <h4>Position today</h4><p class="small">${ctext(d.current_status)}</p>
+      ${d.route_detail ? `<h4>Route</h4><p class="small"><b>${esc(d.route_detail.route)}.</b> ${esc(d.route_detail.stage)}</p>${d.route_detail.requirements.length ? `<ul class="small csreq">${d.route_detail.requirements.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>` : ""}<p class="muted small">From: ${esc(d.route_detail.basis)}</p>` : ""}
       ${dates.length > soon.length || soon.length > 5 ? `<h4>All dates</h4><ul class="csd">${dates.map(dateRow).join("")}</ul>` : ""}
       <h4>${hist}</h4>${d.history.length ? `<table class="cstable"><tbody>${d.history.map((h) => `<tr><td class="nowrap">${fuzzyDate(h.date)}</td><td>${ctext(h.event)}</td><td class="muted small">${esc(h.source)}</td></tr>`).join("")}</tbody></table>` : `<p class="muted small">Nothing found.</p>`}
       <h4>Options</h4>${d.options.map((o) => `<div class="csopt${o.title === d.recommended.option ? " best" : ""}"><div class="csopt-h"><b>${esc(o.title)}</b> <span class="pill ${PROSPECT[o.prospects]}">${esc(o.prospects)}</span>${o.title === d.recommended.option ? ` <span class="pill good">Best on the file</span>` : ""}${o.deadline ? ` <span class="muted small">By ${esc(o.deadline)}</span>` : ""}</div>
@@ -1863,6 +1864,11 @@ function caseSummaryHtml(m) {
       ${(d.not_fully_read || []).length ? `<p class="muted small">Some long documents were only partly read: ${esc(d.not_fully_read.join(", "))}.</p>` : ""}
       <p class="muted small">A draft for the solicitor: check it before relying on it. Key dates are already on the to-do list.</p>
     </details></section>`;
+}
+// the main points as short bullets; summaries written before the bullets have a paragraph instead
+function csPoints(d) {
+  return (d.points || []).length ? `<ul class="csum-points">${d.points.map((x) => `<li>${ctext(x)}</li>`).join("")}</ul>`
+    : d.summary ? `<p class="csum-text">${ctext(d.summary)}</p>` : "";
 }
 // the summary while it is being written: what Vellum is doing, and each part as soon as it is finished
 function csStage(v) {
@@ -1876,8 +1882,7 @@ function csLiveHtml(v) {
   const dates = (d.key_dates || []).filter((k) => k.date).sort((a, b) => a.date.localeCompare(b.date));
   const parts = [
     d.route ? `<p class="csum-route">${esc(d.route)}</p>` : "",
-    d.summary ? `<p class="csum-text">${ctext(d.summary)}</p>` : "",
-    d.current_status ? `<h4>Position today</h4><p class="small">${ctext(d.current_status)}</p>` : "",
+    csPoints(d),
     dates.length ? `<h4>Key dates so far</h4><ul class="csd">${dates.map((k) => `<li><span class="csd-date">${ukDate(k.date)}</span><span class="csd-what"><span class="pill">${KIND_LABEL[k.kind] || ""}</span> ${esc(k.what)}</span></li>`).join("")}</ul>` : "",
     (d.options || []).length ? `<h4>Options so far</h4><ul class="small">${d.options.map((o) => `<li>${esc(o.title)} <span class="pill ${PROSPECT[o.prospects] || ""}">${esc(o.prospects || "")}</span></li>`).join("")}</ul>` : ""].join("");
   return `<section class="csum${parts ? "" : " csum-empty"}" id="csum"><div class="csum-busy"><span class="spin"></span> ${esc(csStage(v))}${secs >= 5 ? ` <span class="muted small">(${took})</span>` : ""}. ${parts ? "The rest appears as it is written." : "Each part appears here as soon as it is written: carry on working."}</div>${parts}</section>`;
