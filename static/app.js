@@ -2,6 +2,7 @@
 // (nothing loads from outside the office server).
 const $ = (s, el = document) => el.querySelector(s);
 const app = $("#app");
+let FIRM = "";
 let ME = null;
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -16,22 +17,54 @@ function toast(msg, err = false) {
 }
 
 async function api(path, opts = {}) {
-  const o = { headers: {}, ...opts };
+  const { bg, ...rest } = opts;
+  const o = { headers: {}, ...rest };
+  if (bg) o.headers["X-Background"] = "1";     // a badge count checking in: not counted as someone using Vellum
   if (o.body && !(o.body instanceof FormData)) { o.headers["Content-Type"] = "application/json"; o.body = JSON.stringify(o.body); }
   const r = await fetch(path, o);
-  if (r.status === 401 && path !== "/api/login") { showLogin(); throw new Error("Please sign in"); }
+  if (r.status === 401 && path !== "/api/login") {
+    let m = ""; try { m = (await r.json()).detail || ""; } catch {}
+    showLogin(/signed out/i.test(m) ? m : ""); throw new Error("Please sign in");
+  }
   if (!r.ok) { let m = r.statusText; try { m = (await r.json()).detail || m; } catch {} throw new Error(typeof m === "string" ? m : JSON.stringify(m)); }
   const ct = r.headers.get("content-type") || "";
   return ct.includes("json") ? r.json() : r;
 }
 
+// Buttons and rows in generated markup name their action in data attributes, never in inline
+// script, so the page can refuse to run any script that isn't Vellum's own (see the server's CSP).
+const CALLABLE = new Set(["closeModal", "print", "closeComplaint", "delTask", "delTime", "delTpl", "destroyFile", "discharge",
+  "dismissTask", "reverseTx", "reviewById", "rmItem", "signOff", "xeroRetry"]);
+document.addEventListener("click", (e) => {
+  const c = e.target.closest("[data-call]");
+  if (c && CALLABLE.has(c.dataset.call) && typeof window[c.dataset.call] === "function") {
+    window[c.dataset.call](...["a1", "a2"].filter((k) => k in c.dataset).map((k) => c.dataset[k]));
+  }
+  const cp = e.target.closest("[data-copy], [data-copy-from]");
+  if (cp) {
+    const text = "copy" in cp.dataset ? cp.dataset.copy : (document.querySelector(cp.dataset.copyFrom) || {}).textContent || "";
+    navigator.clipboard.writeText(text).then(() => toast("Copied"), () => toast("Couldn't copy", true));
+  }
+  const sel = e.target.closest("[data-select]");
+  if (sel && sel.select) sel.select();
+  const go = e.target.closest("[data-go]");
+  if (go) location.hash = go.dataset.go;
+});
+document.addEventListener("change", (e) => {
+  const t = e.target.closest("[data-done-task]");
+  if (t) window.doneTask(t.dataset.doneTask, t.checked);
+});
+
 // ---------- login ----------
-async function showLogin() {
+async function showLogin(note = "") {
+  if (document.body.classList.contains("authed") || note) { try { closeModal(); closeAsk(); } catch {} }
   document.body.classList.remove("authed");
   if (location.hash.startsWith("#search=") || location.hash.startsWith("#/doc")) sessionStorage.setItem("afterLogin", location.hash);
   const st = await (await fetch("/api/setup-needed")).json();
   if (st.needed) return showSetup(st.code);
-  app.innerHTML = `<div class="card login"><div class="mark">C</div><h1>Sign in to Vellum</h1><p class="sub">Sony Law</p>
+  setFirm(st.firm);
+  app.innerHTML = `<div class="card login"><div class="mark">V</div><h1>Sign in to Vellum</h1><p class="sub">${esc(FIRM)}</p>
+    ${note ? `<div class="notebox small">${esc(note)}</div>` : ""}
     <form id="lf"><label>Username</label><input name="u" autocomplete="username" autofocus>
     <label>Password</label><input name="p" type="password" autocomplete="current-password">
     <div id="codebox" hidden><label>6-digit code from your phone</label><input name="code" inputmode="numeric" autocomplete="one-time-code"></div>
@@ -77,32 +110,57 @@ function show2fa(tok) {
   };
 }
 
+// Leaving a screen of client details open is a confidentiality risk, so after a spell without use
+// (Settings, default an hour) Vellum signs out and clears the screen. Never while a meeting is recording.
+let BOOTED = false, LAST_USE = Date.now();
+function watchIdle() {
+  ["pointerdown", "keydown", "wheel", "touchstart"].forEach((ev) => document.addEventListener(ev, () => (LAST_USE = Date.now()), { passive: true, capture: true }));
+  setInterval(async () => {
+    if (!document.body.classList.contains("authed") || REC || !ME) return;
+    const mins = ME.idle_minutes || 60;
+    if (Date.now() - LAST_USE < mins * 60000) return;
+    try { await fetch("/api/logout", { method: "POST" }); } catch {}
+    ME = null;
+    showLogin(`You were signed out because Vellum wasn't used for ${mins} minutes. Please sign in again.`);
+  }, 30000);
+}
+
 async function boot() {
   try { ME = await api("/api/me"); } catch { return; }
   document.body.classList.add("authed");
   $("#who").textContent = ME.name;
+  setFirm(ME.firm || "");
   $("#avatar").textContent = ME.name.split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase();
   $("#stafflink").hidden = ME.role !== "admin";
   $("#reportslink").hidden = ME.role !== "admin";
-  refreshMailCount(); setInterval(refreshMailCount, 120000);
-  topActions(); refreshAlertCount(); setInterval(refreshAlertCount, 180000);
+  topActions(); refreshMailCount(); refreshAlertCount();
+  if (!BOOTED) {
+    BOOTED = true;
+    setInterval(refreshMailCount, 120000); setInterval(refreshAlertCount, 180000);
+    watchIdle();
+  }
   const after = sessionStorage.getItem("afterLogin");
   if (after) { sessionStorage.removeItem("afterLogin"); if (location.hash !== after) { location.hash = after; return; } }
   route();
+}
+function setFirm(f) {
+  FIRM = f || FIRM;
+  const s = document.querySelector(".brand small"); if (s) s.textContent = FIRM;
+  document.title = FIRM ? `Vellum · ${FIRM}` : "Vellum";
 }
 // Page colour: each person picks vellum (cream paper, the default) or white. Saved on this computer.
 function setTheme(t) {
   if (t === "white") document.documentElement.dataset.theme = "white"; else delete document.documentElement.dataset.theme;
   localStorage.setItem("vellum-theme", t);
-  const mc = document.querySelector('meta[name="theme-color"]'); if (mc) mc.content = t === "white" ? "#f6f8fc" : "#e6dab8";
+  const mc = document.querySelector('meta[name="theme-color"]'); if (mc) mc.content = "#13223a";
 }
 $("#themebtn").onclick = (e) => {
   e.stopPropagation(); hideMenu();
   const cur = document.documentElement.dataset.theme === "white" ? "white" : "vellum";
   const m = document.createElement("div"); m.className = "ctxmenu";
   m.innerHTML = `<div class="hdr">Page colour</div><div class="theme-pick">
-    <button data-t="vellum" class="${cur === "vellum" ? "on" : ""}"><i style="background:linear-gradient(135deg,#e6dab8 50%,#f6efdc 50%)"></i>Vellum</button>
-    <button data-t="white" class="${cur === "white" ? "on" : ""}"><i style="background:linear-gradient(135deg,#f6f8fc 50%,#fff 50%)"></i>White</button></div>`;
+    <button data-t="vellum" class="${cur === "vellum" ? "on" : ""}"><i style="background:linear-gradient(135deg,#13223a 34%,#ede6d4 34%,#ede6d4 67%,#faf6ec 67%)"></i>Vellum</button>
+    <button data-t="white" class="${cur === "white" ? "on" : ""}"><i style="background:linear-gradient(135deg,#13223a 34%,#f5f5f2 34%,#f5f5f2 67%,#fff 67%)"></i>White</button></div>`;
   document.body.append(m);
   const r = e.currentTarget.getBoundingClientRect();
   m.style.left = Math.max(8, r.left - 60) + "px"; m.style.top = (r.top - m.offsetHeight - 8) + "px";
@@ -171,6 +229,7 @@ function route() {
   if (parts[0] === "reports") return viewReports();
   if (parts[0] === "mail") return viewMail();
   if (parts[0] === "check") return viewCheck();
+  if (parts[0] === "meeting") return viewMeeting(+parts[1]);
   if (parts[0] === "howwework") return viewHowWeWork();
   if (parts[0] === "assistant" || parts[0] === "claude") { if (q.get("matter")) { askAssistant(+q.get("matter"), "Help me with this matter."); history.back(); return; } return viewClaude(); }
   app.innerHTML = "<p>Page not found.</p>";
@@ -181,7 +240,7 @@ const areaPill = (a) => `<span class="pill ${a === "family" ? "fam" : a === "imm
 function matterTable(ms, cols = "full") {
   if (!ms.length) return `<p class="muted" style="padding:16px 20px;margin:0">Nothing here.</p>`;
   return `<table><tr><th>Ref</th><th>Client</th><th>Matter</th><th>Next date</th><th class="num">Owed</th></tr>
-  ${ms.map((m) => `<tr class="click" onclick="location.hash='#/matter/${m.id}'">
+  ${ms.map((m) => `<tr class="click" data-go="#/matter/${m.id}">
     <td>${esc(m.ref)}</td><td>${esc(m.client)}</td><td>${areaPill(m.area)} ${esc(m.title)}</td>
     <td>${ukDate(m.next_date)}<div class="muted">${esc(m.next_date_note || "")}</div></td>
     <td class="num ${m.owed > 0 ? "owed" : "paid"}">${m.owed > 0 ? money(m.owed) : "Paid up"}</td></tr>`).join("")}</table>`;
@@ -192,12 +251,12 @@ function todoRow(t, showMatter = true) {
   const t0 = today();
   const late = t.due_date && t.due_date < t0;
   return `<div class="todo ${t.urgent ? "urgent" : ""} ${late ? "late" : ""}" data-id="${t.id}">
-    <input type="checkbox" title="Done" onchange="doneTask(${t.id}, this.checked)">
+    <input type="checkbox" title="Done" data-done-task="${t.id}">
     <div class="grow"><div class="tt">${t.urgent ? `<span class="pill bad">Urgent</span> ` : ""}${esc(t.title)}</div>
       <div class="muted small">${showMatter && t.ref ? `<a href="#/matter/${t.matter_id}">${esc(t.client)} · ${esc(t.ref)}</a>` : ""}
       ${t.auto ? ` · Vellum found this in <a href="#/doc/${t.source_doc_id}">${esc(t.source_name || "a document")}</a>${t.source_quote ? `: “${esc(t.source_quote.slice(0, 160))}”` : ""}` : ""}</div></div>
     <div class="due ${late ? "owed" : ""}">${t.due_date ? ukDate(t.due_date) : ""}</div>
-    ${t.auto ? `<button class="link small" onclick="dismissTask(${t.id})" title="Not a real task">Not needed</button>` : ""}</div>`;
+    ${t.auto ? `<button class="link small" data-call="dismissTask" data-a1="${t.id}" title="Not a real task">Not needed</button>` : ""}</div>`;
 }
 window.dismissTask = async (id) => { await api(`/api/tasks/${id}/dismiss`, { method: "POST" }); toast("Removed"); route(); };
 function todoGroups(tasks) {
@@ -209,12 +268,12 @@ function todoGroups(tasks) {
 }
 // ---------- My to-do: laid out like Apple Reminders ----------
 const REM_LISTS = {
-  today: { t: "Today", c: "#007aff", ic: '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M9 3v4M15 3v4"/>' },
-  scheduled: { t: "Scheduled", c: "#ff3b30", ic: '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M9 3v4M15 3v4M8 14h2M14 14h2"/>' },
+  today: { t: "Today", c: "#1d4c8a", ic: '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M9 3v4M15 3v4"/>' },
+  scheduled: { t: "Scheduled", c: "#a3302a", ic: '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M9 3v4M15 3v4M8 14h2M14 14h2"/>' },
   all: { t: "All", c: "#5b5b60", ic: '<path d="M4 6h16M4 12h16M4 18h16"/>' },
-  urgent: { t: "Urgent", c: "#ff9500", ic: '<path d="M5 21V4M5 4h12l-2 4 2 4H5"/>' },
-  found: { t: "Found in post", c: "#af52de", ic: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>' },
-  done: { t: "Completed", c: "#8e8e93", ic: '<path d="m5 12 5 5 9-10"/>' },
+  urgent: { t: "Urgent", c: "#9a6a12", ic: '<path d="M5 21V4M5 4h12l-2 4 2 4H5"/>' },
+  found: { t: "Found in post", c: "#6a4c93", ic: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>' },
+  done: { t: "Completed", c: "#7b7466", ic: '<path d="m5 12 5 5 9-10"/>' },
 };
 let REM = { list: localStorage.getItem("cbRem") || "today", who: "" };
 function remDue(d) {
@@ -235,7 +294,7 @@ async function viewTodo(who) {
   };
   const isMatter = REM.list.startsWith("m");
   if (isMatter && !matters[REM.list.slice(1)]) REM.list = "today";
-  const L = isMatter ? { t: matters[REM.list.slice(1)].name, c: "#34c759", sub: matters[REM.list.slice(1)].ref } : REM_LISTS[REM.list];
+  const L = isMatter ? { t: matters[REM.list.slice(1)].name, c: "#2c6a3a", sub: matters[REM.list.slice(1)].ref } : REM_LISTS[REM.list];
   const items = isMatter ? open.filter((t) => String(t.matter_id) === REM.list.slice(1)) : pick[REM.list];
   const row = (t) => {
     const late = !t.done && t.due_date && t.due_date < t0;
@@ -310,9 +369,9 @@ function remDetails(t, people) {
       <div><label>For</label><select name="assigned_to">${people.map((p) => `<option ${p === t.assigned_to ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></div>
       <div><label>What is it?</label><select name="kind"><option value="">Task</option>${["hearing", "deadline", "appointment"].map((k) => `<option value="${k}" ${t.kind === k ? "selected" : ""}>${k[0].toUpperCase() + k.slice(1)}</option>`).join("")}</select></div></div>
     <label class="tick" style="margin-top:12px!important"><input type="checkbox" name="urgent" ${t.urgent ? "checked" : ""}> Urgent</label>
-    ${t.ref ? `<p class="muted" style="margin:12px 0 0">Matter: <a href="#/matter/${t.matter_id}" onclick="closeModal()">${esc(t.client)} · ${esc(t.ref)}</a></p>` : ""}
-    ${t.auto ? `<div class="notebox small" style="margin-top:12px">Vellum found this in <a href="#/doc/${t.source_doc_id}" onclick="closeModal()">${esc(t.source_name || "a document")}</a>${t.source_quote ? `: “${esc(t.source_quote)}”` : ""}. Check the date against the document.</div>` : ""}
-    <div class="modal-foot"><button type="button" class="link" id="rddel" style="color:var(--bad)">${t.auto ? "Not a real task" : "Delete"}</button><button type="button" class="secondary" onclick="closeModal()">Cancel</button><button>Save</button></div></form>`);
+    ${t.ref ? `<p class="muted" style="margin:12px 0 0">Matter: <a href="#/matter/${t.matter_id}" data-call="closeModal">${esc(t.client)} · ${esc(t.ref)}</a></p>` : ""}
+    ${t.auto ? `<div class="notebox small" style="margin-top:12px">Vellum found this in <a href="#/doc/${t.source_doc_id}" data-call="closeModal">${esc(t.source_name || "a document")}</a>${t.source_quote ? `: “${esc(t.source_quote)}”` : ""}. Check the date against the document.</div>` : ""}
+    <div class="modal-foot"><button type="button" class="link" id="rddel" style="color:var(--bad)">${t.auto ? "Not a real task" : "Delete"}</button><button type="button" class="secondary" data-call="closeModal">Cancel</button><button>Save</button></div></form>`);
   const f = b.querySelector("#rdf");
   f.onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(f));
     await api("/api/tasks/" + t.id, { method: "PATCH", body: { title: v.title, due_date: v.due_date || null, assigned_to: v.assigned_to, kind: v.kind || null, urgent: v.urgent ? 1 : 0 } });
@@ -372,7 +431,7 @@ function currencyTool(m) {
         <div class="row" style="align-items:flex-end"><div><label>£ for 1 ${esc(r.currency)}</label><input id="fxr" type="number" step="0.000001"></div><div style="flex:0"><button id="fxsave">Save rate</button></div></div>`;
       out.querySelector("#fxsave").onclick = async () => { await api("/api/fx", { method: "POST", body: { currency: r.currency, on: r.date, rate: +out.querySelector("#fxr").value } }); b.querySelector("#fxf").requestSubmit(); };
     } else out.innerHTML = `<div class="okbox"><b>£${r.gbp.toLocaleString("en-GB", { minimumFractionDigits: 2 })}</b><br><span class="small">${esc(r.text)}</span></div>
-      <button class="secondary" onclick="navigator.clipboard.writeText(${JSON.stringify(r.text).replace(/"/g, "&quot;")});toast('Copied')">Copy</button>`;
+      <button class="secondary" data-copy="${esc(r.text)}">Copy</button>`;
   };
 }
 
@@ -490,9 +549,10 @@ async function viewClaude() {
 
 // ---------- emails filed automatically ----------
 async function refreshMailCount() {
-  try { const r = await api("/api/mail/count"); const b = $("#mailcount"); b.hidden = !r.unfiled; b.textContent = r.unfiled; } catch {}
-  try { const r = await api("/api/tocheck/count"); const b = $("#checkcount"); b.hidden = !r.count; b.textContent = r.count; } catch {}
-  try { const r = await api("/api/todo/count"); const b = $("#todocount"); b.hidden = !r.count; b.textContent = r.count; } catch {}
+  if (!document.body.classList.contains("authed")) return;
+  try { const r = await api("/api/mail/count", { bg: true }); const b = $("#mailcount"); b.hidden = !r.unfiled; b.textContent = r.unfiled; } catch {}
+  try { const r = await api("/api/tocheck/count", { bg: true }); const b = $("#checkcount"); b.hidden = !r.count; b.textContent = r.count; } catch {}
+  try { const r = await api("/api/todo/count", { bg: true }); const b = $("#todocount"); b.hidden = !r.count; b.textContent = r.count; } catch {}
   try { const r = await api("/api/enquiries?status=open"); const b = $("#enqcount"); b.hidden = !r.due; b.textContent = r.due; } catch {}
 }
 
@@ -686,7 +746,7 @@ async function viewMatters(q) {
       <button class="fchip ${MLIST.mine ? "on" : ""}" data-g="mine" data-v="${MLIST.mine ? 0 : 1}">${MLIST.mine ? "✓ " : ""}Only mine</button>
     </div>
     ${ms.length ? `<div class="ml"><table><thead><tr><th>Client</th><th>Matter</th><th>Responsible</th><th>Next key date</th><th>Last worked on</th><th class="num">Owed</th></tr></thead><tbody>
-    ${ms.map((m) => `<tr class="click" onclick="location.hash='#/matter/${m.id}'">
+    ${ms.map((m) => `<tr class="click" data-go="#/matter/${m.id}">
       <td><div class="ml-client"><span class="avatar sm">${esc(initials(m.client))}</span><span><b>${esc(m.client)}</b><small>${esc(m.ref)}</small></span></div></td>
       <td><div class="ml-matter"><i class="adot ${esc(m.area || "")}"></i><span>${esc(m.matter_type || m.title)}<small>${m.area === "family" ? "Family" : m.area === "immigration" ? "Immigration" : "Other"}${m.matter_type && m.matter_type !== m.title ? " · " + esc(m.title) : ""}</small></span></div></td>
       <td class="muted">${esc(m.person_responsible || m.fee_earner || "")}</td>
@@ -822,7 +882,7 @@ function calPopover(e, el) {
     ${e.client ? `<div class="gpop-row"><span class="ic">${FOLDER_ICON}</span><div><a href="#/matter/${e.matter_id}">${esc(e.client)}</a> <span class="muted">${esc(e.ref || "")}</span></div></div>` : ""}
     ${e.where ? `<div class="gpop-row"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-7-6.1-7-11a7 7 0 0 1 14 0c0 4.9-7 11-7 11z"/><circle cx="12" cy="10" r="2.5"/></svg></span><div>${esc(e.where)}</div></div>` : ""}
     ${e.who ? `<div class="gpop-row"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg></span><div>${esc(e.who)}</div></div>` : ""}
-    <div class="gpop-row"><span class="ic"></span><div class="muted small">${cat === "booking" ? "From the Sony Law bookings calendar" : cat === "key" ? (e.task_id ? "Deadline or hearing" : "The matter's next key date") : "Task"}${e.done ? " · done" : ""}</div></div>
+    <div class="gpop-row"><span class="ic"></span><div class="muted small">${cat === "booking" ? `From the ${esc(FIRM || "firm's")} bookings calendar` : cat === "key" ? (e.task_id ? "Deadline or hearing" : "The matter's next key date") : "Task"}${e.done ? " · done" : ""}</div></div>
     <div class="gpop-acts">${e.task_id && !e.done ? `<button class="secondary small" id="gpdone">Mark done</button>` : ""}${e.matter_id ? `<a class="btn small" href="#/matter/${e.matter_id}">Open matter</a>` : ""}</div>`;
   document.body.append(p);
   const r = el.getBoundingClientRect(); const w = 340;
@@ -843,7 +903,7 @@ function calAdd(day, people) {
     <label>Matter (optional)</label><input id="cam" placeholder="Client or reference" autocomplete="off"><div class="pick" id="caml"></div>
     <div class="row"><div><label>For</label><select name="assigned_to">${people.map((p) => `<option ${p === ME.name ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></div>
       <div style="flex:0 0 auto"><label class="tick" style="margin-top:34px!important"><input type="checkbox" name="urgent"> Urgent</label></div></div>
-    <div class="modal-foot"><button type="button" class="secondary" onclick="closeModal()">Cancel</button><button>Save</button></div></form>`);
+    <div class="modal-foot"><button type="button" class="secondary" data-call="closeModal">Cancel</button><button>Save</button></div></form>`);
   const f = b.querySelector("#caf"); f.title.focus();
   const mid = matterPicker(b.querySelector("#cam"), b.querySelector("#caml"));
   f.onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(f));
@@ -862,7 +922,7 @@ function matterPicker(input, list) {
 }
 async function calBookings() {
   const st = await api("/api/admin/settings");
-  const b = openModal("Show the bookings calendar", `<p style="margin-top:0">To show the Sony Law bookings Google Calendar here: in Google Calendar on a computer, open <b>Settings</b>, click the bookings calendar on the left, scroll to <b>Integrate calendar</b> and copy the <b>Secret address in iCal format</b>. Paste it here.</p>
+  const b = openModal("Show the bookings calendar", `<p style="margin-top:0">To show the firm's bookings Google Calendar here: in Google Calendar on a computer, open <b>Settings</b>, click the bookings calendar on the left, scroll to <b>Integrate calendar</b> and copy the <b>Secret address in iCal format</b>. Paste it here.</p>
     <input id="bkurl" placeholder="https://calendar.google.com/calendar/ical/…/basic.ics" value="${esc(st.bookings_ics_url || "")}">
     <p class="muted small">Bookings show in purple, refreshed every 10 minutes. Keep the address private: anyone with it can see the bookings.</p><div class="modal-foot"><button id="bksave">Save</button></div>`);
   b.querySelector("#bksave").onclick = async () => { const v = b.querySelector("#bkurl").value.trim();
@@ -894,7 +954,7 @@ async function viewTime(day) {
     <div style="padding:12px 16px;display:flex;justify-content:flex-end"><button id="tsave">Save the ticked entries</button></div>`
     : `<p class="muted" style="padding:16px 20px;margin:0">Nothing to suggest${t.entries.length ? ", your time looks recorded" : " for this day yet"}.</p>`}</div>
   <h2>Recorded</h2>
-  <div class="card flush">${t.entries.length ? `<table><tr><th>Matter</th><th>What</th><th class="num">Minutes</th><th></th></tr>${t.entries.map((e) => `<tr><td>${esc(e.client)}<div class="muted">${esc(e.ref)}</div></td><td>${esc(e.description)}</td><td class="num">${e.minutes}</td><td class="right">${e.invoice_id ? `<span class="muted small">Billed</span>` : `<button class="link" onclick="delTime(${e.id})">remove</button>`}</td></tr>`).join("")}</table>` : `<p class="muted" style="padding:16px 20px;margin:0">Nothing recorded on this day.</p>`}</div>
+  <div class="card flush">${t.entries.length ? `<table><tr><th>Matter</th><th>What</th><th class="num">Minutes</th><th></th></tr>${t.entries.map((e) => `<tr><td>${esc(e.client)}<div class="muted">${esc(e.ref)}</div></td><td>${esc(e.description)}</td><td class="num">${e.minutes}</td><td class="right">${e.invoice_id ? `<span class="muted small">Billed</span>` : `<button class="link" data-call="delTime" data-a1="${e.id}">remove</button>`}</td></tr>`).join("")}</table>` : `<p class="muted" style="padding:16px 20px;margin:0">Nothing recorded on this day.</p>`}</div>
   <h2>Add time by hand</h2>
   <form class="card form" id="tman"><div class="row"><div style="flex:2"><label>Matter</label><input id="tmq" placeholder="Start typing a client or reference" autocomplete="off"><div class="pick" id="tml"></div></div>
     <div><label>Minutes</label><input name="minutes" type="number" min="1" required></div></div>
@@ -958,12 +1018,14 @@ function idCheck(m) {
     <label>Proof of address</label><input name="address_doc" placeholder="e.g. Council tax bill, March 2026 (or none: asylum support address)">
     <div class="row"><div><label>Met in person?</label><select name="met_in_person"><option value="1">Yes</option><option value="0">No, video or remote</option></select></div>
       <div><label>Risk</label><select name="risk" required><option value="">Choose…</option><option>Low</option><option>Medium</option><option>High</option></select></div></div>
+    <div class="row"><div><label>Politically exposed person, or their family or close associate?</label><select name="pep"><option>No</option><option>Yes</option></select></div>
+      <div><label>Checked on the <a href="https://www.gov.uk/government/publications/the-uk-sanctions-list" target="_blank" rel="noopener">UK Sanctions List</a>?</label><select name="sanctions"><option>Not on the list</option><option>Possible match</option><option>Not checked</option></select></div></div>
     <label>Where is the money for fees coming from?</label><input name="funds_source" placeholder="e.g. Client's wages; sponsor (husband) paying">
     <label>Anything unusual? (risk notes)</label><textarea name="risk_notes" rows="2" placeholder="e.g. Third party paying fees, documents look altered, client unsure of details"></textarea>
     <div class="modal-foot"><button>Save the ID check</button></div></form>`);
   const f = b.querySelector("#idf");
   f.onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(f)); v.met_in_person = v.met_in_person === "1"; v.matter_id = m.id;
-    try { await api(`/api/clients/${m.client_id}/id-check`, { method: "POST", body: v }); closeModal(); toast(v.risk === "High" ? "Saved. High risk: tell the supervising solicitor before going further." : "ID check saved"); route(); } catch (err) { toast(err.message, true); } };
+    try { await api(`/api/clients/${m.client_id}/id-check`, { method: "POST", body: v }); closeModal(); toast(v.sanctions === "Possible match" ? "Saved as high risk. Stop work and tell the supervising solicitor today: a sanctions match must be reported." : v.risk === "High" || v.pep === "Yes" ? "Saved as high risk. Tell the supervising solicitor before going further." : "ID check saved"); route(); } catch (err) { toast(err.message, true); } };
 }
 function addUndertaking(m) {
   const b = openModal("Record an undertaking", `<form class="form" id="unf">
@@ -1020,17 +1082,17 @@ async function viewCompliance() {
     <div><span>Files to review</span>${n(r.review.due_count, false)}</div></div>
   ${r.reconciliation_due.length ? `<div class="warnbox">Client account reconciliation is due (every 5 weeks): ${r.reconciliation_due.map((x) => esc(x.bank)).join(", ")}. <a href="#/accounts">Go to Accounts</a></div>` : ""}
   <h2>Complaints register</h2><div class="card flush">${tbl(["Received", "From", "Matter", "Complaint", "Final answer due", ""], r.complaints_all.map((c) => `<tr><td>${ukDate(c.received)}</td><td>${esc(c.complainant)}</td><td>${ml(c)}</td><td>${esc(c.summary)}${c.outcome ? `<div class="muted small">Outcome: ${esc(c.outcome)}</div>` : ""}</td>
-    <td class="${c.overdue ? "owed" : ""}">${c.status === "Open" ? ukDate(c.final_response_due) : `<span class="pill good">Closed ${ukDate(c.closed_at)}</span>`}</td><td class="right">${c.status === "Open" ? `<button class="link" onclick="closeComplaint(${c.id})">Close</button>` : ""}</td></tr>`), "No complaints. Log every complaint here, even small ones.")}</div>
+    <td class="${c.overdue ? "owed" : ""}">${c.status === "Open" ? ukDate(c.final_response_due) : `<span class="pill good">Closed ${ukDate(c.closed_at)}</span>`}</td><td class="right">${c.status === "Open" ? `<button class="link" data-call="closeComplaint" data-a1="${c.id}">Close</button>` : ""}</td></tr>`), "No complaints. Log every complaint here, even small ones.")}</div>
   <h2>Undertakings register</h2><div class="card flush">${tbl(["Given", "By", "To", "Matter", "What we promised", "Due", ""], r.undertakings_all.map((x) => `<tr><td>${ukDate(x.given_on)}</td><td>${esc(x.given_by)}</td><td>${esc(x.given_to)}</td><td>${ml(x)}</td><td>${esc(x.wording)}</td>
-    <td class="${x.overdue ? "owed" : ""}">${x.discharged_on ? `<span class="pill good">Done ${ukDate(x.discharged_on)}</span>` : ukDate(x.due)}</td><td class="right">${x.discharged_on ? "" : `<button class="link" onclick="discharge(${x.id})">Mark done</button>`}</td></tr>`), "No undertakings given.")}</div>
+    <td class="${x.overdue ? "owed" : ""}">${x.discharged_on ? `<span class="pill good">Done ${ukDate(x.discharged_on)}</span>` : ukDate(x.due)}</td><td class="right">${x.discharged_on ? "" : `<button class="link" data-call="discharge" data-a1="${x.id}">Mark done</button>`}</td></tr>`), "No undertakings given.")}</div>
   <div class="row" style="align-items:start">
     <div><h2>Clients without an ID check</h2><div class="card flush">${tbl(["Client", "Matter", "Opened"], r.missing_id.map((x) => `<tr><td>${esc(x.name)}</td><td><a href="#/matter/${x.id}">${esc(x.ref)}</a></td><td class="muted">${ukDate((x.created_at || "").slice(0, 10))}</td></tr>`), "Every open client has been checked.")}</div></div>
     <div><h2>Client money held too long</h2><div class="card flush">${tbl(["Client", "Matter", "Held", "Last movement"], r.old_money.map((x) => `<tr><td>${esc(x.name)}</td><td><a href="#/matter/${x.id}/accounts">${esc(x.ref)}</a>${x.status !== "Open" ? ` <span class="pill bad">${esc(x.status)}</span>` : ""}</td><td class="owed">${money(x.balance)}</td><td class="muted">${ukDate(x.last_movement)}</td></tr>`), "None. (Money untouched for 3 months, or left on a closed file, shows here. Return it promptly.)")}</div></div></div>
   <h2>File reviews${admin ? "" : ""}</h2><p class="muted small" style="margin-top:-6px">${r.review.due_count} open file(s) not reviewed in the last 6 months. This month's sample, two per fee earner:</p>
-  <div class="card flush">${tbl(["Matter", "Client", "Fee earner", "Last review", ""], r.review.sample.map((x) => `<tr><td><a href="#/matter/${x.id}">${esc(x.ref)}</a></td><td>${esc(x.name)}</td><td>${esc(x.who || "")}</td><td class="muted">${x.last_review ? ukDate(x.last_review) : "Never"}</td><td class="right">${admin ? `<button class="link" onclick="reviewById(${x.id})">Review</button>` : ""}</td></tr>`), "All files reviewed recently.")}</div>
+  <div class="card flush">${tbl(["Matter", "Client", "Fee earner", "Last review", ""], r.review.sample.map((x) => `<tr><td><a href="#/matter/${x.id}">${esc(x.ref)}</a></td><td>${esc(x.name)}</td><td>${esc(x.who || "")}</td><td class="muted">${x.last_review ? ukDate(x.last_review) : "Never"}</td><td class="right">${admin ? `<button class="link" data-call="reviewById" data-a1="${x.id}">Review</button>` : ""}</td></tr>`), "All files reviewed recently.")}</div>
   ${r.reviews.length ? `<div class="card flush">${tbl(["Reviewed", "Matter", "By", "Result", "Notes"], r.reviews.slice(0, 10).map((x) => `<tr><td>${ukDate(x.reviewed_on)}</td><td><a href="#/matter/${x.matter_id}">${esc(x.ref)}</a></td><td>${esc(x.reviewer)}</td><td>${esc(x.outcome)}</td><td class="muted small">${esc(x.notes || "")}</td></tr>`), "")}</div>` : ""}
   <h2>Closed files past their keep-until date</h2><p class="muted small" style="margin-top:-6px">Closed files are kept for ${r.keep_years} years, then destroyed. Accounts records and the log are kept.</p>
-  <div class="card flush">${tbl(["Matter", "Client", "Closed", "Keep until", ""], r.destroy.map((x) => `<tr><td><a href="#/matter/${x.id}">${esc(x.ref)}</a></td><td>${esc(x.name)}</td><td>${ukDate(x.closed_at)}</td><td class="owed">${ukDate(x.destroy_after)}</td><td class="right">${admin ? `<button class="link" onclick="destroyFile(${x.id}, '${esc(x.ref)}')">Destroy documents</button>` : ""}</td></tr>`), "Nothing to destroy yet.")}</div>`;
+  <div class="card flush">${tbl(["Matter", "Client", "Closed", "Keep until", ""], r.destroy.map((x) => `<tr><td><a href="#/matter/${x.id}">${esc(x.ref)}</a></td><td>${esc(x.name)}</td><td>${ukDate(x.closed_at)}</td><td class="owed">${ukDate(x.destroy_after)}</td><td class="right">${admin ? `<button class="link" data-call="destroyFile" data-a1="${x.id}" data-a2="${esc(x.ref)}">Destroy documents</button>` : ""}</td></tr>`), "Nothing to destroy yet.")}</div>`;
   $("#gcomp").onclick = () => addComplaint(null);
   $("#gund").onclick = () => addUndertaking(null);
 }
@@ -1546,7 +1608,7 @@ async function tabOverview(el, m) {
     <section class="dsec"><header><h4>Coming up</h4><a class="link" href="#/matter/${m.id}/work">All tasks</a></header>
       ${m.tasks.filter((t) => !t.done).slice(0, 5).map((t) => `<div class="kv"><span class="${t.due_date && t.due_date < today() ? "owed" : ""}">${t.due_date ? ukDate(t.due_date) : "No date"}</span><div>${t.urgent ? `<span class="pill bad">Urgent</span> ` : ""}${esc(t.title)}${t.auto ? `<div class="muted small">Found in ${esc((m.documents.find((x) => x.id === t.source_doc_id) || {}).filename || "a document")}</div>` : ""}</div></div>`).join("") || `<p class="muted small" style="margin:0">No open tasks.</p>`}</section>
     <section class="dsec"><header><h4>Risk and compliance</h4></header>
-      ${m.id_check ? `<div class="kv"><span>Client ID</span><div><span class="pill good">Checked</span> ${ukDate(m.id_check.checked_on)}<div class="muted small">${esc(m.id_check.documents)} · ${esc(m.id_check.risk)} risk · ${esc(m.id_check.checked_by)}</div></div></div>`
+      ${m.id_check ? `<div class="kv"><span>Client ID</span><div><span class="pill good">Checked</span> ${ukDate(m.id_check.checked_on)}<div class="muted small">${esc(m.id_check.documents)} · ${esc(m.id_check.risk)} risk${m.id_check.pep === "Yes" ? " · PEP" : ""}${m.id_check.sanctions === "Possible match" ? ` · <span class="owed">possible sanctions match</span>` : m.id_check.sanctions === "Not on the list" ? " · sanctions checked" : ""} · ${esc(m.id_check.checked_by)}</div></div></div>`
         : `<div class="warnbox small" style="margin:0 0 8px">Client ID not checked yet. <button class="link" id="idchk">Record the ID check</button></div>`}
       ${m.undertakings.filter((x) => !x.discharged_on).map((x) => `<div class="kv"><span class="${x.due && x.due < today() ? "owed" : ""}">Undertaking${x.due ? " · " + ukDate(x.due) : ""}</span><div>${esc(x.wording)}<div class="muted small">To ${esc(x.given_to)}</div></div></div>`).join("")}
       ${m.complaints.filter((x) => x.status === "Open").map((x) => `<div class="kv"><span class="owed">Complaint</span><div>${esc(x.summary)}<div class="muted small">Received ${ukDate(x.received)}</div></div></div>`).join("")}
@@ -1747,6 +1809,7 @@ function newMenu(m) {
     { label: "New document with AI, in our style", fn: () => newAIDocument(m, {}) },
     { label: "Letter from a template", fn: () => letterFromTemplate(m, null) },
     { label: "New email (opens in Outlook)", fn: () => newEmail(m, {}) },
+    { label: "Take notes of a meeting or call", fn: () => startMeeting(m) },
     { label: "Comment or file note", fn: () => newComment(m) },
     "-", "Add",
     { label: "Import files from this computer", fn: () => { const i = document.createElement("input"); i.type = "file"; i.multiple = true; i.onchange = () => uploadFiles(m.id, i.files, CORR.folder === "__notes" ? "" : CORR.folder); i.click(); } },
@@ -1860,7 +1923,7 @@ async function previewDoc(m, d) {
 }
 function previewNote(m, d) {
   openModal(d.filename, `<div class="muted small">${esc(d.uploaded_by)} · ${esc(d.uploaded_at.slice(0, 16).replace("T", " "))}</div><div class="ai-out pvtext">${esc(d.body)}</div>
-    <div class="modal-foot"><button class="secondary" onclick="navigator.clipboard.writeText(${JSON.stringify(d.body).replace(/"/g, "&quot;")});toast('Copied')">Copy</button></div>`, { wide: true });
+    <div class="modal-foot"><button class="secondary" data-copy="${esc(d.body)}">Copy</button></div>`, { wide: true });
 }
 
 // ----- create things -----
@@ -1948,10 +2011,10 @@ const tabDocs = tabOverview;
 // ---------- tasks & time ----------
 function taskList(ts, showMatter = false) {
   const t0 = today();
-  return `<table>${ts.map((t) => `<tr><td style="width:28px"><input type="checkbox" ${t.done ? "checked" : ""} onchange="doneTask(${t.id}, this.checked)" style="width:auto"></td>
+  return `<table>${ts.map((t) => `<tr><td style="width:28px"><input type="checkbox" ${t.done ? "checked" : ""} data-done-task="${t.id}" style="width:auto"></td>
     <td ${t.done ? `style="text-decoration:line-through;color:#98a2b3"` : ""}>${esc(t.title)}${showMatter && t.ref ? `<div class="muted"><a href="#/matter/${t.matter_id}/work">${esc(t.client)} · ${esc(t.matter_title)}</a></div>` : ""}</td>
     <td class="${!t.done && t.due_date && t.due_date < t0 ? "owed" : ""}">${ukDate(t.due_date)}</td><td class="muted">${esc(t.assigned_to || "")}</td>
-    <td class="right"><button class="link" onclick="delTask(${t.id})">remove</button></td></tr>`).join("")}</table>`;
+    <td class="right"><button class="link" data-call="delTask" data-a1="${t.id}">remove</button></td></tr>`).join("")}</table>`;
 }
 window.doneTask = async (id, v) => { await api("/api/tasks/" + id, { method: "PATCH", body: { done: v ? 1 : 0 } }); route(); };
 window.delTask = async (id) => { await api("/api/tasks/" + id, { method: "DELETE" }); route(); };
@@ -1990,7 +2053,7 @@ async function tabWork(el, m) {
     <div><label>Date</label><input name="entry_date" type="date" value="${today()}"></div><div style="flex:0"><button>Add</button></div></form>
     <table style="margin-top:10px"><tr><th>Date</th><th>Who</th><th>What</th><th class="num">Time</th><th class="num">Value</th><th></th></tr>
     ${m.time.map((t) => `<tr><td>${ukDate(t.entry_date)}</td><td>${esc(t.user_name)}</td><td>${esc(t.description)}</td><td class="num">${t.minutes}m</td><td class="num">${money(Math.round((t.minutes / 60) * t.rate_pence))}</td>
-      <td>${t.invoice_id ? `<span class="pill">Billed</span>` : `<button class="link" onclick="delTime(${t.id})">remove</button>`}</td></tr>`).join("")}</table></div>`;
+      <td>${t.invoice_id ? `<span class="pill">Billed</span>` : `<button class="link" data-call="delTime" data-a1="${t.id}">remove</button>`}</td></tr>`).join("")}</table></div>`;
   $("#tff").onclick = () => timeFromFile(m);
   $("#tf").onsubmit = async (e) => { e.preventDefault(); await api(`/api/matters/${m.id}/tasks`, { method: "POST", body: Object.fromEntries(new FormData(e.target)) }); route(); };
   $("#hf").onsubmit = async (e) => { e.preventDefault(); const r = await api(`/api/matters/${m.id}/deadlines`, { method: "POST", body: Object.fromEntries(new FormData(e.target)) }); toast(`Added ${r.length} deadlines`); route(); };
@@ -2023,7 +2086,7 @@ function txRows(list, showBank) {
     return `<tr><td>${ukDate(t.tx_date)}</td>${showBank ? `<td>${esc(t.bank_name || "")}</td>` : ""}<td class="muted">${esc(t.reference || "")}</td>
       <td>${esc(t.description || "")}${t.payee ? ` <span class="muted">· ${esc(t.payee)}</span>` : ""}${t.method ? ` <span class="pill">${esc(t.method)}</span>` : ""}${rev ? ` <span class="pill">Correction</span>` : ""}</td>
       <td class="num wd">${t.amount_pence < 0 ? money(-t.amount_pence) : ""}</td><td class="num dep">${t.amount_pence > 0 ? money(t.amount_pence) : ""}</td><td class="num"><b>${money(bal)}</b></td>
-      <td class="right">${rev ? "" : `<button class="link" onclick="reverseTx(${t.id})">correct</button>`}</td></tr>`;
+      <td class="right">${rev ? "" : `<button class="link" data-call="reverseTx" data-a1="${t.id}">correct</button>`}</td></tr>`;
   }).join("");
 }
 function ledgerTable(list, showBank, empty) {
@@ -2148,12 +2211,12 @@ async function xeroCard(box) {
   }
   const c = x.counts || {};
   box.innerHTML = `<h3>Xero</h3><p class="muted">Keep entering money here as usual. Vellum sends every bill, receipt and payment to Xero every 5 minutes, so the Barclays bank feed in Xero finds a match for each line.</p>
-    ${step(1, x.configured, "Create the Xero app (once)", x.configured ? "" : `Go to <a href="https://developer.xero.com/app/manage" target="_blank" rel="noopener">developer.xero.com</a> › New app › <b>Web app</b>. Name it "Vellum", company URL https://sonylaw.com, and for the redirect URI paste:<br><input readonly value="${esc(x.redirect_uri)}" onclick="this.select()">Then paste its client id and secret here:
+    ${step(1, x.configured, "Create the Xero app (once)", x.configured ? "" : `Go to <a href="https://developer.xero.com/app/manage" target="_blank" rel="noopener">developer.xero.com</a> › New app › <b>Web app</b>. Name it "Vellum", company URL https://sonylaw.com, and for the redirect URI paste:<br><input readonly value="${esc(x.redirect_uri)}" data-select>Then paste its client id and secret here:
       <form id="xapp" class="row" style="margin-top:8px;align-items:flex-end"><div><label>Client id</label><input name="client_id" required></div><div><label>Client secret</label><input name="client_secret" type="password" required></div><div style="flex:0"><button>Save</button></div></form>`)}
     ${step(2, x.connected, x.connected ? `Connected to ${esc(x.org)}` : "Connect to the firm's Xero", x.configured && !x.connected ? `<button id="xconn">Connect to Xero</button>` : x.connected ? `<button class="link" id="xdisc">Disconnect</button>` : "")}
     ${step(3, x.mapped, "Match the accounts", x.connected ? mapping : "")}
     ${x.connected && x.mapped ? `<div class="row" style="align-items:center;margin-top:10px"><div class="grow muted">${c.sent || 0} sent${c.failed ? `, <span class="owed">${c.failed} need attention</span>` : ""}${c.manual ? `, ${c.manual} to do by hand in Xero` : ""}. ${x.last ? "Last checked " + esc(x.last) + "." : ""}</div><div style="flex:0"><button class="secondary" id="xsync">Send now</button></div></div>
-      ${x.problems.length ? `<table style="margin-top:8px"><tr><th>Entry</th><th>What happened</th><th></th></tr>${x.problems.map((p) => `<tr><td>${p.kind === "invoice" ? "Bill" : "Entry"} ${p.local_id}</td><td class="${p.status === "failed" ? "owed" : ""}">${esc(p.error || "")}</td><td>${p.status === "failed" ? `<button class="link" onclick="xeroRetry('${p.kind}',${p.local_id})">Try again</button>` : ""}</td></tr>`).join("")}</table>` : ""}` : ""}`;
+      ${x.problems.length ? `<table style="margin-top:8px"><tr><th>Entry</th><th>What happened</th><th></th></tr>${x.problems.map((p) => `<tr><td>${p.kind === "invoice" ? "Bill" : "Entry"} ${p.local_id}</td><td class="${p.status === "failed" ? "owed" : ""}">${esc(p.error || "")}</td><td>${p.status === "failed" ? `<button class="link" data-call="xeroRetry" data-a1="${esc(p.kind)}" data-a2="${p.local_id}">Try again</button>` : ""}</td></tr>`).join("")}</table>` : ""}` : ""}`;
   if ($("#xapp", box)) $("#xapp", box).onsubmit = async (e) => { e.preventDefault(); try { await api("/api/xero/app", { method: "POST", body: Object.fromEntries(new FormData(e.target)) }); xeroCard(box); } catch (err) { toast(err.message, true); } };
   if ($("#xconn", box)) $("#xconn", box).onclick = async () => { const r = await api("/api/xero/connect"); location.href = r.url; };
   if ($("#xdisc", box)) $("#xdisc", box).onclick = async () => { if (confirm("Stop sending entries to Xero?")) { await api("/api/xero/disconnect", { method: "POST" }); xeroCard(box); } };
@@ -2180,9 +2243,9 @@ async function viewAccounts() {
   <div class="card"><h3>Reconciliations</h3><table><tr><th>Account</th><th>Statement date</th><th class="num">Bank</th><th class="num">Cash book</th><th class="num">Client ledgers</th><th>Result</th><th>Signed off</th></tr>
     ${a.reconciliations.map((r) => `<tr><td>${esc(r.bank)}</td><td>${ukDate(r.statement_date)}</td><td class="num">${money(r.statement_pence)}</td><td class="num">${money(r.cashbook_pence)}</td><td class="num">${r.ledgers_pence === null ? "n/a" : money(r.ledgers_pence)}</td>
       <td class="${r.difference_pence ? "owed" : "paid"}">${r.difference_pence ? "Doesn't balance" : "Balances"}${r.explanation ? `<div class="muted">${esc(r.explanation)}</div>` : ""}</td>
-      <td>${r.signed_off_by ? esc(r.signed_off_by) : admin ? `<button class="secondary" onclick="signOff(${r.id})">Sign off</button>` : "Waiting"}</td></tr>`).join("")}</table></div>
+      <td>${r.signed_off_by ? esc(r.signed_off_by) : admin ? `<button class="secondary" data-call="signOff" data-a1="${r.id}">Sign off</button>` : "Waiting"}</td></tr>`).join("")}</table></div>
   <div class="card"><h3>Client money held, by client</h3><table><tr><th>Client</th><th>Matter</th><th class="num">Held</th></tr>
-    ${a.ledgers.map((l) => `<tr class="click" onclick="location.hash='#/matter/${l.id}/accounts'"><td>${esc(l.name)}</td><td>${esc(l.ref)} ${esc(l.title)}</td><td class="num ${l.balance < 0 ? "owed" : ""}">${money(l.balance)}${l.balance < 0 ? " OVERDRAWN" : ""}</td></tr>`).join("")}
+    ${a.ledgers.map((l) => `<tr class="click" data-go="#/matter/${l.id}/accounts"><td>${esc(l.name)}</td><td>${esc(l.ref)} ${esc(l.title)}</td><td class="num ${l.balance < 0 ? "owed" : ""}">${money(l.balance)}${l.balance < 0 ? " OVERDRAWN" : ""}</td></tr>`).join("")}
     <tr><td colspan="2"><b>Total</b></td><td class="num"><b>${money(a.ledgers.reduce((x, l) => x + l.balance, 0))}</b></td></tr></table></div>
   <div class="card"><h3>All bills</h3><table><tr><th>Bill</th><th>Date</th><th>Client</th><th class="num">Total</th><th class="num">Unpaid</th></tr>
     ${a.bills.map((i) => `<tr><td>${i.document_id ? `<a href="#/doc/${i.document_id}">${esc(i.number)}</a>` : esc(i.number)}</td><td>${ukDate(i.issue_date)}</td><td>${esc(i.client)} <span class="muted">${esc(i.ref)}</span></td><td class="num">${money(i.net_pence + i.vat_pence + i.disb_pence)}</td><td class="num ${i.unpaid > 0 ? "owed" : "paid"}">${i.unpaid > 0 ? money(i.unpaid) : "Paid"}</td></tr>`).join("")}</table></div>
@@ -2205,7 +2268,7 @@ async function tabBundles(el, m) {
     <div style="flex:2"><label>Which court?</label><select name="preset">${Object.entries(p).map(([k, v]) => `<option value="${k}" ${(m.area === "family") === (k === "family") ? "selected" : ""}>${esc(v.label)}</option>`).join("")}</select></div>
     <div><label>Hearing date</label><input name="hearing_date" type="date"></div><div style="flex:0"><button>Create</button></div></form></div>
   <div class="card"><table><tr><th>Bundle</th><th>Rules</th><th>Hearing</th></tr>
-  ${m.bundles.map((b) => `<tr class="click" onclick="location.hash='#/bundle/${b.id}'"><td>${esc(b.name)}</td><td>${esc(p[b.preset].label)}</td><td>${ukDate(b.hearing_date)}</td></tr>`).join("")}</table>
+  ${m.bundles.map((b) => `<tr class="click" data-go="#/bundle/${b.id}"><td>${esc(b.name)}</td><td>${esc(p[b.preset].label)}</td><td>${ukDate(b.hearing_date)}</td></tr>`).join("")}</table>
   ${m.bundles.length ? "" : `<p class="muted">No bundles yet.</p>`}</div>`;
   $("#bf").onsubmit = async (e) => {
     e.preventDefault();
@@ -2260,7 +2323,7 @@ function tabAI(el, m) {
           ${r.citations.map((c) => `<div class="cite ${c.status === "uk_format" ? "uk_format" : "bad"}">${c.status === "uk_format" ? "UK format" : c.status === "foreign" ? "FOREIGN, do not use" : "Unrecognised"}: ${esc(c.citation)} · <a href="${c.verify_url}" target="_blank" rel="noopener">search Find Case Law</a></div>`).join("")}</details>` : ""}
         ${["chronology", "evidence_table"].includes(task) ? `<div class="ai-out md">${renderMd(r.text)}</div>` : `<div class="ai-out">${esc(r.text)}</div>`}
         ${r.sources.length ? `<h3 style="margin-top:12px">Sources searched</h3>${r.sources.map((s) => `<div class="cite"><a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.title)}</a></div>`).join("")}` : ""}
-        <p><button class="secondary" onclick="navigator.clipboard.writeText(document.querySelector('.ai-out').textContent);toast('Copied')">Copy</button></p></div>`;
+        <p><button class="secondary" data-copy-from=".ai-out">Copy</button></p></div>`;
     } catch (e) { toast(e.message, true); }
     $("#go").disabled = false; $("#busy").textContent = "";
   };
@@ -2302,7 +2365,7 @@ function renderBundle(b, m) {
   <div class="bundle"><div>
   ${b.sections.map((s) => { let k = 1; return `<div class="section"><div class="head"><span>Section ${s.letter}: <span contenteditable="true" class="sectitle" data-id="${s.id}">${esc(s.title)}</span></span><span class="muted">${s.items.length} docs</span></div>
     <ol data-section="${s.id}">${s.items.map((it) => { const [r, p] = pageRange(s, it, k); k += p; return `<li class="item" draggable="true" data-item="${it.id}">
-      <span class="grip">⋮⋮</span><input value="${esc(it.label)}" data-label="${it.id}" title="Name shown in the index"><input type="date" value="${esc(it.doc_date || "")}" data-date="${it.id}" title="Document date"><span class="muted">${r}</span><button class="link" title="Take out" onclick="rmItem(${it.id})">✕</button></li>`; }).join("")}</ol></div>`; }).join("")}
+      <span class="grip">⋮⋮</span><input value="${esc(it.label)}" data-label="${it.id}" title="Name shown in the index"><input type="date" value="${esc(it.doc_date || "")}" data-date="${it.id}" title="Document date"><span class="muted">${r}</span><button class="link" title="Take out" data-call="rmItem" data-a1="${it.id}">✕</button></li>`; }).join("")}</ol></div>`; }).join("")}
   </div><div>
     <div class="card"><p><button id="pdf" style="width:100%">Make the bundle PDF</button></p><div id="rep" class="muted">Index with clickable links, bookmarks and page numbers ${cont ? "in one run (index included), as the tribunal requires" : "per section (A1, B1…), as PD27A requires"}.</div></div>
     <div class="card"><h3>Documents on the matter</h3><p class="muted">Drag into a section.</p><div class="doclist">${unused.map((d) => `<div class="doc" draggable="true" data-doc="${d.id}">${esc(d.filename)} ${d.sensitive ? `<span class="pill lock">Conf.</span>` : ""}</div>`).join("") || `<p class="muted">All documents are in the bundle.</p>`}</div>
@@ -2352,7 +2415,8 @@ function renderBundle(b, m) {
       if (!r.ok) throw new Error((await r.json()).detail);
       const blob = await r.blob();
       const url = URL.createObjectURL(blob);
-      const name = (r.headers.get("content-disposition").match(/filename="(.+)"/) || [])[1] || "bundle.pdf";
+      const cd = r.headers.get("content-disposition") || "";
+      const name = decodeURIComponent((cd.match(/filename\*=UTF-8''([^;]+)/) || [])[1] || "") || (cd.match(/filename="(.+?)"/) || [])[1] || "bundle.pdf";
       $("#rep").innerHTML = `<b>Done:</b> ${esc(r.headers.get("x-bundle-report"))}<br><a href="${url}" target="_blank">Open</a> · <a href="${url}" download="${esc(name)}">Download</a>`;
     } catch (e) { $("#rep").textContent = e.message; }
     $("#pdf").disabled = false;
@@ -2481,10 +2545,10 @@ async function viewCover(id) {
   const m = await api("/api/matters/" + id), c = m.client;
   const row = (l, v) => `<tr><th style="width:34%;text-transform:none;letter-spacing:0;font-size:13px">${l}</th><td style="font-size:15px">${esc(v || "")}</td></tr>`;
   app.innerHTML = `<div class="noprint mhead" style="align-items:center"><div class="crumb grow"><a href="#/matter/${id}">${esc(c.name)} · ${esc(m.title)}</a> › Cover sheet</div>
-      <button onclick="window.print()">Print</button></div>
+      <button data-call="print">Print</button></div>
     <div class="card cover" style="max-width:780px;margin:16px auto;padding:36px 40px">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;border-bottom:3px solid var(--navy);padding-bottom:14px;margin-bottom:18px">
-        <div><div style="font-size:13px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)">Sony Law · matter file</div>
+        <div><div style="font-size:13px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)">${esc(FIRM)} · matter file</div>
           <div style="font-size:34px;font-weight:700;letter-spacing:-.02em;margin-top:4px">${esc(c.name)}</div>
           <div style="font-size:18px;color:var(--ink-2)">${esc(m.title)}</div></div>
         <div style="text-align:right"><div style="font-size:13px;color:var(--muted)">Matter no.</div><div style="font-size:30px;font-weight:700;font-variant-numeric:tabular-nums">${esc(m.ref)}</div></div></div>
@@ -2528,11 +2592,13 @@ async function viewStaff(sec) {
   const S = {
     firm: `<form id="ff" data-nomic>
       <div class="set-card"><h3>The firm</h3><p class="set-sub">Used on invoices, letters and the matter cover sheet.</p>
-        <div class="row"><div><label>Firm name</label><input name="firm_name" value="${esc(fs.firm_name || "Sony Law")}"></div><div><label>SRA number</label><input name="firm_sra" value="${esc(fs.firm_sra)}"></div><div><label>VAT number</label><input name="firm_vat" value="${esc(fs.firm_vat)}"></div></div>
+        <div class="row"><div><label>Firm name</label><input name="firm_name" value="${esc(fs.firm_name || "")}"></div><div><label>SRA number</label><input name="firm_sra" value="${esc(fs.firm_sra)}"></div><div><label>VAT number</label><input name="firm_vat" value="${esc(fs.firm_vat)}"></div></div>
         <label>Address</label><textarea name="firm_address" rows="3">${esc(fs.firm_address)}</textarea>
         <label>Bank details for invoices</label><textarea name="firm_bank" rows="3">${esc(fs.firm_bank)}</textarea></div>
       <div class="set-card"><h3>Billing and files</h3>
         <div class="row"><div><label>Standard hourly rate £ (for anyone without their own)</label><input name="hourly_rate" type="number" step="0.01" value="${esc(fs.hourly_rate)}"></div><div><label>Invoice numbers start after</label><input name="invoice_start" type="number" value="${esc(fs.invoice_start || "1000")}"></div><div><label>Keep closed files for (years)</label><input name="retention_years" type="number" min="1" max="100" value="${esc(fs.retention_years || "6")}"></div></div></div>
+      <div class="set-card"><h3>Signing in</h3><p class="set-sub">Everyone signs in with a password and a 6-digit code from their phone, and must sign in again at least every 12 hours.</p>
+        <div class="row"><div><label>Sign out after this many minutes without use</label><input name="idle_minutes" type="number" min="5" max="480" value="${esc(fs.idle_minutes || "60")}"></div><div></div></div></div>
       ${save}</form>`,
     people: `<div class="set-card flush"><table><tr><th>Name</th><th>Job title</th><th>Username</th><th class="num">Hourly rate (+VAT)</th><th>Role</th><th>Phone code</th><th></th></tr>
       ${st.map((x) => `<tr><td><b>${esc(x.name)}</b></td><td>${esc(x.job_title || "")}${x.experience ? `<div class="muted small">${esc(x.experience)}</div>` : ""}</td><td class="muted">${esc(x.username)}</td><td class="num">${x.hourly_rate_pence ? money(x.hourly_rate_pence) : `<span class="muted">firm rate</span>`}</td><td>${x.role === "admin" ? "Admin" : "Staff"}</td><td>${x.has_2fa ? `<span class="pill good">Set up</span>` : `<span class="pill">Not yet</span>`}</td>
@@ -2545,7 +2611,7 @@ async function viewStaff(sec) {
         <button>Add</button></form></div>`,
     templates: `<div class="set-card"><p style="margin-top:0">Make a letter in Word as usual, and type fields in double curly brackets where the client's details go, e.g. <b>{{client_name}}</b>. Save it as a .docx and add it here. <a href="/api/templates/sample">Download an example</a>.</p>
         <details><summary>All the fields you can use</summary><table>${Object.entries(fields).map(([k, v]) => `<tr><td><code>{{${k}}}</code></td><td>${esc(v)}</td></tr>`).join("")}</table></details></div>
-      ${tpls.length ? `<div class="set-card flush"><table><tr><th>Template</th><th>Added by</th><th></th></tr>${tpls.map((t) => `<tr><td><b>${esc(t.name)}</b></td><td class="muted">${esc(t.uploaded_by)}</td><td class="right"><button class="link" onclick="delTpl(${t.id})">Remove</button></td></tr>`).join("")}</table></div>` : ""}
+      ${tpls.length ? `<div class="set-card flush"><table><tr><th>Template</th><th>Added by</th><th></th></tr>${tpls.map((t) => `<tr><td><b>${esc(t.name)}</b></td><td class="muted">${esc(t.uploaded_by)}</td><td class="right"><button class="link" data-call="delTpl" data-a1="${t.id}">Remove</button></td></tr>`).join("")}</table></div>` : ""}
       <div class="set-card"><h3>Add a template</h3><form id="tplf" class="row"><div><label>Template name</label><input name="name" required placeholder="e.g. Client care letter"></div><div><label>Word file (.docx)</label><input name="file" type="file" accept=".docx" required></div><div style="flex:0"><button>Add template</button></div></form></div>`,
     connections: `<div class="set-card"><h3>Health check</h3><div class="health"><div><i class="${bk.ocr ? "hc-ok" : "hc-warn"}"></i>Reading scanned documents<b>${bk.ocr ? "Working" : "Not installed"}</b></div><div><i class="${bk.ai ? "hc-ok" : "hc-warn"}"></i>AI<b>${bk.ai ? "On" : "Off: add the key below"}</b></div><div><i class="${bk.voice ? "hc-ok" : "hc-warn"}"></i>Speaking and voice notes<b>${bk.voice ? "Working" : "Not installed"}</b></div><div><i class="${fs.address_api_key ? "hc-ok" : "hc-warn"}"></i>Address lookup<b>${fs.address_api_key ? "Full addresses" : "Postcodes only"}</b></div></div></div>
       <div class="set-card"><h3>AI</h3><p class="set-sub">The firm's key from console.anthropic.com. Vellum shows what each AI job costs.</p>
@@ -2553,7 +2619,7 @@ async function viewStaff(sec) {
       <div class="set-card"><h3>Address lookup</h3><p class="set-sub">Type part of an address in any address box and pick it from the list. Without a key, Vellum completes the postcode only. With an <a href="https://ideal-postcodes.co.uk" target="_blank" rel="noopener">Ideal Postcodes</a> key it finds full Royal Mail addresses. Searching is free; each address you pick uses one credit (about 4p). Only the words typed in the box are sent.</p>
         <form id="adf" class="row" data-nomic><div><label>Ideal Postcodes API key</label><input name="address_api_key" type="password" placeholder="${fs.address_api_key ? "Saved. Paste a new one to replace it" : "ak_…"}"></div><div style="flex:0"><button>Save</button></div></form></div>
       <div class="set-card"><h3>Use Vellum from Claude</h3><p>Lets everyone ask Claude (the firm's Claude Team account, on the web, desktop or phone) things like <i>"what's on my to-do list?"</i> or <i>"find the Home Office letter for Amina and summarise it"</i>. Each person signs in with their own Vellum password and code, and everything is in the activity log.</p>
-        <p><b>Set up once (Claude Team owner):</b> in Claude go to <b>Settings › Connectors › Add custom connector</b>, name it Vellum, and paste this address:</p><input readonly id="mcpurl" onclick="this.select()">
+        <p><b>Set up once (Claude Team owner):</b> in Claude go to <b>Settings › Connectors › Add custom connector</b>, name it Vellum, and paste this address:</p><input readonly id="mcpurl" data-select>
         <p class="muted small">Vellum must be on its web address (the cloud set-up) for Claude to reach it. Then each person clicks <b>Connect</b> next to Vellum in Claude and signs in.</p></div>
       <div class="set-card"><h3>Word add-in</h3><p>Puts <b>Save to Vellum</b> on Word's Home tab, so a letter is saved straight to its matter (and time recorded, which is required on family matters).</p>
         <ol class="muted" style="padding-left:18px"><li>On each office computer, download the installer below and double-click it.</li><li>Close Word completely and open it again.</li><li>Press <b>Save to Vellum</b> on the Home tab and sign in once.</li></ol>
@@ -2967,7 +3033,7 @@ async function exportCard(box) {
 
 // ---------- Ask Vellum: ask a question or say a job; every change waits for an OK ----------
 const ICON = {
-  spark: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5l2.1 5.6 5.6 2.1-5.6 2.1L12 17.9l-2.1-5.6-5.6-2.1 5.6-2.1z"/><path d="M19 15.5l.9 2.3 2.3.9-2.3.9-.9 2.3-.9-2.3-2.3-.9 2.3-.9z" opacity=".7"/></svg>`,
+  spark: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M12 21.5 6.5 12.5 9 3h6l2.5 9.5z"/><path d="M12 21.5V13"/><circle cx="12" cy="11.2" r="1.5"/><path d="M8.6 6.5h6.8"/></svg>`,
   send: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>`,
   mic: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>`,
   clock: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg>`,
@@ -3112,19 +3178,20 @@ function topActions() {
   const box = document.createElement("div"); box.id = "topacts"; box.className = "top-acts";
   box.innerHTML = `<button class="icon top-ic" id="tcreate" title="Create" aria-label="Create">${ICON.plus}</button>
     <button class="icon top-ic" id="tbell" title="Alerts" aria-label="Alerts">${ICON.bell}<b class="navcount" id="alertcount" hidden></b></button>
-    <button class="top-ask" id="task" title="Ask Vellum (Ctrl J)">${ICON.spark}<span>Ask Vellum</span></button>`;
+    <button class="top-ask" id="task" title="Ask Vellum (Ctrl J)">${ICON.spark}<span>Ask Vellum</span><kbd>Ctrl J</kbd></button>`;
   $("#topbar").append(box);
   $("#task").onclick = () => ($("#askpanel") && !$("#askpanel").hidden ? closeAsk() : openAsk());
   $("#tbell").onclick = () => { TODAY.side = "alerts"; if (location.hash === "#/" || location.hash === "") viewToday(); else location.hash = "#/"; };
   $("#tcreate").onclick = (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); showMenu(r.right - 240, r.bottom + 6, [
     { label: "New matter", fn: () => (location.hash = "#/new") },
+    { label: "Take notes of a meeting or call", fn: () => startMeeting() },
     { label: "New enquiry", fn: () => newEnquiry() },
     { label: "New to-do", fn: () => quickTodo() },
     { label: "Record time", fn: () => pickMatterThen((id) => quickTime({ id })) },
     { label: "Upload documents to a matter", fn: () => pickMatterThen((id) => (location.hash = "#/matter/" + id)) },
     "-", { label: "Ask Vellum to do something…", fn: () => openAsk() }]); };
 }
-async function refreshAlertCount() { try { const r = await api("/api/alerts"); const b = $("#alertcount"); if (b) { b.hidden = !r.unread; b.textContent = r.unread > 9 ? "9+" : r.unread; } } catch {} }
+async function refreshAlertCount() { if (!document.body.classList.contains("authed")) return; try { const r = await api("/api/alerts", { bg: true }); const b = $("#alertcount"); if (b) { b.hidden = !r.unread; b.textContent = r.unread > 9 ? "9+" : r.unread; } } catch {} }
 function quickTodo(prefill = {}) {
   const b = openModal("New to-do", `<form class="form" id="qtd">
     <label>What needs doing?</label><input name="title" required value="${esc(prefill.title || "")}">
@@ -3145,14 +3212,17 @@ function quickTodo(prefill = {}) {
 let TODAY = { tab: "priorities", side: "alerts", at: 0 };
 function prCard(x) {
   const t0 = today();
-  const ic = x.kind === "task" ? ICON.task : x.kind === "check" ? ICON.check : ICON.cal;
-  const when = x.late ? `<b class="owed">${x.late}d overdue</b>` : x.due === t0 ? `<b class="due-today">Due today</b>` : x.due ? esc(remDue(x.due)) : "";
-  const meta = [when, x.time ? `At ${esc(x.time)}` : "", x.ref ? `<a href="#/matter/${x.matter_id}">${esc(x.ref)} — ${esc(x.client || "")}${x.matter_title ? ": " + esc(x.matter_title) : ""}</a>` : "",
-    x.by ? `From ${esc(x.by.replace(/ \((Assistant|Ask Vellum)\)$/, ""))}` : ""].filter(Boolean).join(" · ");
-  const act = x.task_id ? `<button class="secondary small" data-done="${x.task_id}">Mark complete</button>`
-    : x.kind === "check" ? `<a class="btn secondary small" href="#/check">Check them</a>` : x.matter_id ? `<a class="btn secondary small" href="#/matter/${x.matter_id}">Open</a>` : `<a class="btn secondary small" href="#/calendar">Open</a>`;
+  const kind = { task: "To-do", keydate: "Key date", deadline: "Key date", booking: "Booking", check: "To check", meeting: "Meeting note" }[x.kind] || "";
+  const day = x.due ? (x.due === t0 ? "Today" : remDue(x.due)) : "";
+  const when = x.late ? `<b class="w-late">${x.late} day${x.late === 1 ? "" : "s"} late</b><small>${esc(ukDate(x.due))}</small>`
+    : x.due === t0 ? `<b class="w-today">Today</b>${x.time ? `<small>${esc(x.time)}</small>` : ""}` : day ? `<b>${esc(day)}</b>${x.time ? `<small>${esc(x.time)}</small>` : ""}` : "";
+  const meta = [kind ? `<span class="pc-kind">${kind}</span>` : "", x.ref ? `<a href="#/matter/${x.matter_id}"><span class="ref">${esc(x.ref)}</span> ${esc(x.client || "")}${x.matter_title ? " · " + esc(x.matter_title) : ""}</a>` : "",
+    x.by ? `<span>From ${esc(x.by.replace(/ \((Assistant|Ask Vellum|meeting note)\)$/, ""))}</span>` : ""].filter(Boolean).join("");
+  const act = x.task_id ? `<button class="secondary small" data-done="${x.task_id}">Done</button>`
+    : x.kind === "check" ? `<a class="btn secondary small" href="#/check">Check</a>` : x.href ? `<a class="btn secondary small" href="${esc(x.href)}">${x.kind === "meeting" ? "Check it" : "Open"}</a>`
+    : x.kind === "booking" ? `<button class="secondary small" data-meet="1">Take notes</button>` : x.matter_id ? `<a class="btn secondary small" href="#/matter/${x.matter_id}">Open</a>` : `<a class="btn secondary small" href="#/calendar">Open</a>`;
   return `<div class="pcard ${x.late ? "late" : x.due === t0 || x.urgent ? "soon" : ""}" ${x.task_id ? `data-task="${x.task_id}"` : ""}>
-    <div class="pc-ic">${ic}</div>
+    <div class="pc-when">${when}</div>
     <div class="pc-body"><div class="pc-title">${x.kind === "deadline" || x.kind === "keydate" ? `<span class="pc-star" title="Key date">★</span>` : ""}${esc(x.title)}${x.urgent && !x.late && x.kind === "task" ? ` <span class="pill bad">Urgent</span>` : ""}</div>
       ${x.detail ? `<div class="pc-detail">${esc(x.detail)}</div>` : ""}<div class="pc-meta">${meta}</div></div>
     <div class="pc-act">${act}${x.task_id ? `<button class="dots" data-tmenu="${x.task_id}" aria-label="More">⋯</button>` : ""}</div></div>`;
@@ -3167,12 +3237,14 @@ async function viewToday() {
   const loop = [...cc.chasers.map((x) => ({ ...x, kind: "chase" })), ...cc.updates.filter((u) => !cc.chasers.some((x) => x.id === u.id)).map((x) => ({ ...x, kind: "update" }))];
   const mineOpen = todo.tasks.length;
   app.innerHTML = `<div class="today2">
-    <div class="tdh"><h1>Good ${h < 12 ? "morning" : h < 18 ? "afternoon" : "evening"}, ${esc(ME.name.split(" ")[0])}</h1>
-      <p class="sub" style="margin:0">${new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}</p></div>
+    <div class="tdh"><div><p class="td-date">${new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}</p>
+      <h1>Good ${h < 12 ? "morning" : h < 18 ? "afternoon" : "evening"}, ${esc(ME.name.split(" ")[0])}</h1></div>
+      <div class="td-figs"><a href="#/" data-figtab="priorities"><span>Need attention</span><b>${pr.top.length}</b></a><a href="#/calendar"><span>This week</span><b>${pr.upcoming.length}</b></a>
+        <a href="#/todo"><span>Your to-dos</span><b>${mineOpen}</b></a><a href="${ME.role === "admin" ? "#/reports" : "#/matters"}"><span>Owed to us</span><b class="${d.total_owed > 0 ? "owed" : ""}">${money(d.total_owed || 0)}</b></a></div></div>
     <form class="askbar" id="askbar" data-nomic><span class="ask-mark">${ICON.spark}</span><input id="askbarq" autocomplete="off" placeholder="Ask Vellum anything, or say what you'd like to do…">
       <button type="button" class="icon" id="askbarmic" title="Say it" aria-label="Say it">${ICON.mic}</button><button class="ask-send" aria-label="Ask">${ICON.send}</button></form>
     <div class="ask-ideas inline">${ASK_IDEAS.slice(0, 4).map((t) => `<button type="button" class="ask-idea">${esc(t)}</button>`).join("")}</div>
-    ${d.reconciliation_due && d.reconciliation_due.length ? `<div class="warnbox tdwarn"><b>Client account reconciliation is due.</b> It's required at least every 5 weeks. <a href="#/accounts">Do it now</a></div>` : ""}
+    ${d.reconciliation_due && d.reconciliation_due.length ? `<div class="warnbox tdwarn"><b>Client account reconciliation is due.</b> The accounts rules need one at least every 5 weeks. <a href="#/accounts">Do it now</a></div>` : ""}
     <div class="td-tabs"><button data-tt="priorities" class="${TODAY.tab === "priorities" ? "on" : ""}">Priorities</button><button data-tt="tasks" class="${TODAY.tab === "tasks" ? "on" : ""}">Your to-dos (${mineOpen})</button></div>
     <div class="td2">
       <div class="td-main" id="tdmain"></div>
@@ -3212,13 +3284,14 @@ async function viewToday() {
       return;
     }
     const ago = () => { const s = Math.round((Date.now() - TODAY.at) / 1000); return s < 60 ? "just now" : `${Math.round(s / 60)} min ago`; };
-    main.innerHTML = `<div class="pr-head"><h2>Top priority <span class="cnt">${pr.top.length}</span></h2><button class="chip-btn" id="prref" title="Refresh">Last update: ${ago()} ${ICON.refresh}</button></div>
-      ${pr.top.length ? pr.top.map(prCard).join("") : `<div class="pr-clear">${ICON.check}<div><b>You're clear.</b><div class="muted">Nothing overdue, due today or urgent.</div></div></div>`}
+    main.innerHTML = `<div class="pr-head"><h2>Top priority <span class="cnt">${pr.top.length}</span></h2><button class="chip-btn" id="prref" title="Refresh">Updated ${ago()} ${ICON.refresh}</button></div>
+      <div class="plist">${pr.top.length ? pr.top.map(prCard).join("") : `<div class="pr-clear">${ICON.check}<div><b>You're clear.</b><div class="muted">Nothing overdue, due today or urgent.</div></div></div>`}</div>
       <div class="pr-head"><h2>Upcoming <span class="cnt">${pr.upcoming.length}</span></h2><a href="#/calendar" class="small">Calendar</a></div>
-      ${pr.upcoming.length ? pr.upcoming.slice(0, 12).map(prCard).join("") : `<p class="empty-note">Nothing else in the next 7 days.</p>`}`;
+      ${pr.upcoming.length ? `<div class="plist">${pr.upcoming.slice(0, 12).map(prCard).join("")}</div>` : `<p class="empty-note">Nothing else in the next 7 days.</p>`}`;
     $("#prref").onclick = () => viewToday();
     main.querySelectorAll("[data-done]").forEach((b) => (b.onclick = async () => { const card = b.closest(".pcard"); card.classList.add("gone");
       await api("/api/tasks/" + b.dataset.done, { method: "PATCH", body: { done: 1 } }); toast("Marked complete"); refreshMailCount(); setTimeout(() => card.remove(), 300); }));
+    main.querySelectorAll("[data-meet]").forEach((b) => (b.onclick = () => startMeeting(null, "meeting")));
     main.querySelectorAll("[data-tmenu]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); const id = b.dataset.tmenu; const r = b.getBoundingClientRect();
       const move = (days) => async () => { const dd = new Date(Date.now() + days * 864e5).toISOString().slice(0, 10); await api("/api/tasks/" + id, { method: "PATCH", body: { due_date: dd } }); toast("Moved to " + remDue(dd)); viewToday(); };
       const mon = (() => { const x = new Date(); const add = ((8 - x.getDay()) % 7) || 7; return add; })();
@@ -3253,4 +3326,289 @@ async function viewToday() {
   app.querySelectorAll(".td-side [data-enq]").forEach((a) => (a.onclick = async () => { TYPES = TYPES || await api("/api/matter-types"); openEnquiry(+a.dataset.enq); }));
 }
 
+// ---------- Meeting and call notes ----------
+// Record in the room, a call on speaker, or an online meeting on this computer. The sound goes to Vellum's own
+// server in short parts as the meeting goes on and is typed out there; the AI then writes the attendance note.
+ICON.rec = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="13" height="12" rx="2.5"/><path d="M16 10.5 21 8v8l-5-2.5"/></svg>`;
+ICON.note = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/></svg>`;
+const MEET_KINDS = [
+  { k: "meeting", label: "In the room", hint: "A meeting in the office or out" },
+  { k: "call", label: "Phone call", hint: "Put the phone on speaker near the computer" },
+  { k: "video", label: "Online meeting", hint: "Teams, Zoom, WhatsApp or Meet on this computer" },
+  { k: "note", label: "Just me", hint: "Speak a quick file note after a call" }];
+let REC = null;
+const SEG_MS = 30000;
+const localNow = () => { const d = new Date(); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
+const mmss = (s) => { s = Math.max(0, Math.floor(s)); const h = Math.floor(s / 3600); return (h ? h + ":" : "") + String(Math.floor(s / 60) % 60).padStart(h ? 2 : 1, "0") + ":" + String(s % 60).padStart(2, "0"); };
+
+function startMeeting(m = null, kind = "meeting") {
+  if (REC) { toast("A recording is already going. Finish it first.", true); return showRecPanel(); }
+  const st = { kind, mid: m ? m.id : null };
+  const b = openModal("Take notes of a meeting or call", `<div class="meet-start">
+    <div class="seg4" id="mkinds">${MEET_KINDS.map((x) => `<button type="button" data-k="${x.k}" class="${x.k === kind ? "on" : ""}"><b>${esc(x.label)}</b><small>${esc(x.hint)}</small></button>`).join("")}</div>
+    <label>Matter</label>
+    ${m ? `<div class="chosen">${esc(m.ref || "")} ${esc(m.client?.name || m.client || "")}</div>`
+        : `<input id="mtq" placeholder="Type a client or reference (or leave it: Vellum will work it out)" autocomplete="off"><div class="pick" id="mtql"></div>`}
+    <div id="mvideo" class="hintbox" hidden>When the browser asks what to share, pick the meeting window (or <b>Entire screen</b>) and switch on <b>Share audio</b>. Vellum records the sound only, not the picture.</div>
+    <label class="tick consent" id="mconsent"><input type="checkbox" id="mcons"> Everyone in the meeting knows it is being recorded for a note</label>
+    <p class="fine">The sound is typed out on Vellum's own server and never goes to an AI company. Only the typed-out words go to the AI to write the note. Nothing goes on the file until you check it and press Save. The sound is deleted after that unless you choose to keep it.</p>
+    <div class="modal-actions"><button type="button" id="mgo" class="rec-go"><i class="dot"></i> Start recording</button>
+      <span class="grow"></span><button type="button" class="link" id="mup">Upload a recording</button><button type="button" class="link" id="mpaste">Paste a transcript</button></div></div>`);
+  const pick = m ? null : matterPicker(b.querySelector("#mtq"), b.querySelector("#mtql"));
+  const sync = () => {
+    b.querySelectorAll("#mkinds button").forEach((x) => x.classList.toggle("on", x.dataset.k === st.kind));
+    b.querySelector("#mvideo").hidden = st.kind !== "video";
+    b.querySelector("#mconsent").hidden = st.kind === "note";
+  };
+  b.querySelectorAll("#mkinds button").forEach((x) => (x.onclick = () => { st.kind = x.dataset.k; sync(); }));
+  sync();
+  const matterId = () => st.mid || (pick && pick()) || null;
+  const consent = () => st.kind === "note" || b.querySelector("#mcons").checked;
+  b.querySelector("#mgo").onclick = async () => {
+    if (!consent()) { b.querySelector("#mconsent").classList.add("shake"); setTimeout(() => b.querySelector("#mconsent").classList.remove("shake"), 500); return toast("Tell everyone it's being recorded, then tick the box.", true); }
+    await beginRecording(st.kind, matterId(), m);
+  };
+  b.querySelector("#mup").onclick = () => {
+    if (!consent()) return toast("Tick the box to confirm everyone knew it was recorded.", true);
+    const i = document.createElement("input"); i.type = "file"; i.accept = "audio/*,.m4a,.mp3,.wav,.ogg,.webm,.mp4,.aac,.amr";
+    i.onchange = async () => {
+      const f = i.files[0]; if (!f) return;
+      const fd = new FormData(); fd.append("kind", st.kind); if (matterId()) fd.append("matter_id", matterId());
+      fd.append("started_local", new Date(f.lastModified - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16)); fd.append("consent", "true"); fd.append("audio", f);
+      b.querySelector("#mup").textContent = "Uploading…";
+      try { const r = await api("/api/meetings/upload", { method: "POST", body: fd }); closeModal(); location.hash = "#/meeting/" + r.id; }
+      catch (e) { toast(e.message, true); b.querySelector("#mup").textContent = "Upload a recording"; }
+    };
+    i.click();
+  };
+  b.querySelector("#mpaste").onclick = () => {
+    const mid = matterId(), kind2 = st.kind;
+    const p = openModal("Paste a transcript", `<p class="muted" style="margin-top:0">Teams, Zoom and Meet can make a transcript of a meeting. Copy it and paste it here; Vellum writes the attendance note from it.</p>
+      <textarea id="ptx" rows="14" placeholder="Paste the transcript here"></textarea>
+      <div class="modal-actions"><button type="button" id="pgo">Write the note</button></div>`, { wide: true });
+    p.querySelector("#pgo").onclick = async () => {
+      const t = p.querySelector("#ptx").value.trim(); if (t.length < 20) return toast("Paste the transcript first.", true);
+      try { const r = await api("/api/meetings", { method: "POST", body: { kind: kind2, matter_id: mid, consent: true, transcript: t, started_local: localNow() } }); closeModal(); location.hash = "#/meeting/" + r.id; }
+      catch (e) { toast(e.message, true); }
+    };
+  };
+}
+
+async function beginRecording(kind, matterId, m) {
+  let mic, disp = null, stream, ctx = null;
+  try { mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: kind !== "meeting", autoGainControl: true } }); }
+  catch { return toast("Vellum can't hear anything. Allow the microphone when the browser asks.", true); }
+  if (kind === "video") {
+    try { disp = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true }); }
+    catch { mic.getTracks().forEach((t) => t.stop()); return toast("Sharing was cancelled. Try again and pick the meeting window.", true); }
+    if (!disp.getAudioTracks().length) toast("The meeting's sound wasn't shared, so only your microphone is recorded. Next time switch on 'Share audio'.", true);
+    ctx = new AudioContext(); const dest = ctx.createMediaStreamDestination();
+    ctx.createMediaStreamSource(mic).connect(dest);
+    if (disp.getAudioTracks().length) ctx.createMediaStreamSource(new MediaStream(disp.getAudioTracks())).connect(dest);
+    stream = dest.stream;
+  } else stream = mic;
+  let r;
+  try { r = await api("/api/meetings", { method: "POST", body: { kind, matter_id: matterId, consent: true, started_local: localNow() } }); }
+  catch (e) { [mic, disp].forEach((s) => s && s.getTracks().forEach((t) => t.stop())); return toast(e.message, true); }
+  closeModal();
+  const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg"].find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || "";
+  REC = { id: r.id, kind, matterId, label: m ? (m.ref || "") : "", mic, disp, ctx, stream, mime, seq: 0, sent: 0, queue: [], elapsed: 0, runFrom: Date.now(), paused: false, rec: null, segTimer: null, lock: null, open: false };
+  if (disp) disp.getTracks().forEach((t) => (t.onended = () => { if (REC && t.kind === "audio") toast("The meeting's sound stopped being shared. Your microphone is still recording."); }));
+  try { REC.lock = await navigator.wakeLock?.request("screen"); } catch {}
+  startSeg();
+  REC.tick = setInterval(drawRecPill, 1000);
+  window.addEventListener("beforeunload", recUnload);
+  drawRecPill();
+  toast("Recording. You can keep using Vellum: the recording carries on.");
+}
+const recUnload = (e) => { if (REC) { e.preventDefault(); e.returnValue = ""; } };
+const recElapsed = () => REC ? REC.elapsed + (REC.paused ? 0 : (Date.now() - REC.runFrom) / 1000) : 0;
+function startSeg() {
+  const seq = REC.seq++, start = recElapsed(), chunks = [];
+  const r = new MediaRecorder(REC.stream, REC.mime ? { mimeType: REC.mime } : {});
+  r.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+  r.onstop = () => { const type = chunks[0]?.type || REC?.mime || "audio/webm"; queuePart(seq, start, new Blob(chunks, { type })); };
+  r.start(); REC.rec = r;
+  REC.segTimer = setTimeout(() => { if (!REC || REC.paused) return; const old = REC.rec; startSeg(); old.stop(); }, SEG_MS);
+}
+function queuePart(seq, start, blob) { if (!REC && !PENDING_REC) return; (REC || PENDING_REC).queue.push({ seq, start, blob }); pumpParts(); }
+let PENDING_REC = null;
+async function pumpParts() {
+  const R = REC || PENDING_REC; if (!R || R.pumping) return;
+  R.pumping = true;
+  while (R.queue.length) {
+    const p = R.queue[0];
+    const ext = /mp4/.test(p.blob.type) ? ".m4a" : /ogg/.test(p.blob.type) ? ".ogg" : ".webm";
+    const fd = new FormData(); fd.append("seq", p.seq); fd.append("start_s", p.start.toFixed(1)); fd.append("audio", p.blob, "part" + ext);
+    try { await api(`/api/meetings/${R.id}/part`, { method: "POST", body: fd }); R.queue.shift(); R.sent++; R.offline = false; }
+    catch { R.offline = true; drawRecPill(); await new Promise((ok) => setTimeout(ok, 8000)); }
+  }
+  R.pumping = false; drawRecPill();
+}
+function pauseRec() {
+  if (!REC) return;
+  if (!REC.paused) { REC.elapsed = recElapsed(); REC.paused = true; clearTimeout(REC.segTimer); REC.rec.stop(); }
+  else { REC.paused = false; REC.runFrom = Date.now(); startSeg(); }
+  drawRecPill();
+}
+async function finishRec(throwAway = false) {
+  if (!REC) return;
+  if (throwAway && !confirm("Throw this recording away? Nothing will be saved.")) return;
+  const R = REC; R.elapsed = recElapsed(); clearTimeout(R.segTimer); clearInterval(R.tick);
+  if (!R.paused && R.rec.state !== "inactive") R.rec.stop();
+  [R.mic, R.disp].forEach((s) => s && s.getTracks().forEach((t) => t.stop()));
+  try { R.ctx && R.ctx.close(); } catch {}
+  try { R.lock && R.lock.release(); } catch {}
+  REC = null; PENDING_REC = R; window.removeEventListener("beforeunload", recUnload);
+  $("#recpill")?.remove(); $("#recpanel")?.remove();
+  if (throwAway) { PENDING_REC = null; try { await api(`/api/meetings/${R.id}`, { method: "DELETE" }); } catch {} return toast("Recording thrown away."); }
+  await saveTyped(R);
+  try { await api(`/api/meetings/${R.id}/finish`, { method: "POST", body: { seconds: Math.round(R.elapsed), parts: R.seq } }); } catch (e) { toast(e.message, true); }
+  location.hash = "#/meeting/" + R.id;
+  const wait = setInterval(() => { if (!R.queue.length && !R.pumping) { clearInterval(wait); if (PENDING_REC === R) PENDING_REC = null; } }, 1000);
+}
+async function saveTyped(R) { const ta = $("#rectyped"); if (ta && ta.value !== R.typedSent) { R.typedSent = ta.value; try { await api(`/api/meetings/${R.id}`, { method: "PATCH", body: { typed_notes: ta.value } }); } catch {} } }
+function drawRecPill() {
+  if (!REC) return;
+  let p = $("#recpill");
+  if (!p) { p = document.createElement("div"); p.id = "recpill"; p.className = "recpill"; document.body.append(p); }
+  p.classList.toggle("paused", REC.paused);
+  p.innerHTML = `<i class="dot"></i><b class="rp-time">${mmss(recElapsed())}</b><span class="rp-what">${REC.paused ? "Paused" : MEET_KINDS.find((x) => x.k === REC.kind).label}${REC.label ? " · " + esc(REC.label) : ""}${REC.offline ? " · <em>can't reach Vellum, still recording</em>" : ""}</span>
+    <button class="rp-b" id="rpnotes" title="Live notes and your own notes">${ICON.note}<span>Notes</span></button>
+    <button class="rp-b" id="rppause">${REC.paused ? "Resume" : "Pause"}</button>
+    <button class="rp-stop" id="rpstop">Finish</button>`;
+  p.querySelector("#rpnotes").onclick = showRecPanel;
+  p.querySelector("#rppause").onclick = pauseRec;
+  p.querySelector("#rpstop").onclick = () => finishRec(false);
+}
+function showRecPanel() {
+  if (!REC) return;
+  if ($("#recpanel")) return $("#recpanel").remove();
+  const R = REC;
+  const p = document.createElement("div"); p.id = "recpanel"; p.className = "recpanel";
+  p.innerHTML = `<div class="rpn-head"><b>Live notes</b><span class="muted small">typed out every 30 seconds or so</span><span class="grow"></span><button class="x" aria-label="Close">×</button></div>
+    <div class="rpn-live" id="reclive"><p class="muted">The first lines appear here shortly…</p></div>
+    <label class="rpn-lab">Your own notes <span class="muted">(optional: the AI trusts these over the recording)</span></label>
+    <textarea id="rectyped" rows="5" placeholder="Anything you want in the note: figures, names spelled out, advice you gave…">${esc(R.typedSent || "")}</textarea>
+    <div class="rpn-foot"><button class="link danger" id="rpthrow">Throw away</button><span class="grow"></span><button id="rpfinish">Finish and write the note</button></div>`;
+  document.body.append(p);
+  p.querySelector(".x").onclick = () => p.remove();
+  p.querySelector("#rpthrow").onclick = () => finishRec(true);
+  p.querySelector("#rpfinish").onclick = () => finishRec(false);
+  const ta = p.querySelector("#rectyped"); let t; ta.oninput = () => { clearTimeout(t); t = setTimeout(() => saveTyped(R), 1500); };
+  const poll = async () => {
+    if (!document.body.contains(p) || REC !== R) return;
+    try { const v = await api(`/api/meetings/${R.id}`); const box = p.querySelector("#reclive");
+      if (v.live) { const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 20; box.innerHTML = v.live.split("\n").map((l) => { const mm = l.match(/^\[(\d+:\d+)\]\s*(.*)$/); return mm ? `<p><time>${mm[1]}</time>${esc(mm[2])}</p>` : `<p>${esc(l)}</p>`; }).join(""); if (atEnd) box.scrollTop = box.scrollHeight; } } catch {}
+    setTimeout(poll, 5000);
+  };
+  poll();
+}
+
+// The note, once written: read it, change anything, choose what else to do, then file it.
+async function viewMeeting(id) {
+  let v;
+  try { v = await api("/api/meetings/" + id); } catch (e) { app.innerHTML = `<p>${esc(e.message)}</p>`; return; }
+  const crumb = `<div class="crumb"><a href="#/">Today</a> › Meeting note</div>`;
+  if (["recording", "transcribing", "writing"].includes(v.status)) {
+    const typing = v.status !== "writing";
+    const pct = v.parts ? Math.round(100 * (v.parts_done + (v.progress ? v.progress[0] / Math.max(1, v.progress[1]) : 0)) / Math.max(v.parts, v.parts_expected || 0, 1)) : 0;
+    app.innerHTML = `${crumb}<h1>${esc(v.kind_label)}</h1><p class="sub">${esc(v.when || "")}</p>
+      <div class="card meet-wait">
+        <ol class="steps"><li class="${typing ? "now" : "done"}"><b>Typing out the recording</b><span>${typing ? `${pct}% done, on Vellum's own server` : "Done"}</span></li>
+          <li class="${v.status === "writing" ? "now" : ""}"><b>Writing the attendance note</b><span>${v.status === "writing" ? "Usually under a minute" : "Next"}</span></li>
+          <li><b>You check it and file it</b><span>Nothing goes on the file before that</span></li></ol>
+        ${typing ? `<div class="bar"><i style="width:${pct}%"></i></div>` : `<div class="bar busy"><i></i></div>`}
+        <p class="muted small">You can leave this page: the note will be on your Today page when it's ready.${v.parts_expected && v.parts < v.parts_expected && v.parts_done === v.parts ? ` A part of the recording hasn't arrived yet. <button class="link" id="wnow">Write the note with what we have</button>` : ""}</p>
+      </div>
+      ${v.live ? `<details class="card tx"><summary>Typed out so far</summary><div class="rpn-live">${v.live.split("\n").map((l) => `<p>${esc(l)}</p>`).join("")}</div></details>` : ""}`;
+    $("#wnow") && ($("#wnow").onclick = async () => { await api(`/api/meetings/${id}/write-now`, { method: "POST" }); viewMeeting(id); });
+    const h = location.hash; setTimeout(() => { if (location.hash === h) viewMeeting(id); }, 2500);
+    return;
+  }
+  if (v.status === "failed") {
+    app.innerHTML = `${crumb}<h1>${esc(v.kind_label)}</h1><p class="sub">${esc(v.when || "")}</p>
+      <div class="card"><p class="bad-text"><b>The note couldn't be written.</b> ${esc(v.error || "")}</p>
+      <div class="modal-actions"><button id="mretry">Try again</button><button class="secondary danger" id="mdel">Throw it away</button></div></div>
+      ${v.transcript ? `<details class="card tx" open><summary>What was typed out</summary><pre class="txt">${esc(v.transcript)}</pre></details>` : ""}`;
+    $("#mretry").onclick = async () => { await api(`/api/meetings/${id}/write-now`, { method: "POST" }); viewMeeting(id); };
+    $("#mdel").onclick = async () => { if (!confirm("Throw this away?")) return; await api(`/api/meetings/${id}`, { method: "DELETE" }); location.hash = "#/"; };
+    return;
+  }
+  if (v.status === "saved") {
+    app.innerHTML = `${crumb}<h1>${esc(v.title || v.kind_label)}</h1><p class="sub">${esc(v.when || "")}</p>
+      <div class="card saved-card"><div class="ok-ic">✓</div><div class="grow"><b>Filed on ${esc(v.matter.ref)}, ${esc(v.matter.client)}</b><div class="muted">In the Attendance notes folder, as a Word document.</div></div>
+        <a class="btn secondary" href="#/matter/${v.matter.id}">Open the matter</a>${v.client_summary ? `<button id="mtell">Send the client a recap</button>` : ""}</div>
+      <div class="card note-view">${renderMd(v.note)}</div>`;
+    $("#mtell") && ($("#mtell").onclick = () => tellRecap(v));
+    return;
+  }
+  // ready: check and file
+  const S = { note: v.note, edit: false, sugg: v.suggestions.map((s) => ({ ...s })), matter: v.matter };
+  const people = await api("/api/people").catch(() => [ME.name]);
+  app.innerHTML = `${crumb}<div class="mhead"><div class="grow"><h1>${esc(v.title || v.kind_label)}</h1><p class="sub" style="margin:0">${esc(v.kind_label)} · ${esc(v.when || "")}${v.languages && v.languages !== "English" ? " · " + esc(v.languages) : ""}</p></div></div>
+    <div class="meet2">
+      <div><div class="card note-card"><div class="nc-head"><b>Attendance note</b><span class="pill">Written by AI: check it</span><span class="grow"></span><button class="secondary small" id="nedit">Change the wording</button></div>
+        <div id="nbody" class="note-view"></div></div>
+        ${v.transcript ? `<details class="card tx"><summary>What was typed out from the recording</summary><pre class="txt">${esc(v.transcript)}</pre></details>` : ""}
+        ${v.typed_notes ? `<details class="card tx"><summary>Your own notes from the meeting</summary><pre class="txt">${esc(v.typed_notes)}</pre></details>` : ""}</div>
+      <aside class="card file-it"><h3>File it</h3>
+        <label>Matter</label><div id="fmat"></div>
+        <div id="fsug"></div>
+        <label class="tick"><input type="checkbox" id="fkt" ${v.transcript ? "checked" : "disabled"}> Keep the typed-out recording on the file</label>
+        ${v.source === "pasted" ? "" : `<label class="tick"><input type="checkbox" id="fka"> Keep the sound recording on the file</label>`}
+        <button id="fsave" class="full">Save to the matter</button>
+        <button id="fdel" class="link danger full">Throw it away</button>
+        <p class="fine">AI cost for this note: £${(v.cost_gbp || 0).toFixed(2)}</p></aside></div>`;
+  const drawNote = () => { $("#nbody").innerHTML = S.edit ? `<textarea id="nta" rows="26">${esc(S.note)}</textarea><p class="fine">Headings start with ##. Lines starting with - are bullets.</p>` : renderMd(S.note);
+    $("#nedit").textContent = S.edit ? "Done" : "Change the wording";
+    if (S.edit) $("#nta").oninput = (e) => (S.note = e.target.value); };
+  $("#nedit").onclick = () => { S.edit = !S.edit; drawNote(); };
+  drawNote();
+  const drawMatter = () => {
+    $("#fmat").innerHTML = S.matter ? `<div class="chosen">${esc(S.matter.ref)} ${esc(S.matter.client)}<small>${esc(S.matter.title)}</small><button class="link" id="fmch">Change</button></div>
+      ${!v.matter_id && v.suggested_matter_id === S.matter.id ? `<p class="fine">Vellum worked this out from what was said. Check it's right.</p>` : ""}`
+      : `<input id="fmq" placeholder="Type a client or reference" autocomplete="off"><div class="pick" id="fmql"></div><p class="fine">Vellum couldn't tell which matter this was about.</p>`;
+    if (S.matter) $("#fmch").onclick = () => { S.matter = null; drawMatter(); };
+    else { const get = matterPicker($("#fmq"), $("#fmql")); $("#fmql").addEventListener("click", () => setTimeout(async () => { const mid = get(); if (mid) { const mm = await api("/api/matters/" + mid); S.matter = { id: mm.id, ref: mm.ref, client: mm.client.name, title: mm.title }; drawMatter(); } }, 0)); }
+  };
+  drawMatter();
+  const who = (sel) => `<select data-f="person">${people.map((p) => `<option ${p === sel ? "selected" : ""}>${esc(p)}</option>`).join("")}</select>`;
+  const row = (s, i) => {
+    const box = `<input type="checkbox" data-i="${i}" ${s.on ? "checked" : ""}>`;
+    if (s.kind === "time") return `<div class="sg">${box}<div class="grow"><b>Record the time</b><div class="sg-row"><input type="number" min="6" step="6" data-f="minutes" value="${s.minutes}" class="mins"> minutes (${Math.ceil(s.minutes / 6)} units)</div><input data-f="description" value="${esc(s.description)}"></div></div>`;
+    if (s.kind === "todo") return `<div class="sg">${box}<div class="grow"><b>To-do</b><input data-f="title" value="${esc(s.title)}"><div class="sg-row"><input type="date" data-f="due_date" value="${esc(s.due_date || "")}">${who(s.person)}</div></div></div>`;
+    if (s.kind === "keydate") return `<div class="sg">${box}<div class="grow"><b>Key date <span class="pc-star">★</span></b><input data-f="title" value="${esc(s.title)}"><div class="sg-row"><input type="date" data-f="due_date" value="${esc(s.due_date)}"></div></div></div>`;
+    if (s.kind === "need") return `<div class="sg">${box}<div class="grow"><b>Ask the client for</b><ul class="sg-list">${s.items.map((t) => `<li>${esc(t)}</li>`).join("")}</ul><div class="fine">They go on the matter's checklist, so chasers can ask for them.</div></div></div>`;
+    if (s.kind === "stage") return `<div class="sg">${box}<div class="grow"><b>Move the matter on</b><div>to “${esc(s.stage)}”</div></div></div>`;
+    return "";
+  };
+  $("#fsug").innerHTML = S.sugg.length ? `<div class="sg-head">Also do these <span class="muted">(untick anything you don't want)</span></div>${S.sugg.map(row).join("")}` : "";
+  $("#fsug").addEventListener("input", (e) => {
+    const sg = e.target.closest(".sg"); if (!sg) return;
+    const i = +sg.querySelector("[data-i]").dataset.i;
+    if (e.target.dataset.i !== undefined) S.sugg[i].on = e.target.checked;
+    else if (e.target.dataset.f) { S.sugg[i][e.target.dataset.f] = e.target.type === "number" ? +e.target.value : e.target.value;
+      if (e.target.dataset.f === "minutes") e.target.parentElement.lastChild.textContent = ` minutes (${Math.ceil((+e.target.value || 0) / 6)} units)`; }
+  });
+  $("#fdel").onclick = async () => { if (!confirm("Throw this note away? The recording is deleted too.")) return; await api(`/api/meetings/${id}`, { method: "DELETE" }); toast("Thrown away"); location.hash = "#/"; };
+  $("#fsave").onclick = async () => {
+    if (!S.matter) return toast("Choose the matter first.", true);
+    const btn = $("#fsave"); btn.disabled = true; btn.textContent = "Saving…";
+    try {
+      const r = await api(`/api/meetings/${id}/save`, { method: "POST", body: { matter_id: S.matter.id, note: S.note, picks: S.sugg.filter((s) => s.on),
+        keep_transcript: $("#fkt").checked, keep_audio: !!$("#fka")?.checked } });
+      toast("Saved to " + S.matter.ref + (r.done.length ? ". " + r.done.join(", ") : ""));
+      viewMeeting(id);
+    } catch (e) { toast(e.message, true); btn.disabled = false; btn.textContent = "Save to the matter"; }
+  };
+}
+async function tellRecap(v) {
+  const m = await api("/api/matters/" + v.matter.id);
+  const first = (m.client.name || "").split(" ")[0];
+  sendToClient(m, { subject: `Our ${v.kind === "call" ? "call" : "meeting"} today`, body: `Dear ${first},\n\nThank you for your time today. Here is a short recap.\n\n${v.client_summary}\n\nPlease get in touch if anything here isn't right.\n\nKind regards,\n${ME.name}` },
+    { kind: "update", title: "Send the client a recap" });
+}
+
 boot();
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js");

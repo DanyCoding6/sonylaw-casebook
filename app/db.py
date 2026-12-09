@@ -139,6 +139,9 @@ def init():
         for col in ("ocr_name", "ocr_status"):
             if col not in dcols:
                 c.execute(f"ALTER TABLE documents ADD COLUMN {col} TEXT")
+        # The app's old name shown as the author of automatic entries.
+        c.execute("UPDATE tasks SET created_by='Vellum' || substr(created_by, 9) WHERE created_by LIKE 'Casebook%'")
+        c.execute("UPDATE documents SET uploaded_by='Vellum' || substr(uploaded_by, 9) WHERE uploaded_by LIKE 'Casebook%'")
 
 
 def setting(key, default=""):

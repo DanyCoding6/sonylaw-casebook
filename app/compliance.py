@@ -45,6 +45,9 @@ def init():
                          ("closing_note", "TEXT"), ("destroyed_at", "TEXT")):
             if col not in [r[1] for r in c.execute("PRAGMA table_info(matters)")]:
                 c.execute(f"ALTER TABLE matters ADD COLUMN {col} {typ}")
+        for col in ("pep", "sanctions"):        # money laundering checks: politically exposed person, UK Sanctions List
+            if col not in [r[1] for r in c.execute("PRAGMA table_info(id_checks)")]:
+                c.execute(f"ALTER TABLE id_checks ADD COLUMN {col} TEXT")
 
 
 def today():

@@ -131,13 +131,19 @@ async def register(request: Request):
 
 PAGE = """<!DOCTYPE html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Connect Claude to Vellum</title><style>
-body{{font-family:"Segoe UI",system-ui,sans-serif;background:#e6dab8;color:#26221b;display:grid;place-items:center;min-height:100vh;margin:0}}
-.box{{background:#f6efdc;border:1px solid #d9cca6;border-radius:14px;padding:28px;width:100%;max-width:400px;box-shadow:0 12px 40px rgba(16,24,40,.12)}}
-h1{{font-size:20px;margin:0 0 6px}}p{{color:#6b6352;font-size:14px}}label{{display:block;font-size:13px;font-weight:600;margin:12px 0 4px}}
-input{{width:100%;box-sizing:border-box;font:inherit;padding:10px;border:1px solid #cdbf97;border-radius:8px;background:#fbf7ec}}
-button{{margin-top:18px;width:100%;font:inherit;font-weight:600;background:#1f4e8c;color:#fffaf0;border:0;border-radius:8px;padding:11px;cursor:pointer}}
-.err{{background:#fcefec;color:#b4321f;padding:9px 11px;border-radius:8px;font-size:14px}}.mark{{width:38px;height:38px;border-radius:9px;background:#172a45;display:grid;place-items:center;font:400 22px Georgia,serif;color:#efe3c2;margin-bottom:14px}}
-ul{{font-size:13.5px;color:#3f392d;padding-left:18px}}</style></head><body><form class="box" method="post">
+@font-face{{font-family:"Vellum Sans";src:url(/static/fonts/sans.woff2) format("woff2");font-weight:200 900}}
+@font-face{{font-family:"Vellum Serif";src:url(/static/fonts/serif.woff2) format("woff2");font-weight:200 900}}
+body{{font:15px/1.5 "Vellum Sans","Segoe UI",system-ui,sans-serif;background:#ede6d4;color:#1c1913;display:grid;place-items:center;min-height:100vh;margin:0}}
+.box{{background:#faf6ec;border:1px solid #d9cdb1;border-radius:10px;padding:28px;width:100%;max-width:400px;box-sizing:border-box}}
+h1{{font:600 24px/1.2 "Vellum Serif",Georgia,serif;margin:14px 0 6px}}p{{color:#6c6350;font-size:14px}}
+label{{display:block;font-size:13px;font-weight:600;margin:12px 0 4px;color:#3f382c}}
+input{{width:100%;box-sizing:border-box;font:inherit;padding:9px 10px;border:1px solid #c9bb98;border-radius:6px;background:#fffcf5}}
+input:focus{{outline:2px solid rgba(29,76,138,.28);border-color:#1d4c8a}}
+button{{margin-top:18px;width:100%;font:inherit;font-weight:600;background:#13223a;color:#f7f1e3;border:0;border-radius:6px;padding:10px;cursor:pointer}}
+button:hover{{background:#22375a}}
+.err{{background:#f4e0da;color:#a3302a;padding:9px 11px;border-radius:6px;font-size:14px}}
+.mark{{width:36px;height:36px;border-radius:8px;background:#13223a;display:grid;place-items:center;font:500 21px "Vellum Serif",Georgia,serif;color:#ece5d3}}
+ul{{font-size:14px;color:#3f382c;padding-left:18px}}</style></head><body><form class="box" method="post">
 <div class="mark">V</div><h1>Connect Claude to Vellum</h1>
 <p>Claude ({host}) is asking to use Vellum as you. It will be able to:</p>
 <ul><li>search and read matters, documents, emails and WhatsApp chats</li><li>see and add to your to-do list, file notes and time</li>
@@ -147,12 +153,17 @@ ul{{font-size:13.5px;color:#3f392d;padding-left:18px}}</style></head><body><form
 <label>6-digit code from your authenticator app</label><input name="code" inputmode="numeric" autocomplete="one-time-code" required>
 {hidden}<button>Allow</button></form></body></html>"""
 
+# After "Allow" the browser is sent back to Claude, so the form may hand over to claude.ai / claude.com only.
+PAGE_CSP = ("default-src 'none'; style-src 'unsafe-inline'; font-src 'self'; "
+            "form-action 'self' https://claude.ai https://claude.com; frame-ancestors 'none'; base-uri 'none'")
+
 
 def _page(params: dict, err: str = ""):
     hidden = "".join(f'<input type="hidden" name="{k}" value="{html.escape(v)}">' for k, v in params.items())
     host = urllib.parse.urlparse(params.get("redirect_uri", "")).hostname or "?"
     return HTMLResponse(PAGE.format(host=html.escape(host), hidden=hidden,
-                                    err=f'<div class="err">{html.escape(err)}</div>' if err else ""))
+                                    err=f'<div class="err">{html.escape(err)}</div>' if err else ""),
+                        headers={"Content-Security-Policy": PAGE_CSP})
 
 
 AUTH_KEYS = ("client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "scope", "response_type", "resource")
@@ -174,8 +185,7 @@ def authorize(request: Request, username: str = Form(...), password: str = Form(
               client_id: str = Form(...), redirect_uri: str = Form(...), state: str = Form(""),
               code_challenge: str = Form(...), code_challenge_method: str = Form("S256"), scope: str = Form(""),
               response_type: str = Form("code"), resource: str = Form("")):
-    import pyotp
-    from .main import FAILS
+    from .main import FAILS, code_ok
     params = dict(client_id=client_id, redirect_uri=redirect_uri, state=state, code_challenge=code_challenge,
                   code_challenge_method=code_challenge_method, scope=scope, response_type=response_type, resource=resource)
     if not _registered(client_id, redirect_uri):
@@ -185,8 +195,7 @@ def authorize(request: Request, username: str = Form(...), password: str = Form(
     if len(recent) >= 5:
         return _page(params, "Too many wrong attempts. Wait 15 minutes and try again.")
     u = db.one("SELECT * FROM users WHERE username=?", name)
-    ok = bool(u) and crypto.check_pw(password, u["pw_hash"]) and bool(u["totp_secret"]) \
-        and pyotp.TOTP(u["totp_secret"]).verify(code.replace(" ", ""), valid_window=1)
+    ok = bool(u) and crypto.check_pw(password, u["pw_hash"]) and bool(u["totp_secret"]) and code_ok(u, code)
     if not ok:
         FAILS[name] = recent + [time.time()]
         db.audit(name, "claude_connect_failed")

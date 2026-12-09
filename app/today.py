@@ -49,6 +49,7 @@ WORDS = {
     "login_failed": ("Failed sign-in", "failed to sign in"),
     "login_failed_code": ("Failed sign-in", "entered a wrong 6-digit code"),
     "ask_action": ("Done with Ask Vellum", "asked Vellum to"),
+    "meeting_note_saved": ("Meeting note filed", "filed"),
 }
 ALERT_ACTIONS = {k for k in WORDS if k not in ("login_failed", "login_failed_code", "settings_changed", "staff_added",
                                                "staff_removed", "export_everything", "export_downloaded")}
@@ -153,6 +154,13 @@ def priorities(u, check_count: int = 0) -> dict:
     if check_count:
         top.append({"kind": "check", "title": f"{check_count} draft{'s' if check_count != 1 else ''} waiting for you to check",
                     "detail": "Letters, notes and forms the AI made. Nothing goes out until a person approves it.", "due": today_s, "urgent": False})
+    from . import meetings
+    for mt in meetings.waiting_for(u):
+        label = {"ready": "Meeting note ready for you to check", "failed": "A meeting note couldn't be written",
+                 "transcribing": "Meeting note being typed out", "writing": "Meeting note being written"}[mt["status"]]
+        top.append({"kind": "meeting", "title": label + (f": {mt['title']}" if mt["title"] else ""), "href": f"#/meeting/{mt['id']}",
+                    "detail": "Nothing goes on the file until you check it and press Save.", "due": today_s, "urgent": False,
+                    "time": (mt["started_local"] or "")[11:16]})
     top.sort(key=lambda x: (-(x.get("late") or 0), x["kind"] != "keydate", x.get("due") or "9999", x.get("time") or "", not x["urgent"]))
     upcoming.sort(key=lambda x: (x.get("due") or "9999", x.get("time") or ""))
     return {"top": top, "upcoming": upcoming}

@@ -327,9 +327,9 @@ def describe(name, a, u) -> str:
     raise ValueError(f"Unknown change {name}")
 
 
-def do(name, a, u) -> str:
+def do(name, a, u, via: str | None = None) -> str:
     who = u["name"]
-    via = f"{who} (Ask Vellum)"
+    via = via or f"{who} (Ask Vellum)"
     if name == "add_todo":
         p = _person(a.get("person"), who)
         mid = _matter(a["matter_id"])["id"] if a.get("matter_id") else None

@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, crypto, bundles, ai, commands, ocr, backup, search, emails, migrate, practice, accounts, voice, lawupdates, mailsync, assistant, playbook, whatsapp, officeaddin, workspace, currency, deadlines, clientcare, enquiries, today
+from . import db, crypto, bundles, ai, commands, ocr, backup, search, emails, migrate, practice, accounts, voice, lawupdates, mailsync, assistant, playbook, whatsapp, officeaddin, workspace, currency, deadlines, clientcare, enquiries, today, meetings
 from . import ask as askv
 from . import export as exporter
 from . import currency as currency_mod
@@ -39,6 +39,7 @@ def _startup():
     enquiries.init()
     today.init()
     askv.init()
+    meetings.init()
     if os.environ.get("CASEBOOK_NO_WARMUP") != "1":
         voice.warm_up()
     mcpserver.init()
@@ -65,21 +66,70 @@ def _startup():
         xero.start()
 
 
+# Only Vellum's own files may run as script, nothing may be loaded from other websites, and no other
+# site may frame Vellum or post to it. Inline styles stay allowed (they can't run code).
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+       "media-src 'self' blob:; font-src 'self'; connect-src 'self'; frame-src 'self' blob:; worker-src 'self'; "
+       "manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'")
+CSP_WORD = ("default-src 'self'; script-src 'self' 'unsafe-inline' https://appsforoffice.microsoft.com; "
+            "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'")
+CHANGES = {"POST", "PUT", "PATCH", "DELETE"}
+
+
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
+    path = request.url.path
+    if request.method in CHANGES and path.startswith("/api/"):
+        # Belt and braces with the SameSite cookie: a change must come from a Vellum page.
+        site = request.headers.get("sec-fetch-site", "")
+        origin = request.headers.get("origin", "")
+        host = request.headers.get("host", "")
+        if site == "cross-site" or (origin and urllib.parse.urlparse(origin).netloc != host):
+            from fastapi.responses import JSONResponse
+            return JSONResponse({"detail": "That request didn't come from Vellum, so it was refused."}, 403)
     resp = await call_next(request)
-    resp.headers["X-Frame-Options"] = "SAMEORIGIN"
-    resp.headers["X-Content-Type-Options"] = "nosniff"
-    resp.headers["Referrer-Policy"] = "no-referrer"
-    resp.headers["Cache-Control"] = "no-store"
+    h = resp.headers
+    h["X-Frame-Options"] = "SAMEORIGIN"
+    h["X-Content-Type-Options"] = "nosniff"
+    h["Referrer-Policy"] = "no-referrer"
+    h["Cross-Origin-Opener-Policy"] = "same-origin"
+    h["Permissions-Policy"] = "camera=(), geolocation=(), payment=(), usb=(), microphone=(self), display-capture=(self)"
+    if "content-security-policy" not in h:
+        h["Content-Security-Policy"] = CSP_WORD if path.startswith("/office/") else CSP
+    if os.environ.get("CASEBOOK_HTTPS") == "1" or request.url.scheme == "https":
+        h["Strict-Transport-Security"] = "max-age=31536000"
+    if path.startswith("/static/fonts/"):
+        h["Cache-Control"] = "public, max-age=31536000, immutable"     # never change; saves a download per page
+    elif path.startswith("/static/"):
+        h["Cache-Control"] = "no-cache"                                # check for a newer copy, reuse if unchanged
+    elif "cache-control" not in h or path.startswith("/api/"):
+        h["Cache-Control"] = "no-store"                                # client data is never kept in the browser's cache
     return resp
 
 
+SESSION_HOURS = 12          # sign in again at least twice a day
+
+
+def idle_minutes() -> int:
+    try:
+        return max(5, min(480, int(db.setting("idle_minutes", "60") or 60)))
+    except ValueError:
+        return 60
+
+
 def user(request: Request) -> dict:
+    import time
     tok = request.cookies.get("cb_session")
     u = SESSIONS.get(tok or "")
     if not u:
         raise HTTPException(401, "Please sign in")
+    now = time.time()
+    if now - u.get("_at", now) > SESSION_HOURS * 3600 or now - u.get("_seen", now) > idle_minutes() * 60:
+        SESSIONS.pop(tok, None)
+        db.audit(u["username"], "signed_out_idle")
+        raise HTTPException(401, "You were signed out because Vellum wasn't used for a while. Please sign in again.")
+    if request.headers.get("x-background") != "1":     # badge counts checking in the background don't count as use
+        u["_seen"] = now
     return u
 
 
@@ -103,12 +153,36 @@ FAILS: dict[str, list] = {}     # username -> recent failure times (slows down p
 
 
 def _start_session(u, response):
+    import time
     tok = secrets.token_urlsafe(32)
-    SESSIONS[tok] = {"id": u["id"], "username": u["username"], "name": u["name"], "role": u["role"]}
+    SESSIONS[tok] = {"id": u["id"], "username": u["username"], "name": u["name"], "role": u["role"],
+                     "_at": time.time(), "_seen": time.time()}
     response.set_cookie("cb_session", tok, httponly=True, samesite="strict",
                         secure=os.environ.get("CASEBOOK_HTTPS") == "1", max_age=12 * 3600)
     db.audit(u["username"], "login")
-    return SESSIONS[tok]
+    return _public(SESSIONS[tok])
+
+
+def _public(u: dict) -> dict:
+    return {k: v for k, v in u.items() if not k.startswith("_")}
+
+
+USED_CODES: dict[tuple, float] = {}     # (user id, code) -> when used: each 6-digit code works once
+
+
+def code_ok(u: dict, code: str) -> bool:
+    import time
+    import pyotp
+    code = (code or "").replace(" ", "")
+    now = time.time()
+    for k in [k for k, t in USED_CODES.items() if now - t > 120]:
+        USED_CODES.pop(k, None)
+    if not u.get("totp_secret") or (u["id"], code) in USED_CODES:
+        return False
+    if not pyotp.TOTP(u["totp_secret"]).verify(code, valid_window=1):
+        return False
+    USED_CODES[(u["id"], code)] = now
+    return True
 
 
 @app.post("/api/login")
@@ -131,11 +205,11 @@ def login(body: Login, response: Response, request: Request):
     if not u["totp_secret"]:
         # first sign-in: must set up the authenticator app before going any further
         tok = secrets.token_urlsafe(32)
-        PENDING[tok] = {"id": u["id"], "secret": pyotp.random_base32()}
+        PENDING[tok] = {"id": u["id"], "secret": pyotp.random_base32(), "at": time.time()}
         return {"setup_2fa": tok}
     if not body.code:
         return {"need_code": True}
-    if not pyotp.TOTP(u["totp_secret"]).verify(body.code.replace(" ", ""), valid_window=1):
+    if not code_ok(u, body.code):
         FAILS[name] = recent + [time.time()]
         FAILS[ip].append(time.time())
         db.audit(name, "login_failed_code", None, ip[3:])
@@ -144,14 +218,25 @@ def login(body: Login, response: Response, request: Request):
     return _start_session(u, response)
 
 
+def _pending(tok: str):
+    """A half-finished authenticator set-up lasts 10 minutes."""
+    import time
+    p = PENDING.get(tok or "")
+    if p and time.time() - p.get("at", 0) > 600:
+        PENDING.pop(tok, None)
+        return None
+    return p
+
+
 @app.get("/api/2fa/qr/{tok}")
 def twofa_qr(tok: str):
     import pyotp, qrcode, qrcode.image.svg
-    p = PENDING.get(tok)
+    p = _pending(tok)
     if not p:
         raise HTTPException(404)
     u = db.one("SELECT username FROM users WHERE id=?", p["id"])
-    uri = pyotp.TOTP(p["secret"]).provisioning_uri(name=u["username"], issuer_name="Vellum Sony Law")
+    uri = pyotp.TOTP(p["secret"]).provisioning_uri(
+        name=u["username"], issuer_name=("Vellum " + db.setting("firm_name", "")).strip())
     buf = io.BytesIO()
     qrcode.make(uri, image_factory=qrcode.image.svg.SvgPathImage).save(buf)
     return Response(buf.getvalue(), media_type="image/svg+xml")
@@ -165,7 +250,7 @@ class TwoFA(BaseModel):
 @app.post("/api/2fa/confirm")
 def twofa_confirm(body: TwoFA, response: Response):
     import pyotp
-    p = PENDING.get(body.token)
+    p = _pending(body.token)
     if not p:
         raise HTTPException(400, "This set-up has expired. Sign in again.")
     if not pyotp.TOTP(p["secret"]).verify(body.code.replace(" ", ""), valid_window=1):
@@ -179,7 +264,9 @@ def twofa_confirm(body: TwoFA, response: Response):
 
 @app.post("/api/logout")
 def logout(request: Request, response: Response):
-    SESSIONS.pop(request.cookies.get("cb_session", ""), None)
+    gone = SESSIONS.pop(request.cookies.get("cb_session", ""), None)
+    if gone:
+        db.audit(gone["username"], "logout")
     response.delete_cookie("cb_session")
     return {"ok": True}
 
@@ -217,7 +304,8 @@ def _check_pw(pw):
 @app.get("/api/setup-needed")
 def setup_needed():
     f = os.environ.get("CASEBOOK_SETUP_CODE_FILE")
-    return {"needed": not db.one("SELECT 1 FROM users"), "code": bool(f and os.path.exists(f))}
+    return {"needed": not db.one("SELECT 1 FROM users"), "code": bool(f and os.path.exists(f)),
+            "firm": db.setting("firm_name", "")}
 
 
 @app.post("/api/setup")
@@ -595,7 +683,7 @@ def make_invoice(mid: int, body: InvoiceIn, u=Depends(user)):
 
 # ---------- firm settings & letter templates ----------
 
-SETTING_KEYS = ("firm_name", "firm_address", "firm_sra", "firm_vat", "firm_bank", "hourly_rate", "invoice_start", "phone_url", "bookings_ics_url", "oanda_api_key", "retention_years", "address_api_key")
+SETTING_KEYS = ("firm_name", "firm_address", "firm_sra", "firm_vat", "firm_bank", "hourly_rate", "invoice_start", "phone_url", "bookings_ics_url", "oanda_api_key", "retention_years", "address_api_key", "idle_minutes")
 
 
 @app.get("/api/admin/settings")
@@ -699,7 +787,7 @@ def make_letter(mid: int, body: LetterIn, u=Depends(user)):
 
 @app.get("/api/me")
 def me(u=Depends(user)):
-    return {**u, "ai": ai.available()}
+    return {**_public(u), "ai": ai.available(), "firm": db.setting("firm_name", ""), "idle_minutes": idle_minutes()}
 
 
 # ---------------- dashboard ----------------
@@ -1079,7 +1167,7 @@ def version_file(vid: int, u=Depends(user)):
     db.audit(u["username"], "document_viewed", d["matter_id"], f"{d['filename']} (earlier version)")
     stem, _, ext = d["filename"].rpartition(".")
     return Response(crypto.load(v["stored_name"]), media_type=d["mime"] or "application/octet-stream",
-                    headers={"Content-Disposition": f'attachment; filename="{stem} (earlier version {v["replaced_at"][:10]}).{ext}"'})
+                    headers={"Content-Disposition": _disp("attachment", f'{stem} (earlier version {v["replaced_at"][:10]}).{ext}')})
 
 
 # ---------------- Vellum Assistant ----------------
@@ -1339,6 +1427,14 @@ def _safe_name(s: str) -> str:
     return re.sub(r'[\\/:*?"<>|\r\n]+', " ", s).strip()[:120]
 
 
+def _disp(kind: str, name: str) -> str:
+    """Content-Disposition that copes with any filename (Urdu, Arabic, quotes) without breaking the header."""
+    from urllib.parse import quote
+    name = re.sub(r'[\r\n]+', " ", name)
+    plain = re.sub(r'[^\x20-\x7e]|["\\]', "_", name)
+    return f"{kind}; filename=\"{plain}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
 def store_upload(mid: int, filename: str, data: bytes, mime, u, label: str = "Email") -> list[dict]:
     """Emails are saved with their date and subject in the name, and each attachment separately."""
     low = filename.lower()
@@ -1420,11 +1516,25 @@ def download(did: int, download: int = 0, u=Depends(user)):
     data = crypto.load(d["stored_name"])
     db.audit(u["username"], "sensitive_document_viewed" if d["sensitive"] else "document_viewed",
              d["matter_id"], d["filename"])
-    disp = "attachment" if download else "inline"
+    mime = (d["mime"] or "application/octet-stream").split(";")[0].strip().lower()
+    # Only types that can't carry scripts open inside Vellum. Anything else (a web page or SVG sent
+    # by email, say) is downloaded instead, so it can never run with a member of staff's sign-in.
+    disp = "inline" if not download and _inline_ok(mime) else "attachment"
     if d["filename"].lower().endswith(".docx"):
         data = officeaddin.stamp_docx(data, did)     # so the Word add-in knows where to save it back
-    return Response(data, media_type=d["mime"] or "application/octet-stream",
-                    headers={"Content-Disposition": f'{disp}; filename="{d["filename"]}"'})
+    if mime.startswith("text/"):
+        mime = "text/plain; charset=utf-8" if disp == "inline" else mime
+    headers = {"Content-Disposition": _disp(disp, d["filename"])}
+    if mime != "application/pdf":       # the browser's own PDF viewer needs its defaults
+        headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'self'"
+    return Response(data, media_type=mime, headers=headers)
+
+
+INLINE_OK = {"application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "text/plain"}
+
+
+def _inline_ok(mime: str) -> bool:
+    return mime in INLINE_OK or mime.startswith(("audio/", "video/"))
 
 
 @app.patch("/api/documents/{did}")
@@ -1544,7 +1654,7 @@ def document_list_pdf(mid: int, u=Depends(user)):
          Paragraph(f"Document list printed {practice.ukdate(date.today())}: {len(m['documents'])} documents", st["Normal"]), Spacer(1, 8), t])
     db.audit(u["username"], "document_list_printed", mid)
     return Response(buf.getvalue(), media_type="application/pdf",
-                    headers={"Content-Disposition": f'inline; filename="{m["ref"]} document list.pdf"'})
+                    headers={"Content-Disposition": _disp("inline", f'{m["ref"]} document list.pdf')})
 
 
 # ---------------- new email (opens in Outlook, ready to send) ----------------
@@ -1610,7 +1720,7 @@ def email_eml(mid: int, body: EmailDraftIn, u=Depends(user)):
                            filename=d["filename"])
     db.audit(u["username"], "email_drafted", mid, subj[:150])
     return Response(msg.as_bytes(), media_type="message/rfc822",
-                    headers={"Content-Disposition": f'attachment; filename="{_safe_name(subj)[:60] or "email"}.eml"'})
+                    headers={"Content-Disposition": _disp("attachment", f'{_safe_name(subj)[:60] or "email"}.eml')})
 
 
 # ---------------- cards: everyone else on a matter ----------------
@@ -1951,7 +2061,7 @@ def export_cashbook(u=Depends(admin)):
                     t["reference"] or "", t["bill"] or "", f"{t['amount_pence'] / 100:.2f}", t["created_by"], t["id"]])
     db.audit(u["username"], "accounts_exported")
     return Response(buf.getvalue(), media_type="text/csv",
-                    headers={"Content-Disposition": f'attachment; filename="casebook-cashbook-{date.today().isoformat()}.csv"'})
+                    headers={"Content-Disposition": _disp("attachment", f'vellum-cashbook-{date.today().isoformat()}.csv')})
 
 
 # ---------------- bundles ----------------
@@ -2145,7 +2255,7 @@ def bundle_pdf(bid: int, u=Depends(user)):
     db.audit(u["username"], "bundle_generated", m["id"], f"{b['name']} {report['total_pages']}pp")
     safe = re.sub(r"[^\w\-]+", "_", f"{m['court_ref'] or m['ref']}_{b['name']}")
     return Response(pdf, media_type="application/pdf", headers={
-        "Content-Disposition": f'inline; filename="{safe}.pdf"',
+        "Content-Disposition": _disp("inline", f"{safe}.pdf"),
         "X-Bundle-Report": str(report["total_pages"]) + " pages; " + " | ".join(report["warnings"])})
 
 
@@ -2789,11 +2899,20 @@ def add_id_check(cid: int, body: dict, u=Depends(user)):
     _need(body, "documents", "risk")
     if body["risk"] not in ("Low", "Medium", "High"):
         raise HTTPException(400, "Choose low, medium or high risk")
-    db.run("""INSERT INTO id_checks(client_id, matter_id, documents, address_doc, met_in_person, risk, risk_notes, funds_source, checked_by, checked_on)
-              VALUES (?,?,?,?,?,?,?,?,?,?)""", cid, body.get("matter_id") or None, body["documents"], body.get("address_doc"),
-           1 if body.get("met_in_person", True) else 0, body["risk"], body.get("risk_notes"), body.get("funds_source"),
-           u["name"], body.get("checked_on") or date.today().isoformat())
-    db.audit(u["username"], "id_checked", body.get("matter_id") or None, f"client {cid}: {body['risk']} risk")
+    pep = body.get("pep") or "No"
+    sanctions = body.get("sanctions") or "Not checked"
+    if pep not in ("No", "Yes") or sanctions not in ("Not on the list", "Possible match", "Not checked"):
+        raise HTTPException(400, "Answer the politically exposed person and sanctions questions")
+    risk = body["risk"]
+    if pep == "Yes" or sanctions == "Possible match":
+        risk = "High"          # enhanced checks and a senior person's sign-off are needed before any work
+    db.run("""INSERT INTO id_checks(client_id, matter_id, documents, address_doc, met_in_person, risk, risk_notes, funds_source,
+              checked_by, checked_on, pep, sanctions) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+           cid, body.get("matter_id") or None, body["documents"], body.get("address_doc"),
+           1 if body.get("met_in_person", True) else 0, risk, body.get("risk_notes"), body.get("funds_source"),
+           u["name"], body.get("checked_on") or date.today().isoformat(), pep, sanctions)
+    db.audit(u["username"], "id_checked", body.get("matter_id") or None,
+             f"client {cid}: {risk} risk" + ("; PEP" if pep == "Yes" else "") + ("; possible sanctions match" if sanctions == "Possible match" else ""))
     return compliance.id_status(cid)
 
 
@@ -3043,7 +3162,7 @@ def quote_file(eid: int, u=Depends(user)):
     if not e["quote_stored"]:
         raise HTTPException(404, "No quote yet")
     return Response(crypto.load(e["quote_stored"]), media_type="application/pdf",
-                    headers={"Content-Disposition": f'inline; filename="Quote - {_safe_name(e["name"])}.pdf"'})
+                    headers={"Content-Disposition": _disp("inline", f'Quote - {_safe_name(e["name"])}.pdf')})
 
 
 @app.get("/api/enquiries/{eid}/quote.eml")
@@ -3053,7 +3172,7 @@ def quote_eml(eid: int, u=Depends(user)):
     except ValueError as e:
         raise HTTPException(400, str(e))
     db.audit(u["username"], "quote_emailed", None, name)
-    return Response(raw, media_type="message/rfc822", headers={"Content-Disposition": f'attachment; filename="{_safe_name(name)}"'})
+    return Response(raw, media_type="message/rfc822", headers={"Content-Disposition": _disp("attachment", f'{_safe_name(name)}')})
 
 
 @app.get("/api/enquiries-report")
@@ -3146,7 +3265,7 @@ def export_matter(mid: int, u=Depends(user)):
     m = matter_or_404(mid)
     db.audit(u["username"], "matter_exported", mid, m["ref"])
     return Response(exporter.matter_zip(mid), media_type="application/zip",
-                    headers={"Content-Disposition": f'attachment; filename="{_safe_name(m["ref"])} - whole file.zip"'})
+                    headers={"Content-Disposition": _disp("attachment", f'{_safe_name(m["ref"])} - whole file.zip')})
 
 
 # ---------------- Today: priorities, alerts, firm feed; following matters ----------------
@@ -3248,6 +3367,156 @@ def ask_delete(cid: int, u=Depends(user)):
         raise HTTPException(400, "Wait until it has finished")
     db.run("DELETE FROM ask_msgs WHERE chat_id=?", cid)
     db.run("DELETE FROM ask_chats WHERE id=?", cid)
+    return {"ok": True}
+
+
+# ---------------- Meeting and call notes ----------------
+
+def _meeting(mid: int, u) -> dict:
+    m = db.one("SELECT * FROM meetings WHERE id=?", mid)
+    if not m or (m["user_id"] != u["id"] and u["role"] != "admin"):
+        raise HTTPException(404, "No such meeting note")
+    return m
+
+
+class MeetingIn(BaseModel):
+    kind: str = "meeting"
+    matter_id: int | None = None
+    started_local: str = ""
+    consent: bool = False
+    transcript: str = ""
+    typed_notes: str = ""
+
+
+@app.post("/api/meetings")
+def meeting_start(body: MeetingIn, u=Depends(user)):
+    if body.matter_id:
+        matter_or_404(body.matter_id)
+    if body.kind != "note" and not body.consent:
+        raise HTTPException(400, "Tell everyone it's being recorded, then tick the box.")
+    if body.transcript.strip():
+        mid = meetings.from_text(u, body.kind, body.matter_id, body.started_local, body.transcript, body.typed_notes)
+        db.audit(u["username"], "meeting_transcript_pasted", body.matter_id, body.kind)
+        return {"id": mid}
+    if not voice.available():
+        raise HTTPException(400, "Recording isn't installed on this server. Upload a recording or paste a transcript instead.")
+    mid = meetings.start(u, body.kind, body.matter_id, body.started_local)
+    db.audit(u["username"], "meeting_recording_started", body.matter_id, f"{body.kind}; everyone told: {body.consent}")
+    return {"id": mid}
+
+
+@app.post("/api/meetings/{mid}/part")
+async def meeting_part(mid: int, seq: int = Form(...), start_s: float = Form(0), audio: UploadFile = File(...), u=Depends(user)):
+    m = _meeting(mid, u)
+    if m["status"] not in ("recording", "transcribing"):        # late parts can still arrive after Finish
+        raise HTTPException(400, "This recording has finished")
+    data = await audio.read()
+    if len(data) > 60_000_000:
+        raise HTTPException(400, "That part is too big")
+    ext = os.path.splitext(audio.filename or "")[1].lower() or ".webm"
+    meetings.add_part(mid, seq, start_s, data, ext if ext in voice.AUDIO_EXT else ".webm")
+    return {"ok": True}
+
+
+@app.post("/api/meetings/upload")
+async def meeting_upload(kind: str = Form("meeting"), matter_id: int | None = Form(None), started_local: str = Form(""),
+                         consent: bool = Form(False), audio: UploadFile = File(...), u=Depends(user)):
+    if matter_id:
+        matter_or_404(matter_id)
+    if not voice.available():
+        raise HTTPException(400, "Typing out recordings isn't installed on this server. Paste a transcript instead.")
+    name = audio.filename or "recording.m4a"
+    if not voice.is_audio(name, audio.content_type):
+        raise HTTPException(400, "That isn't a sound recording. Choose an audio file (for example .m4a, .mp3 or .wav).")
+    if kind != "note" and not consent:
+        raise HTTPException(400, "Confirm everyone knew the meeting was being recorded.")
+    data = await audio.read()
+    if len(data) > 400_000_000:
+        raise HTTPException(400, "That recording is too big (over 400 MB)")
+    mid = meetings.start(u, kind, matter_id, started_local, source="upload")
+    meetings.add_part(mid, 0, 0, data, os.path.splitext(name)[1].lower() or ".m4a")
+    try:
+        import av
+        with av.open(io.BytesIO(data)) as c:
+            secs = int((c.duration or 0) / 1_000_000)
+    except Exception:
+        secs = None
+    meetings.finish(mid, secs, 1)
+    db.audit(u["username"], "meeting_recording_uploaded", matter_id, name)
+    return {"id": mid}
+
+
+class MeetingPatch(BaseModel):
+    typed_notes: str | None = None
+    matter_id: int | None = None
+
+
+@app.patch("/api/meetings/{mid}")
+def meeting_patch(mid: int, body: MeetingPatch, u=Depends(user)):
+    _meeting(mid, u)
+    if body.typed_notes is not None:
+        db.run("UPDATE meetings SET typed_notes=? WHERE id=?", body.typed_notes[:20000], mid)
+    if body.matter_id:
+        matter_or_404(body.matter_id)
+        db.run("UPDATE meetings SET matter_id=? WHERE id=?", body.matter_id, mid)
+    return {"ok": True}
+
+
+class MeetingFinish(BaseModel):
+    seconds: int | None = None
+    parts: int | None = None
+
+
+@app.post("/api/meetings/{mid}/finish")
+def meeting_finish(mid: int, body: MeetingFinish, u=Depends(user)):
+    _meeting(mid, u)
+    meetings.finish(mid, body.seconds, body.parts)
+    return {"ok": True}
+
+
+@app.post("/api/meetings/{mid}/write-now")
+def meeting_write_now(mid: int, u=Depends(user)):
+    """Write the note with what has arrived (a part got lost), or try again after a failure."""
+    m = _meeting(mid, u)
+    if m["status"] in ("failed", "ready"):
+        db.run("UPDATE meetings SET status='transcribing', error=NULL WHERE id=?", mid)
+    meetings._maybe_write(mid, now=True)
+    return {"ok": True}
+
+
+@app.get("/api/meetings/{mid}")
+def meeting_get(mid: int, u=Depends(user)):
+    _meeting(mid, u)
+    return meetings.view(mid)
+
+
+class MeetingSave(BaseModel):
+    matter_id: int
+    note: str
+    picks: list[dict] = []
+    keep_transcript: bool = True
+    keep_audio: bool = False
+
+
+@app.post("/api/meetings/{mid}/save")
+def meeting_save(mid: int, body: MeetingSave, u=Depends(user)):
+    m = _meeting(mid, u)
+    if m["status"] != "ready":
+        raise HTTPException(400, "This note isn't ready to save" if m["status"] != "saved" else "This note is already on the file")
+    matter_or_404(body.matter_id)
+    try:
+        return meetings.save(mid, body.matter_id, body.note, body.picks, body.keep_transcript, body.keep_audio, u)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.delete("/api/meetings/{mid}")
+def meeting_delete(mid: int, u=Depends(user)):
+    m = _meeting(mid, u)
+    if m["status"] == "saved":
+        raise HTTPException(400, "This note is on the file. Delete the document there instead.")
+    meetings.discard(mid)
+    db.audit(u["username"], "meeting_discarded", m["matter_id"], m["kind"])
     return {"ok": True}
 
 
