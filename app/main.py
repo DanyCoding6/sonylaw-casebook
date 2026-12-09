@@ -15,7 +15,7 @@ from . import db, crypto, bundles, ai, commands, ocr, backup, search, emails, mi
 from . import ask as askv
 from . import export as exporter
 from . import currency as currency_mod
-from . import mcpserver, xero, compliance, address
+from . import mcpserver, xero, compliance, address, calwatch, meetbot
 import urllib.parse
 
 app = FastAPI(title="Vellum", docs_url=None, redoc_url=None)
@@ -40,6 +40,9 @@ def _startup():
     today.init()
     askv.init()
     meetings.init()
+    calwatch.init()
+    if os.environ.get("CASEBOOK_NO_CALWATCH") != "1":
+        calwatch.start()
     if os.environ.get("CASEBOOK_NO_WARMUP") != "1":
         voice.warm_up()
     mcpserver.init()
@@ -1807,7 +1810,121 @@ def conflicts(body: ConflictIn, u=Depends(user)):
 
 @app.get("/api/calendar")
 def calendar(start: str, end: str, u=Depends(user)):
-    return workspace.events(start, end)
+    out = workspace.events(start, end) + calwatch.events_for(u["id"], start, end)
+    linked = {e["meeting"]["id"] for e in out if e.get("meeting")}
+    # meeting notes made without the calendar (in the room, on the phone): shown where they happened
+    for m in db.rows("""SELECT id, user_id, user_name, kind, status, title, tldr, started_local, seconds, note_doc_id,
+                               COALESCE(saved_matter_id, matter_id) AS mid FROM meetings
+                        WHERE substr(started_local,1,10) BETWEEN ? AND ? AND status IN ('ready','saved')
+                        AND (user_id=? OR status='saved')""", start, end, u["id"]):
+        if m["id"] in linked:
+            continue
+        mt = db.one("SELECT m.ref, c.name FROM matters m JOIN clients c ON c.id=m.client_id WHERE m.id=?", m["mid"]) if m["mid"] else None
+        t = m["started_local"][11:16]
+        end_t = ""
+        if t and m["seconds"]:
+            hh, mm = map(int, t.split(":"))
+            fin = hh * 60 + mm + -(-int(m["seconds"]) // 60)
+            end_t = f"{min(fin // 60, 23):02d}:{fin % 60:02d}" if fin < 24 * 60 else ""
+        out.append({"date": m["started_local"][:10], "time": t, "end": end_t, "kind": "meeting", "title": m["title"] or meetings.KINDS[m["kind"]][1],
+                    "matter_id": m["mid"], "ref": mt["ref"] if mt else "", "client": mt["name"] if mt else "", "who": m["user_name"],
+                    "link": "", "platform": "", "attendees": [], "notetaker": False, "bot_status": "",
+                    "meeting": {"id": m["id"], "status": m["status"], "title": m["title"], "tldr": m["tldr"],
+                                "note_doc_id": m["note_doc_id"], "mine": m["user_id"] == u["id"]}})
+    for e in out:
+        if e.get("meeting") and "mine" not in e["meeting"]:
+            e["meeting"]["mine"] = True
+    return sorted(out, key=lambda e: (e["date"], e.get("kind") != "key date", e.get("time") or ""))
+
+
+# ---------- each person's own calendar and the notetaker ----------
+
+class MyCalendar(BaseModel):
+    ics_url: str | None = None
+    notetaker: str | None = None
+
+
+@app.get("/api/me/calendar")
+def my_calendar(u=Depends(user)):
+    r = db.one("SELECT ics_url, notetaker FROM users WHERE id=?", u["id"])
+    url = r["ics_url"] or ""
+    return {"connected": bool(url), "address": (url[:38] + "…" + url[-12:]) if len(url) > 60 else url,
+            "notetaker": r["notetaker"] or "ask", "problem": calwatch.problem(u["id"]), "bot_ready": meetbot.available(),
+            "firm": db.setting("firm_name", "")}
+
+
+@app.post("/api/me/calendar")
+def set_my_calendar(body: MyCalendar, u=Depends(user)):
+    if body.notetaker is not None:
+        if body.notetaker not in calwatch.MODES:
+            raise HTTPException(400, "Choose when the notetaker should join")
+        db.run("UPDATE users SET notetaker=? WHERE id=?", body.notetaker, u["id"])
+    if body.ics_url is not None:
+        url = body.ics_url.strip()
+        if url and not re.match(r"^https://[^\s]+$", url):
+            raise HTTPException(400, "Paste the secret address in iCal format. It starts with https://")
+        db.run("UPDATE users SET ics_url=? WHERE id=?", url or None, u["id"])
+        if not url:
+            db.run("DELETE FROM cal_events WHERE user_id=? AND meeting_id IS NULL", u["id"])
+            db.audit(u["username"], "calendar_disconnected")
+            return {"ok": True, "events": 0}
+        r = calwatch.sync(u["id"])
+        if not r.get("ok"):
+            raise HTTPException(400, r.get("error") or "Couldn't read that calendar")
+        db.audit(u["username"], "calendar_connected", None, f"{r['events']} events")
+        return {"ok": True, "events": r["events"]}
+    db.audit(u["username"], "notetaker_setting", None, body.notetaker or "")
+    return {"ok": True}
+
+
+def _cal_event(eid: int, u) -> dict:
+    ev = db.one("SELECT * FROM cal_events WHERE id=?", eid)
+    if not ev or ev["user_id"] != u["id"]:
+        raise HTTPException(404, "No such event")
+    return ev
+
+
+class NotetakerChoice(BaseModel):
+    choice: str
+
+
+@app.post("/api/cal-events/{eid}/notetaker")
+def notetaker_choice(eid: int, body: NotetakerChoice, u=Depends(user)):
+    ev = _cal_event(eid, u)
+    if body.choice == "now":
+        if ev["platform"] != "meet":
+            raise HTTPException(400, "The notetaker can only join Google Meet calls. Use Take notes on this computer instead.")
+        if not meetbot.available():
+            raise HTTPException(400, "The notetaker isn't installed on this server yet.")
+        db.audit(u["username"], "notetaker_sent", ev["matter_id"], ev["title"][:120])
+        return meetbot.send_now(eid)
+    if body.choice not in ("yes", "no", ""):
+        raise HTTPException(400, "Choose yes or no")
+    db.run("UPDATE cal_events SET join_choice=? WHERE id=?", body.choice, eid)
+    if body.choice == "no":
+        meetbot.stop(eid)
+    return {"ok": True}
+
+
+class EventMatter(BaseModel):
+    matter_id: int | None = None
+
+
+@app.post("/api/cal-events/{eid}/matter")
+def cal_event_matter(eid: int, body: EventMatter, u=Depends(user)):
+    _cal_event(eid, u)
+    if body.matter_id:
+        matter_or_404(body.matter_id)
+    ev = db.one("SELECT meeting_id FROM cal_events WHERE id=?", eid)
+    db.run("UPDATE cal_events SET matter_id=? WHERE id=?", body.matter_id, eid)
+    if ev["meeting_id"]:
+        db.run("UPDATE meetings SET matter_id=? WHERE id=? AND status!='saved'", body.matter_id, ev["meeting_id"])
+    return {"ok": True}
+
+
+@app.get("/api/calls/soon")
+def calls_soon(u=Depends(user)):
+    return calwatch.soon(u["id"])
 
 
 @app.get("/api/calendar/link")
@@ -3406,7 +3523,8 @@ def meeting_start(body: MeetingIn, u=Depends(user)):
 
 
 @app.post("/api/meetings/{mid}/part")
-async def meeting_part(mid: int, seq: int = Form(...), start_s: float = Form(0), audio: UploadFile = File(...), u=Depends(user)):
+async def meeting_part(mid: int, seq: int = Form(...), start_s: float = Form(0), layout: str = Form(""),
+                       audio: UploadFile = File(...), u=Depends(user)):
     m = _meeting(mid, u)
     if m["status"] not in ("recording", "transcribing"):        # late parts can still arrive after Finish
         raise HTTPException(400, "This recording has finished")
@@ -3414,7 +3532,7 @@ async def meeting_part(mid: int, seq: int = Form(...), start_s: float = Form(0),
     if len(data) > 60_000_000:
         raise HTTPException(400, "That part is too big")
     ext = os.path.splitext(audio.filename or "")[1].lower() or ".webm"
-    meetings.add_part(mid, seq, start_s, data, ext if ext in voice.AUDIO_EXT else ".webm")
+    meetings.add_part(mid, seq, start_s, data, ext if ext in voice.AUDIO_EXT else ".webm", layout)
     return {"ok": True}
 
 

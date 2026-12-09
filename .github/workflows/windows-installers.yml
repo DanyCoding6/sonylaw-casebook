@@ -39,7 +39,7 @@ jobs:
           --collect-data reportlab --collect-data tzdata
           --hidden-import win32com.client --hidden-import pythoncom
           --collect-all faster_whisper --collect-all ctranslate2 --collect-all av
-          --collect-all tokenizers --collect-submodules huggingface_hub
+          --collect-all tokenizers --collect-submodules huggingface_hub --collect-all playwright
           casebook_server.py
 
       - name: Bundle Tesseract

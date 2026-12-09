@@ -165,6 +165,12 @@ def run(sql, *args):
         return cur.lastrowid
 
 
+def changed(sql, *args) -> int:
+    """Run an UPDATE/DELETE and say how many rows it changed (for claim-once updates)."""
+    with tx() as c:
+        return c.execute(sql, args).rowcount
+
+
 def audit(username, action, matter_id=None, detail=""):
     run("INSERT INTO audit(username, action, matter_id, detail) VALUES (?,?,?,?)",
         username, action, matter_id, detail)

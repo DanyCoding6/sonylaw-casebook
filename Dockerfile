@@ -9,6 +9,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY requirements.txt requirements-cloud.txt ./
 RUN pip install --no-cache-dir -r requirements.txt -r requirements-cloud.txt
+# the browser the meeting notetaker uses to join Google Meet calls
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/browsers
+RUN python -m playwright install --with-deps chromium && chmod -R a+rX /opt/browsers
 COPY app ./app
 COPY static ./static
 COPY cloud_server.py ./

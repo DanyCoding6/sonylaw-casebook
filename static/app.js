@@ -47,8 +47,8 @@ document.addEventListener("click", (e) => {
   }
   const sel = e.target.closest("[data-select]");
   if (sel && sel.select) sel.select();
-  const go = e.target.closest("[data-go]");
-  if (go) location.hash = go.dataset.go;
+  const go = e.target.closest("[data-href]");
+  if (go) location.hash = go.dataset.href;
 });
 document.addEventListener("change", (e) => {
   const t = e.target.closest("[data-done-task]");
@@ -137,6 +137,7 @@ async function boot() {
   if (!BOOTED) {
     BOOTED = true;
     setInterval(refreshMailCount, 120000); setInterval(refreshAlertCount, 180000);
+    setInterval(checkCalls, 45000); setTimeout(checkCalls, 4000);
     watchIdle();
   }
   const after = sessionStorage.getItem("afterLogin");
@@ -240,7 +241,7 @@ const areaPill = (a) => `<span class="pill ${a === "family" ? "fam" : a === "imm
 function matterTable(ms, cols = "full") {
   if (!ms.length) return `<p class="muted" style="padding:16px 20px;margin:0">Nothing here.</p>`;
   return `<table><tr><th>Ref</th><th>Client</th><th>Matter</th><th>Next date</th><th class="num">Owed</th></tr>
-  ${ms.map((m) => `<tr class="click" data-go="#/matter/${m.id}">
+  ${ms.map((m) => `<tr class="click" data-href="#/matter/${m.id}">
     <td>${esc(m.ref)}</td><td>${esc(m.client)}</td><td>${areaPill(m.area)} ${esc(m.title)}</td>
     <td>${ukDate(m.next_date)}<div class="muted">${esc(m.next_date_note || "")}</div></td>
     <td class="num ${m.owed > 0 ? "owed" : "paid"}">${m.owed > 0 ? money(m.owed) : "Paid up"}</td></tr>`).join("")}</table>`;
@@ -746,7 +747,7 @@ async function viewMatters(q) {
       <button class="fchip ${MLIST.mine ? "on" : ""}" data-g="mine" data-v="${MLIST.mine ? 0 : 1}">${MLIST.mine ? "✓ " : ""}Only mine</button>
     </div>
     ${ms.length ? `<div class="ml"><table><thead><tr><th>Client</th><th>Matter</th><th>Responsible</th><th>Next key date</th><th>Last worked on</th><th class="num">Owed</th></tr></thead><tbody>
-    ${ms.map((m) => `<tr class="click" data-go="#/matter/${m.id}">
+    ${ms.map((m) => `<tr class="click" data-href="#/matter/${m.id}">
       <td><div class="ml-client"><span class="avatar sm">${esc(initials(m.client))}</span><span><b>${esc(m.client)}</b><small>${esc(m.ref)}</small></span></div></td>
       <td><div class="ml-matter"><i class="adot ${esc(m.area || "")}"></i><span>${esc(m.matter_type || m.title)}<small>${m.area === "family" ? "Family" : m.area === "immigration" ? "Immigration" : "Other"}${m.matter_type && m.matter_type !== m.title ? " · " + esc(m.title) : ""}</small></span></div></td>
       <td class="muted">${esc(m.person_responsible || m.fee_earner || "")}</td>
@@ -762,7 +763,8 @@ async function viewMatters(q) {
 let CAL = null, CALS = null;
 async function viewCalendar() {
   // Google Calendar-style: Day / Week / Month, mini month, calendars to tick on and off, click to add.
-  const S = CALS = CALS || Object.assign({ view: "week", show: { key: true, task: true, booking: true }, mine: false }, JSON.parse(localStorage.getItem("cbCal") || "{}"));
+  const S = CALS = CALS || Object.assign({ view: "week", show: { key: true, task: true, booking: true, meet: true }, mine: false }, JSON.parse(localStorage.getItem("cbCal") || "{}"));
+  if (S.show.meet === undefined) S.show.meet = true;
   S.anchor = S.anchor || new Date();
   const save = () => localStorage.setItem("cbCal", JSON.stringify({ view: S.view, show: S.show, mine: S.mine }));
   const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -776,11 +778,11 @@ async function viewCalendar() {
   const end = addD(start, days - 1);
   const t0 = iso(new Date());
   const [evsAll, people] = await Promise.all([api(`/api/calendar?start=${iso(start)}&end=${iso(end)}`), api("/api/people")]);
-  const cat = (e) => e.kind === "booking" ? "booking" : e.kind === "key date" ? "key" : "task";
-  const evs = evsAll.filter((e) => S.show[cat(e)] && (!S.mine || cat(e) === "booking" || !e.who || e.who === ME.name));
+  const cat = calCat;
+  const evs = evsAll.filter((e) => S.show[cat(e)] && (!S.mine || cat(e) === "booking" || cat(e) === "meet" || !e.who || e.who === ME.name));
   evs.forEach((e, i) => (e._i = i));
   const by = {}; evs.forEach((e) => (by[e.date] = by[e.date] || []).push(e));
-  const label = (e) => cat(e) === "booking" ? e.title : `${e.client ? e.client.split(" ")[0] + ": " : ""}${e.title}`;
+  const label = (e) => cat(e) === "booking" || cat(e) === "meet" ? e.title : `${e.client ? e.client.split(" ")[0] + ": " : ""}${e.title}`;
   const chip = (e) => `<button class="gev ${cat(e)} ${e.done ? "done" : ""} ${e.time ? "timed" : ""}" data-ev="${e._i}" title="${esc(label(e))}">${e.time ? `<i></i><span class="tm">${esc(e.time)}</span>` : ""}<span class="tt">${esc(label(e))}</span></button>`;
   let title;
   if (S.view === "month") title = a.toLocaleDateString("en-GB", { month: "long", year: "numeric" });
@@ -845,7 +847,7 @@ async function viewCalendar() {
         <button class="gcreate" id="gcreate"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>Add</button>
         <div class="mini">${mini}</div>
         <h4>Show</h4>
-        ${sw("key", "Hearings and deadlines")}${sw("task", "Tasks")}${sw("booking", "Bookings")}
+        ${sw("meet", "Meetings and calls")}${sw("key", "Hearings and deadlines")}${sw("task", "Tasks")}${sw("booking", "Bookings")}
         <h4>Whose</h4>
         <label class="calsw mine"><input type="checkbox" id="cmine" ${S.mine ? "checked" : ""}><span class="box"></span>Only mine</label>
       </aside>
@@ -869,11 +871,13 @@ async function viewCalendar() {
   $("#gcreate").onclick = () => calAdd(iso(a), people);
   const sc = $("#gwscroll"); if (sc) sc.scrollTop = 7.5 * HOUR;
   $("#calmore").onclick = (e) => showMenu(e.clientX - 200, e.clientY + 10, [
+    { label: "Your calendar and the notetaker", fn: myCalendar },
     { label: "Add to Google, Outlook or my phone", fn: calShare },
     ...(ME.role === "admin" ? [{ label: "Show the bookings calendar", fn: calBookings }] : [])]);
 }
 function calPopover(e, el) {
   document.querySelectorAll(".gpop").forEach((x) => x.remove());
+  if (calCat(e) === "meet") return meetPopover(e, el);
   const p = document.createElement("div"); p.className = "gpop";
   const cat = e.kind === "booking" ? "booking" : e.kind === "key date" ? "key" : "task";
   const when = new Date(e.date + "T00:00").toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" }) + (e.time ? ` · ${e.time}${e.end ? " – " + e.end : ""}` : "");
@@ -2245,7 +2249,7 @@ async function viewAccounts() {
       <td class="${r.difference_pence ? "owed" : "paid"}">${r.difference_pence ? "Doesn't balance" : "Balances"}${r.explanation ? `<div class="muted">${esc(r.explanation)}</div>` : ""}</td>
       <td>${r.signed_off_by ? esc(r.signed_off_by) : admin ? `<button class="secondary" data-call="signOff" data-a1="${r.id}">Sign off</button>` : "Waiting"}</td></tr>`).join("")}</table></div>
   <div class="card"><h3>Client money held, by client</h3><table><tr><th>Client</th><th>Matter</th><th class="num">Held</th></tr>
-    ${a.ledgers.map((l) => `<tr class="click" data-go="#/matter/${l.id}/accounts"><td>${esc(l.name)}</td><td>${esc(l.ref)} ${esc(l.title)}</td><td class="num ${l.balance < 0 ? "owed" : ""}">${money(l.balance)}${l.balance < 0 ? " OVERDRAWN" : ""}</td></tr>`).join("")}
+    ${a.ledgers.map((l) => `<tr class="click" data-href="#/matter/${l.id}/accounts"><td>${esc(l.name)}</td><td>${esc(l.ref)} ${esc(l.title)}</td><td class="num ${l.balance < 0 ? "owed" : ""}">${money(l.balance)}${l.balance < 0 ? " OVERDRAWN" : ""}</td></tr>`).join("")}
     <tr><td colspan="2"><b>Total</b></td><td class="num"><b>${money(a.ledgers.reduce((x, l) => x + l.balance, 0))}</b></td></tr></table></div>
   <div class="card"><h3>All bills</h3><table><tr><th>Bill</th><th>Date</th><th>Client</th><th class="num">Total</th><th class="num">Unpaid</th></tr>
     ${a.bills.map((i) => `<tr><td>${i.document_id ? `<a href="#/doc/${i.document_id}">${esc(i.number)}</a>` : esc(i.number)}</td><td>${ukDate(i.issue_date)}</td><td>${esc(i.client)} <span class="muted">${esc(i.ref)}</span></td><td class="num">${money(i.net_pence + i.vat_pence + i.disb_pence)}</td><td class="num ${i.unpaid > 0 ? "owed" : "paid"}">${i.unpaid > 0 ? money(i.unpaid) : "Paid"}</td></tr>`).join("")}</table></div>
@@ -2268,7 +2272,7 @@ async function tabBundles(el, m) {
     <div style="flex:2"><label>Which court?</label><select name="preset">${Object.entries(p).map(([k, v]) => `<option value="${k}" ${(m.area === "family") === (k === "family") ? "selected" : ""}>${esc(v.label)}</option>`).join("")}</select></div>
     <div><label>Hearing date</label><input name="hearing_date" type="date"></div><div style="flex:0"><button>Create</button></div></form></div>
   <div class="card"><table><tr><th>Bundle</th><th>Rules</th><th>Hearing</th></tr>
-  ${m.bundles.map((b) => `<tr class="click" data-go="#/bundle/${b.id}"><td>${esc(b.name)}</td><td>${esc(p[b.preset].label)}</td><td>${ukDate(b.hearing_date)}</td></tr>`).join("")}</table>
+  ${m.bundles.map((b) => `<tr class="click" data-href="#/bundle/${b.id}"><td>${esc(b.name)}</td><td>${esc(p[b.preset].label)}</td><td>${ukDate(b.hearing_date)}</td></tr>`).join("")}</table>
   ${m.bundles.length ? "" : `<p class="muted">No bundles yet.</p>`}</div>`;
   $("#bf").onsubmit = async (e) => {
     e.preventDefault();
@@ -3395,16 +3399,21 @@ function startMeeting(m = null, kind = "meeting") {
 }
 
 async function beginRecording(kind, matterId, m) {
-  let mic, disp = null, stream, ctx = null;
+  let mic, disp = null, stream, ctx = null, layout = "";
   try { mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: kind !== "meeting", autoGainControl: true } }); }
   catch { return toast("Vellum can't hear anything. Allow the microphone when the browser asks.", true); }
   if (kind === "video") {
     try { disp = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true }); }
     catch { mic.getTracks().forEach((t) => t.stop()); return toast("Sharing was cancelled. Try again and pick the meeting window.", true); }
     if (!disp.getAudioTracks().length) toast("The meeting's sound wasn't shared, so only your microphone is recorded. Next time switch on 'Share audio'.", true);
-    ctx = new AudioContext(); const dest = ctx.createMediaStreamDestination();
-    ctx.createMediaStreamSource(mic).connect(dest);
-    if (disp.getAudioTracks().length) ctx.createMediaStreamSource(new MediaStream(disp.getAudioTracks())).connect(dest);
+    // Two channels: your microphone on the left, the call's own sound on the right, so the note can say who spoke.
+    ctx = new AudioContext(); const dest = ctx.createMediaStreamDestination(); dest.channelCount = 2;
+    if (disp.getAudioTracks().length) {
+      const merge = ctx.createChannelMerger(2);
+      ctx.createMediaStreamSource(mic).connect(merge, 0, 0);
+      ctx.createMediaStreamSource(new MediaStream(disp.getAudioTracks())).connect(merge, 0, 1);
+      merge.connect(dest); layout = "me-them";
+    } else ctx.createMediaStreamSource(mic).connect(dest);
     stream = dest.stream;
   } else stream = mic;
   let r;
@@ -3412,7 +3421,7 @@ async function beginRecording(kind, matterId, m) {
   catch (e) { [mic, disp].forEach((s) => s && s.getTracks().forEach((t) => t.stop())); return toast(e.message, true); }
   closeModal();
   const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg"].find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || "";
-  REC = { id: r.id, kind, matterId, label: m ? (m.ref || "") : "", mic, disp, ctx, stream, mime, seq: 0, sent: 0, queue: [], elapsed: 0, runFrom: Date.now(), paused: false, rec: null, segTimer: null, lock: null, open: false };
+  REC = { id: r.id, kind, matterId, layout, label: m ? (m.ref || "") : "", mic, disp, ctx, stream, mime, seq: 0, sent: 0, queue: [], elapsed: 0, runFrom: Date.now(), paused: false, rec: null, segTimer: null, lock: null, open: false };
   if (disp) disp.getTracks().forEach((t) => (t.onended = () => { if (REC && t.kind === "audio") toast("The meeting's sound stopped being shared. Your microphone is still recording."); }));
   try { REC.lock = await navigator.wakeLock?.request("screen"); } catch {}
   startSeg();
@@ -3439,7 +3448,7 @@ async function pumpParts() {
   while (R.queue.length) {
     const p = R.queue[0];
     const ext = /mp4/.test(p.blob.type) ? ".m4a" : /ogg/.test(p.blob.type) ? ".ogg" : ".webm";
-    const fd = new FormData(); fd.append("seq", p.seq); fd.append("start_s", p.start.toFixed(1)); fd.append("audio", p.blob, "part" + ext);
+    const fd = new FormData(); fd.append("seq", p.seq); fd.append("start_s", p.start.toFixed(1)); fd.append("layout", R.layout || ""); fd.append("audio", p.blob, "part" + ext);
     try { await api(`/api/meetings/${R.id}/part`, { method: "POST", body: fd }); R.queue.shift(); R.sent++; R.offline = false; }
     catch { R.offline = true; drawRecPill(); await new Promise((ok) => setTimeout(ok, 8000)); }
   }
@@ -3499,7 +3508,7 @@ function showRecPanel() {
   const poll = async () => {
     if (!document.body.contains(p) || REC !== R) return;
     try { const v = await api(`/api/meetings/${R.id}`); const box = p.querySelector("#reclive");
-      if (v.live) { const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 20; box.innerHTML = v.live.split("\n").map((l) => { const mm = l.match(/^\[(\d+:\d+)\]\s*(.*)$/); return mm ? `<p><time>${mm[1]}</time>${esc(mm[2])}</p>` : `<p>${esc(l)}</p>`; }).join(""); if (atEnd) box.scrollTop = box.scrollHeight; } } catch {}
+      if (v.live) { const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 20; box.innerHTML = v.live.split("\n").map((l) => { const mm = l.match(/^\[(\d+:\d+)\]\s*(?:\{(me|them)\}\s*)?(.*)$/); return mm ? `<p><time>${mm[1]}</time>${mm[2] ? `<b class="who">${mm[2] === "me" ? "You" : "Them"}</b>` : ""}${esc(mm[3])}</p>` : `<p>${esc(l)}</p>`; }).join(""); if (atEnd) box.scrollTop = box.scrollHeight; } } catch {}
     setTimeout(poll, 5000);
   };
   poll();
@@ -3513,16 +3522,18 @@ async function viewMeeting(id) {
   if (["recording", "transcribing", "writing"].includes(v.status)) {
     const typing = v.status !== "writing";
     const pct = v.parts ? Math.round(100 * (v.parts_done + (v.progress ? v.progress[0] / Math.max(1, v.progress[1]) : 0)) / Math.max(v.parts, v.parts_expected || 0, 1)) : 0;
-    app.innerHTML = `${crumb}<h1>${esc(v.kind_label)}</h1><p class="sub">${esc(v.when || "")}</p>
+    const bot = v.notetaker && v.status === "recording";
+    app.innerHTML = `${crumb}<h1>${esc(v.title || v.kind_label)}</h1><p class="sub">${esc(v.when || "")}</p>
       <div class="card meet-wait">
-        <ol class="steps"><li class="${typing ? "now" : "done"}"><b>Typing out the recording</b><span>${typing ? `${pct}% done, on Vellum's own server` : "Done"}</span></li>
+        <ol class="steps">${v.notetaker ? `<li class="${bot ? "now" : "done"}"><b>${bot ? (v.notetaker.bot_status === "waiting" ? "Waiting to be let into the call" : "The notetaker is in the call") : "The notetaker has left the call"}</b><span>${bot ? `Typing out as it goes. ${v.notetaker.bot_status === "in_call" ? `<button class="link" id="botleave">Ask it to leave</button>` : ""}` : "Done"}</span></li>` : ""}<li class="${bot ? "" : typing ? "now" : "done"}"><b>Typing out the recording</b><span>${typing ? `${pct}% done, on Vellum's own server` : "Done"}</span></li>
           <li class="${v.status === "writing" ? "now" : ""}"><b>Writing the attendance note</b><span>${v.status === "writing" ? "Usually under a minute" : "Next"}</span></li>
           <li><b>You check it and file it</b><span>Nothing goes on the file before that</span></li></ol>
         ${typing ? `<div class="bar"><i style="width:${pct}%"></i></div>` : `<div class="bar busy"><i></i></div>`}
         <p class="muted small">You can leave this page: the note will be on your Today page when it's ready.${v.parts_expected && v.parts < v.parts_expected && v.parts_done === v.parts ? ` A part of the recording hasn't arrived yet. <button class="link" id="wnow">Write the note with what we have</button>` : ""}</p>
       </div>
-      ${v.live ? `<details class="card tx"><summary>Typed out so far</summary><div class="rpn-live">${v.live.split("\n").map((l) => `<p>${esc(l)}</p>`).join("")}</div></details>` : ""}`;
+      ${v.live ? `<details class="card tx" ${bot ? "open" : ""}><summary>Typed out so far</summary><div class="rpn-live">${v.live.split("\n").map((l) => `<p>${esc(l.replace(/\{(me|them)\}\s*/, ""))}</p>`).join("")}</div></details>` : ""}`;
     $("#wnow") && ($("#wnow").onclick = async () => { await api(`/api/meetings/${id}/write-now`, { method: "POST" }); viewMeeting(id); });
+    $("#botleave") && ($("#botleave").onclick = async () => { await api(`/api/cal-events/${v.notetaker.id}/notetaker`, { method: "POST", body: { choice: "no" } }); toast("The notetaker is leaving the call"); });
     const h = location.hash; setTimeout(() => { if (location.hash === h) viewMeeting(id); }, 2500);
     return;
   }
@@ -3530,7 +3541,7 @@ async function viewMeeting(id) {
     app.innerHTML = `${crumb}<h1>${esc(v.kind_label)}</h1><p class="sub">${esc(v.when || "")}</p>
       <div class="card"><p class="bad-text"><b>The note couldn't be written.</b> ${esc(v.error || "")}</p>
       <div class="modal-actions"><button id="mretry">Try again</button><button class="secondary danger" id="mdel">Throw it away</button></div></div>
-      ${v.transcript ? `<details class="card tx" open><summary>What was typed out</summary><pre class="txt">${esc(v.transcript)}</pre></details>` : ""}`;
+      ${v.transcript ? `<details class="card tx" open><summary>What was typed out</summary>${txView(v.transcript)}</details>` : ""}`;
     $("#mretry").onclick = async () => { await api(`/api/meetings/${id}/write-now`, { method: "POST" }); viewMeeting(id); };
     $("#mdel").onclick = async () => { if (!confirm("Throw this away?")) return; await api(`/api/meetings/${id}`, { method: "DELETE" }); location.hash = "#/"; };
     return;
@@ -3550,7 +3561,7 @@ async function viewMeeting(id) {
     <div class="meet2">
       <div><div class="card note-card"><div class="nc-head"><b>Attendance note</b><span class="pill">Written by AI: check it</span><span class="grow"></span><button class="secondary small" id="nedit">Change the wording</button></div>
         <div id="nbody" class="note-view"></div></div>
-        ${v.transcript ? `<details class="card tx"><summary>What was typed out from the recording</summary><pre class="txt">${esc(v.transcript)}</pre></details>` : ""}
+        ${v.transcript ? `<details class="card tx"><summary>What was typed out from the recording</summary>${txView(v.transcript)}</details>` : ""}
         ${v.typed_notes ? `<details class="card tx"><summary>Your own notes from the meeting</summary><pre class="txt">${esc(v.typed_notes)}</pre></details>` : ""}</div>
       <aside class="card file-it"><h3>File it</h3>
         <label>Matter</label><div id="fmat"></div>
@@ -3608,6 +3619,112 @@ async function tellRecap(v) {
   const first = (m.client.name || "").split(" ")[0];
   sendToClient(m, { subject: `Our ${v.kind === "call" ? "call" : "meeting"} today`, body: `Dear ${first},\n\nThank you for your time today. Here is a short recap.\n\n${v.client_summary}\n\nPlease get in touch if anything here isn't right.\n\nKind regards,\n${ME.name}` },
     { kind: "update", title: "Send the client a recap" });
+}
+
+// ---------- calls on the calendar, the notetaker, and who said what ----------
+function calCat(e) { return e.kind === "booking" ? "booking" : e.kind === "meeting" ? "meet" : e.kind === "key date" ? "key" : "task"; }
+const PLATFORM = { meet: "Google Meet", zoom: "Zoom", teams: "Teams" };
+function botLine(e) {
+  const st = e.bot_status;
+  if (st === "joining") return "The notetaker is joining the call";
+  if (st === "waiting") return "The notetaker is waiting to be let in";
+  if (st === "in_call") return "The notetaker is in the call, taking notes";
+  if (st === "done") return "The notetaker took notes of this call";
+  if (st === "not_admitted" || st === "failed") return e.bot_error || "The notetaker couldn't join";
+  if (e.platform !== "meet") return e.link ? `The notetaker joins Google Meet calls only. For ${PLATFORM[e.platform] || "this call"}, take notes on this computer.` : "";
+  return e.notetaker ? "The notetaker will join when the call starts" : "The notetaker won't join this call";
+}
+function txView(t) {
+  // "[00:12] Sonia Ahmed: words" -> time, name (a ~ means the AI's best guess), words
+  return `<div class="txv">${(t || "").split("\n").filter((l) => l.trim()).map((l) => {
+    const m = l.match(/^\[(\d+:\d{2})\]\s(?:([A-Z][^:\[\]{}]{0,40}?)(~?):\s)?(.*)$/);
+    if (!m) return `<p>${esc(l)}</p>`;
+    return `<p><span class="ts">${m[1]}</span>${m[2] ? `<b class="who${m[3] ? " guess" : ""}" title="${m[3] ? "Best guess from what was said" : "From the call"}">${esc(m[2])}</b>` : ""}<span>${esc(m[4])}</span></p>`;
+  }).join("")}</div>`;
+}
+function meetPopover(e, el) {
+  const p = document.createElement("div"); p.className = "gpop";
+  const when = new Date(e.date + "T00:00").toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" }) + (e.time ? ` · ${e.time}${e.end ? " – " + e.end : ""}` : "");
+  const mt = e.meeting, live = e.id && !mt?.status;
+  const people = (e.attendees || []).map((a) => a.name || a.email).filter(Boolean);
+  const canBot = e.id && e.platform === "meet" && !["done", "in_call", "waiting", "joining"].includes(e.bot_status) && e.starts_in_min > -60;
+  p.innerHTML = `<div class="gpop-bar"><button class="icon gpx" title="Close">×</button></div>
+    <div class="gpop-row"><span class="sq meet"></span><div><div class="gpop-t">${esc(e.title)}</div><div class="muted">${esc(when)}</div></div></div>
+    ${e.link ? `<div class="gpop-row"><span class="ic">${ICON.rec}</span><div><a href="${esc(e.link)}" target="_blank" rel="noopener">Join ${esc(PLATFORM[e.platform] || "the call")}</a></div></div>` : ""}
+    ${people.length ? `<div class="gpop-row"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.5a3.5 3.5 0 0 1 0 7M21.5 20a6.5 6.5 0 0 0-4-6"/></svg></span><div class="small">${people.slice(0, 6).map(esc).join(", ")}${people.length > 6 ? ` and ${people.length - 6} more` : ""}</div></div>` : ""}
+    <div class="gpop-row"><span class="ic">${FOLDER_ICON}</span><div>${e.matter_id ? `<a href="#/matter/${e.matter_id}">${esc(e.client)}</a> <span class="muted">${esc(e.ref || "")}</span>` : `<span class="muted">No matter linked</span>`}${e.id ? ` <button class="link small" id="gpm">${e.matter_id ? "Change" : "Link a matter"}</button>` : ""}</div></div>
+    ${mt && mt.tldr ? `<div class="gpop-tldr"><span class="eyebrow">In short</span><p>${esc(mt.tldr)}</p></div>` : ""}
+    ${e.id && !mt?.tldr ? `<div class="gpop-row"><span class="ic"></span><div class="small ${["failed", "not_admitted"].includes(e.bot_status) ? "owed" : "muted"}">${esc(botLine(e))}</div></div>` : ""}
+    <div class="gpop-acts">
+      ${mt ? (mt.status === "saved" && mt.note_doc_id ? `<a class="btn small" href="#/doc/${mt.note_doc_id}">Open the full note</a>` : mt.mine ? `<a class="btn small" href="#/meeting/${mt.id}">${mt.status === "ready" ? "Check and file the note" : "See progress"}</a>` : "") : ""}
+      ${canBot && !mt ? (e.notetaker ? `<button class="secondary small" id="gpno">Don't send the notetaker</button>` : `<button class="small" id="gpyes">Send the notetaker</button>`) : ""}
+      ${canBot && e.starts_in_min <= 5 && !mt ? `<button class="secondary small" id="gpnow">Send it now</button>` : ""}
+      ${e.id && e.bot_status === "in_call" ? `<button class="secondary small" id="gpno">Ask it to leave</button>` : ""}
+      ${e.link && e.platform !== "meet" && !mt && e.starts_in_min < 30 ? `<button class="secondary small" id="gplocal">Take notes on this computer</button>` : ""}
+    </div>`;
+  document.body.append(p);
+  const r = el.getBoundingClientRect(); const w = 360;
+  let left = r.right + 8; if (left + w > innerWidth - 12) left = Math.max(12, r.left - w - 8);
+  p.style.left = left + "px"; p.style.top = Math.min(innerHeight - p.offsetHeight - 12, Math.max(12, r.top - 10)) + "px";
+  const close = () => { p.remove(); document.removeEventListener("mousedown", out); };
+  const out = (ev) => { if (!p.contains(ev.target)) close(); };
+  setTimeout(() => document.addEventListener("mousedown", out), 0);
+  p.querySelector(".gpx").onclick = close;
+  p.querySelectorAll("a").forEach((x) => x.addEventListener("click", close));
+  const choose = (c, msg) => async () => { try { await api(`/api/cal-events/${e.id}/notetaker`, { method: "POST", body: { choice: c } }); close(); toast(msg); viewCalendar(); } catch (err) { toast(err.message, true); } };
+  p.querySelector("#gpyes") && (p.querySelector("#gpyes").onclick = choose("yes", "The notetaker will join this call"));
+  p.querySelector("#gpno") && (p.querySelector("#gpno").onclick = choose("no", e.bot_status === "in_call" ? "The notetaker is leaving. Your note will be ready shortly." : "The notetaker won't join this call"));
+  p.querySelector("#gpnow") && (p.querySelector("#gpnow").onclick = choose("now", "The notetaker is on its way. Let it in when Meet asks."));
+  p.querySelector("#gplocal") && (p.querySelector("#gplocal").onclick = () => { close(); window.open(e.link, "_blank", "noopener"); startMeeting(e.matter_id ? { id: e.matter_id, ref: e.ref, client: e.client } : null, "video"); });
+  p.querySelector("#gpm") && (p.querySelector("#gpm").onclick = () => { close(); linkEventMatter(e); });
+}
+function linkEventMatter(e) {
+  const b = openModal("Link this call to a matter", `<p class="muted" style="margin-top:0">${esc(e.title)}</p>
+    <label>Matter</label><input id="lem" placeholder="Client or reference" autocomplete="off"><div class="pick" id="leml"></div>
+    <div class="modal-foot">${e.matter_id ? `<button type="button" class="link" id="lemx">Unlink</button>` : ""}<button type="button" class="secondary" data-call="closeModal">Cancel</button><button id="lems">Save</button></div>`);
+  const get = matterPicker(b.querySelector("#lem"), b.querySelector("#leml"));
+  const save = async (mid) => { await api(`/api/cal-events/${e.id}/matter`, { method: "POST", body: { matter_id: mid } }); closeModal(); toast("Saved"); viewCalendar(); };
+  b.querySelector("#lems").onclick = () => { const mid = get(); if (!mid) return toast("Pick a matter from the list", true); save(mid); };
+  b.querySelector("#lemx") && (b.querySelector("#lemx").onclick = () => save(null));
+}
+async function myCalendar() {
+  const c = await api("/api/me/calendar");
+  const b = openModal("Your calendar and the notetaker", `<form class="form" id="mcf">
+    <p class="muted" style="margin-top:0">Vellum reads your calendar so your calls show here, and can send a notetaker into your Google Meet calls. It only reads the calendar; it never changes it.</p>
+    <label>Your calendar's secret address</label>
+    <input name="ics_url" placeholder="${c.connected ? esc(c.address) : "https://calendar.google.com/calendar/ical/…/basic.ics"}" autocomplete="off">
+    <p class="small muted">In Google Calendar on a computer: <b>Settings</b> › your calendar on the left › <b>Integrate calendar</b> › copy <b>Secret address in iCal format</b>. Outlook: Settings › Calendar › Shared calendars › Publish, then copy the ICS link.${c.connected ? " Leave this empty to keep the one you gave before." : ""}</p>
+    ${c.problem ? `<div class="notebox small bad-text">${esc(c.problem)}</div>` : ""}
+    <label>Send the notetaker to my Google Meet calls</label>
+    <select name="notetaker"><option value="ask" ${c.notetaker === "ask" ? "selected" : ""}>Ask me just before each call</option><option value="auto" ${c.notetaker === "auto" ? "selected" : ""}>Always, unless I say not to</option><option value="off" ${c.notetaker === "off" ? "selected" : ""}>Never</option></select>
+    <div class="notebox small">It joins as "${esc(c.firm || "Vellum")} notetaker", tells everyone in the chat that it's taking notes, and the host has to let it in. Tell clients at the start of the call too. ${c.bot_ready ? "" : "<b>It isn't installed on this server yet</b>, so for now your calls just show on the calendar."}</div>
+    <div class="modal-foot">${c.connected ? `<button type="button" class="link" id="mcx" style="color:var(--bad)">Disconnect my calendar</button>` : ""}<button type="button" class="secondary" data-call="closeModal">Cancel</button><button>Save</button></div></form>`);
+  const f = b.querySelector("#mcf");
+  f.onsubmit = async (ev) => { ev.preventDefault();
+    const body = { notetaker: f.notetaker.value }; if (f.ics_url.value.trim()) body.ics_url = f.ics_url.value.trim();
+    try { const r = await api("/api/me/calendar", { method: "POST", body }); closeModal(); toast(r.events !== undefined ? `Connected: ${r.events} events in the next three weeks` : "Saved"); route(); } catch (err) { toast(err.message, true); } };
+  b.querySelector("#mcx") && (b.querySelector("#mcx").onclick = async () => { if (!confirm("Stop showing your calendar in Vellum?")) return; await api("/api/me/calendar", { method: "POST", body: { ics_url: "" } }); closeModal(); toast("Disconnected"); route(); });
+}
+// A minute or two before a call: offer the notetaker (or say it's going).
+const CALL_SEEN = new Set(JSON.parse(sessionStorage.getItem("vCallSeen") || "[]"));
+async function checkCalls() {
+  if (!document.body.classList.contains("authed") || REC) return;
+  let calls; try { calls = await api("/api/calls/soon", { bg: true }); } catch { return; }
+  const c = calls.find((x) => !CALL_SEEN.has(x.id) && x.starts_in_min <= 2 && !x.meeting && !["joining", "waiting", "in_call", "done"].includes(x.bot_status) && x.join_choice !== "no");
+  if (!c || $("#callprompt")) return;
+  const auto = c.platform === "meet" && c.notetaker;
+  const d = document.createElement("div"); d.id = "callprompt"; d.className = "callprompt";
+  d.innerHTML = `<div class="cp-head"><span class="eyebrow">${c.starts_in_min > 0 ? `In ${c.starts_in_min} minute${c.starts_in_min === 1 ? "" : "s"}` : "Starting now"}</span><button class="icon" id="cpx" title="Close">×</button></div>
+    <b>${esc(c.title)}</b><div class="muted small">${esc(c.time)} · ${esc(PLATFORM[c.platform] || "Call")}${c.client ? " · " + esc(c.client) : ""}</div>
+    <p class="small">${auto ? "The notetaker is joining. Let it in when Meet asks." : c.platform === "meet" ? "Send the notetaker to take notes of this call?" : "Take notes of this call on this computer?"}</p>
+    <div class="cp-acts">${auto ? `<button class="secondary small" id="cpno">Not this one</button>` : c.platform === "meet" ? `<button class="small" id="cpyes">Send the notetaker</button><button class="secondary small" id="cpno">Not this time</button>` : `<button class="small" id="cplocal">Take notes here</button>`}<a class="btn secondary small" href="${esc(c.link)}" target="_blank" rel="noopener" id="cpjoin">Join the call</a></div>`;
+  document.body.append(d);
+  const done = () => { CALL_SEEN.add(c.id); sessionStorage.setItem("vCallSeen", JSON.stringify([...CALL_SEEN])); d.remove(); };
+  const pick = (choice, msg) => async () => { try { await api(`/api/cal-events/${c.id}/notetaker`, { method: "POST", body: { choice } }); toast(msg); } catch (e) { toast(e.message, true); } done(); };
+  $("#cpx").onclick = done; $("#cpjoin").onclick = () => setTimeout(done, 100);
+  $("#cpyes") && ($("#cpyes").onclick = pick("now", "The notetaker is on its way. Let it in when Meet asks."));
+  $("#cpno") && ($("#cpno").onclick = pick("no", "The notetaker won't join this call"));
+  $("#cplocal") && ($("#cplocal").onclick = () => { done(); window.open(c.link, "_blank", "noopener"); startMeeting(c.matter_id ? { id: c.matter_id, ref: c.ref, client: c.client } : null, "video"); });
 }
 
 boot();

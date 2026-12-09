@@ -125,6 +125,48 @@ def decode(path: str):
     return np.concatenate(chunks).astype(np.float32) / 32768.0
 
 
+def decode_sides(src):
+    """A two-channel recording made by Vellum of an online call (left: the person's microphone, right: the
+    call's own sound) -> (left, right) at 16 kHz, or None if the recording has one channel."""
+    import av
+    import numpy as np
+    if hasattr(src, "seek"):
+        src.seek(0)
+    with av.open(src, mode="r") as container:
+        stream = container.streams.audio[0]
+        if (stream.codec_context.channels or 1) < 2:
+            return None
+        resampler = av.AudioResampler(format="s16p", layout="stereo", rate=16000)
+        left, right = [], []
+        for frame in container.decode(stream):
+            for out in resampler.resample(frame):
+                a = out.to_ndarray()
+                left.append(a[0]); right.append(a[1])
+        for out in resampler.resample(None):
+            a = out.to_ndarray()
+            left.append(a[0]); right.append(a[1])
+    if not left:
+        return None
+    return (np.concatenate(left).astype(np.float32) / 32768.0, np.concatenate(right).astype(np.float32) / 32768.0)
+
+
+def side(sides, start: float, end: float) -> str:
+    """Who was louder between two times: 'me' (microphone), 'them' (the call), or '' if it's unclear."""
+    import numpy as np
+    if not sides:
+        return ""
+    a, b = int(max(0, start) * 16000), int(max(start + 0.2, end) * 16000)
+    left, right = sides[0][a:b], sides[1][a:b]
+    if not len(left) or not len(right):
+        return ""
+    el, er = float(np.sqrt(np.mean(left ** 2))), float(np.sqrt(np.mean(right ** 2)))
+    if el > 1.6 * er and el > 0.004:
+        return "me"
+    if er > 1.6 * el and er > 0.004:
+        return "them"
+    return ""
+
+
 def _run(path: str, task: str, language: str | None = None):
     segs, info = _get_model().transcribe(decode(path), task=task, language=language, beam_size=5,
                                          condition_on_previous_text=False)

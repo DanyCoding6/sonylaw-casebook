@@ -97,11 +97,12 @@ To run like the office server (HTTPS, data in ./home): `python casebook_server.p
 - [ ] Bring Sony Law's files across from the old system.
 - [ ] Proper billing: invoice PDFs, VAT. Client money must stay in an SRA Accounts Rules compliant system; this app only tracks it.
 - [ ] Test the AI with the firm's API key and check costs.
+- [ ] Try the meeting notetaker in a real Google Meet call (tested against a stand-in call page; Meet's page can change).
+- [ ] If clients' Google Workspace calls refuse guests, give the notetaker its own Google account.
 
 ## Ideas for next versions
 - Time recording and invoice generation.
 - Email: file emails from Outlook into a matter; send AI-drafted emails to Outlook as drafts.
 - Key-date calculator from directions (e.g. bundle due 5 working days before hearing).
 - Gov.uk form prefill from matter data (FLR(M) etc.), with the solicitor checking and submitting.
-- Meeting transcription saved straight to the matter.
 - Precedents library for letters and statements in Word.

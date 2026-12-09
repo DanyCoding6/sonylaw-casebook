@@ -43,6 +43,9 @@ _lock = threading.Lock()
 def init():
     with db.tx() as c:
         c.executescript(SCHEMA)
+        for table, col in (("meetings", "speakers"), ("meetings", "said"), ("meetings", "tldr"), ("meeting_parts", "layout")):
+            if col not in [r[1] for r in c.execute(f"PRAGMA table_info({table})")]:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
     db.run("UPDATE meeting_parts SET status='waiting' WHERE status='working'")      # server stopped part-way
     threading.Thread(target=_worker, daemon=True, name="meeting-typing").start()
     for m in db.rows("SELECT id FROM meetings WHERE status IN ('transcribing','writing')"):
@@ -70,12 +73,14 @@ def start(u, kind: str, matter_id: int | None, started_local: str, source: str =
                   (started_local or datetime.now().strftime("%Y-%m-%dT%H:%M"))[:16], source)
 
 
-def add_part(meeting_id: int, seq: int, start_s: float, data: bytes, ext: str):
+def add_part(meeting_id: int, seq: int, start_s: float, data: bytes, ext: str, layout: str = ""):
+    """layout 'me-them': a two-channel recording of an online call, microphone left and the call's sound right."""
     if db.one("SELECT 1 FROM meeting_parts WHERE meeting_id=? AND seq=?", meeting_id, seq):
         return                                              # the browser sent it twice (retry after a blip)
     stored = crypto.save(data)
-    db.run("INSERT INTO meeting_parts(meeting_id, seq, start_s, ext, stored_name) VALUES (?,?,?,?,?)",
-           meeting_id, seq, max(0.0, float(start_s or 0)), (ext or ".webm")[:8], stored)
+    db.run("INSERT INTO meeting_parts(meeting_id, seq, start_s, ext, stored_name, layout) VALUES (?,?,?,?,?,?)",
+           meeting_id, seq, max(0.0, float(start_s or 0)), (ext or ".webm")[:8], stored,
+           "me-them" if layout == "me-them" else None)
     _wake.set()
 
 
@@ -104,7 +109,9 @@ def _type_out(p):
     db.run("UPDATE meeting_parts SET status='working' WHERE id=?", p["id"])
     if not voice.available():
         raise RuntimeError("speech typing isn't installed on this server")
-    audio = voice.decode(io.BytesIO(crypto.load(p["stored_name"])))   # decrypted in memory only, never on disk
+    raw = crypto.load(p["stored_name"])                     # decrypted in memory only, never on disk
+    audio = voice.decode(io.BytesIO(raw))
+    sides = voice.decode_sides(io.BytesIO(raw)) if p.get("layout") == "me-them" else None
     total = len(audio) / 16000
     prev = db.one("SELECT text FROM meeting_parts WHERE meeting_id=? AND seq<? AND status='done' ORDER BY seq DESC LIMIT 1",
                   p["meeting_id"], p["seq"])
@@ -113,12 +120,15 @@ def _type_out(p):
         model = voice._get_model()
         window = 16000 * 300                                # long uploads go in 5-minute pieces so progress shows
         for at in range(0, len(audio), window):
-            hint = (voice.HINT + " " + re.sub(r"\[\d+:\d+\]\s*", "", (prev or {}).get("text") or "")[-200:]).strip()
+            hint = (voice.HINT + " " + re.sub(r"\[\d+:\d+\]\s*(\{\w+\}\s*)?", "", (prev or {}).get("text") or "")[-200:]).strip()
             segs, info = model.transcribe(audio[at:at + window], beam_size=3, vad_filter=True,
                                           condition_on_previous_text=False, initial_prompt=hint)
-            got = [(s.start, s.text.strip()) for s in segs if s.text.strip()]
+            got = [(s.start, getattr(s, "end", s.start), s.text.strip()) for s in segs if s.text.strip()]
             off = p["start_s"] + at / 16000
-            lines += [f"{voice._stamp(off + s)} {t}" for s, t in got]
+            for st, en, t in got:
+                who = voice.side(sides, at / 16000 + st, at / 16000 + en)      # louder on the mic or on the call?
+                lines.append(f"{voice._stamp(off + st)} " + (f"{{{who}}} " if who else "") + t)
+            got = [(st, t) for st, en, t in got]
             if got:
                 langs.append((info.language, info.language_probability))
                 prev = {"text": got[-1][1]}
@@ -161,10 +171,12 @@ NOTE_SYSTEM = """You write attendance notes for {firm}, a law firm in England. T
 An attendance note is the firm's record of a meeting or call: regulators, insurers and other lawyers rely on it,
 so it must be accurate, complete on the points that matter, and never say anything that wasn't said.
 
-You get an automatic transcript (which may have mistakes, has no speaker names, and may mix languages: translate
-everything into English) and sometimes notes the solicitor typed during the meeting. Trust the solicitor's typed
-notes over the transcript where they differ. Work out who is speaking from what they say; if unsure, write
-"it was said that" rather than guess.
+You get an automatic transcript (which may have mistakes and may mix languages: translate everything into English)
+and sometimes notes the solicitor typed during the meeting. Trust the solicitor's typed notes over the transcript
+where they differ. Each transcript line starts with its line number. Some lines already name the speaker before a
+colon: those names are reliable, except "Other side", which only means someone on the call who isn't the note
+taker. For the rest, work out who is speaking from what they say; if unsure, write "it was said that" rather than
+guess.
 
 Write the note body in plain British English Markdown with exactly these headings, leaving out any with nothing to say:
 ## Summary            (2 to 4 sentences: why the meeting happened and the outcome)
@@ -187,6 +199,10 @@ Also return:
 - ask_client_for: documents or information the CLIENT agreed to send, each a short item like "Last 6 months' payslips".
 - stage: if the matter clearly moved on, the new stage name exactly as listed; else "".
 - time_description: one line for the time record, e.g. "Meeting with client: took instructions and advised on evidence".
+- tldr: one or two sentences, under 40 words: what the meeting was about and what happens next.
+- speakers: who said the lines that have no speaker name or say "Other side", as ranges of line numbers
+  (from_line to to_line). Use a name from present where you can tell (e.g. "Sonia Ahmed"), else a role such as
+  "Client", "Interpreter" or "Home Office". Leave out lines you can't tell. Return [] if every line is named.
 - matter_id: {matter_rule}
 """
 
@@ -207,9 +223,13 @@ SCHEMA_OUT = {
         "ask_client_for": {"type": "array", "items": {"type": "string"}},
         "stage": {"type": "string"},
         "time_description": {"type": "string"},
+        "tldr": {"type": "string"},
+        "speakers": {"type": "array", "items": {"type": "object", "properties": {
+            "from_line": {"type": "integer"}, "to_line": {"type": "integer"}, "name": {"type": "string"}},
+            "required": ["from_line", "to_line", "name"], "additionalProperties": False}},
     },
     "required": ["matter_id", "title", "present", "body", "client_summary", "todos", "key_dates", "ask_client_for",
-                 "stage", "time_description"],
+                 "stage", "time_description", "tldr", "speakers"],
     "additionalProperties": False,
 }
 
@@ -245,13 +265,78 @@ def _transcript(meeting_id):
     return "\n".join(p["text"] for p in parts if (p["text"] or "").strip()), [voice.LANGS.get(k, k) for k in sorted(langs, key=langs.get, reverse=True)]
 
 
+LINE = re.compile(r"^\[(\d+):(\d{2})\]\s?(.*)$")
+
+
+def _who_at(track, t: float) -> str:
+    """The speaker at a moment, from the call's captions. A caption shows a second or two after the words begin."""
+    near = [x for x in track if t - 2 <= x[0] <= t + 6]
+    if near:
+        return near[0][1]
+    before = [x for x in track if x[0] <= t]
+    return before[-1][1] if before else ""
+
+
+def _named(text: str, m) -> tuple[str, set]:
+    """Put speaker names on the typed-out lines where Vellum knows them for certain: the notetaker's captions in
+    an online call, or which side was louder in a two-channel recording. Returns the text and the line numbers named."""
+    track = sorted(json.loads(m.get("speakers") or "[]"))
+    out, fixed = [], set()
+    for i, ln in enumerate(text.splitlines(), 1):
+        mm = LINE.match(ln)
+        if not mm:
+            out.append(ln)
+            continue
+        rest = mm.group(3)
+        side = re.match(r"^\{(me|them)\}\s*", rest)
+        if side:
+            rest = rest[side.end():]
+        name = ""
+        if track:
+            name = _who_at(track, int(mm.group(1)) * 60 + int(mm.group(2)))
+        elif side:
+            name = m["user_name"] if side.group(1) == "me" else "Other side"
+        if name and name != "Other side":
+            fixed.add(i)
+        out.append(f"[{mm.group(1)}:{mm.group(2)}] {name}: {rest}" if name else f"[{mm.group(1)}:{mm.group(2)}] {rest}")
+    return "\n".join(out), fixed
+
+
+def _apply_speakers(text: str, ranges, fixed: set) -> str:
+    """The AI's best guess at who said the lines Vellum couldn't name itself."""
+    lines = text.splitlines()
+    for r in ranges or []:
+        name = re.sub(r"[\r\n:]", " ", str(r.get("name") or "")).strip()[:60]
+        if not name:
+            continue
+        for i in range(max(1, int(r.get("from_line") or 0)), min(len(lines), int(r.get("to_line") or 0)) + 1):
+            mm = LINE.match(lines[i - 1])
+            if i in fixed or not mm:
+                continue
+            rest = re.sub(r"^Other side:\s*", "", mm.group(3))
+            lines[i - 1] = f"[{mm.group(1)}:{mm.group(2)}] {name}~: {rest}"     # ~ marks a guess
+    return "\n".join(lines)
+
+
+def _from_captions(m) -> str:
+    """If the sound couldn't be typed out, the call's own captions are better than nothing."""
+    out = []
+    for t, name, said in sorted(json.loads(m.get("said") or "[]")):
+        out.append(f"{voice._stamp(t)} {name}: {said}")
+    return "\n".join(out)
+
+
 def write(meeting_id: int):
     from . import clientcare, playbook
     m = db.one("SELECT * FROM meetings WHERE id=?", meeting_id)
+    fixed = set()
     if m["source"] == "pasted":
         text, langs = m["transcript"] or "", []
     else:
         text, langs = _transcript(meeting_id)
+        if not text.strip() and m.get("said"):
+            text = _from_captions(m)
+        text, fixed = _named(text, m)
     db.run("UPDATE meetings SET transcript=?, languages=? WHERE id=?", text, ", ".join(langs), meeting_id)
     if not text.strip() and not (m["typed_notes"] or "").strip():
         db.run("UPDATE meetings SET status='failed', error=? WHERE id=?",
@@ -290,7 +375,8 @@ def write(meeting_id: int):
                                 matter_rule=rule) + ai.redact(house, client)
     content = ai.redact("\n".join(x for x in ctx if x) + "\n\n"
                         + (f"<typed_notes>\n{m['typed_notes']}\n</typed_notes>\n\n" if (m["typed_notes"] or "").strip() else "")
-                        + f"<transcript>\n{text}\n</transcript>", client)
+                        + "<transcript>\n" + "\n".join(f"{i} {ln}" for i, ln in enumerate(text.splitlines(), 1))
+                        + "\n</transcript>", client)
     model = ai.STANDARD_MODEL
     with anthropic.Anthropic().beta.messages.stream(
             model=model, max_tokens=16000, system=system, thinking={"type": "adaptive"},
@@ -301,11 +387,13 @@ def write(meeting_id: int):
         raise RuntimeError("the AI declined. Write this note by hand from the transcript")
     out = json.loads(ai.restore("".join(b.text for b in msg.content if getattr(b, "type", "") == "text"), client))
     sug_mid = None if matter else (out.get("matter_id") if _matter(out.get("matter_id")) else None)
+    if m["source"] != "pasted":
+        text = _apply_speakers(text, out.get("speakers"), fixed)
     db.run("""UPDATE meetings SET status='ready', title=?, present=?, body=?, client_summary=?, suggestions=?,
-              suggested_matter_id=?, cost_gbp=cost_gbp+? WHERE id=?""",
+              suggested_matter_id=?, cost_gbp=cost_gbp+?, tldr=?, transcript=? WHERE id=?""",
            (out["title"] or KINDS[m["kind"]][1])[:120], json.dumps(out["present"][:20]), out["body"],
            out["client_summary"], json.dumps(_suggest(out, m, minutes, matter or _matter(sug_mid))), sug_mid,
-           ai.cost_gbp(model, msg.usage), meeting_id)
+           ai.cost_gbp(model, msg.usage), (out.get("tldr") or "")[:400], text, meeting_id)
     db.audit(m["username"], "meeting_note_written", m["matter_id"] or sug_mid, out["title"][:120])
 
 
@@ -372,13 +460,16 @@ def view(meeting_id: int) -> dict:
     matter = _matter(mid)
     out = {k: m[k] for k in ("id", "kind", "status", "error", "started_local", "seconds", "title", "client_summary",
                              "matter_id", "suggested_matter_id", "saved_matter_id", "note_doc_id", "cost_gbp", "source",
-                             "typed_notes", "languages")}
+                             "typed_notes", "languages", "tldr")}
     out.update(kind_label=KINDS[m["kind"]][1], parts=len(parts), parts_expected=m["parts_expected"], parts_done=done, live=live[-20000:],
                progress=_progress.get(meeting_id), when=_when(m),
                transcript=m["transcript"] if m["status"] in ("ready", "saved", "failed") else None,
                suggestions=json.loads(m["suggestions"] or "[]"),
                matter={"id": matter["id"], "ref": matter["ref"], "client": matter["client"], "title": matter["title"]} if matter else None,
                note=full_note(m, matter) if m["body"] else "")
+    if m["source"] == "notetaker":
+        ev = db.one("SELECT id, bot_status, bot_error, title FROM cal_events WHERE meeting_id=?", meeting_id)
+        out["notetaker"] = dict(ev) if ev else None
     return out
 
 
@@ -458,7 +549,8 @@ def save(meeting_id: int, matter_id: int, note: str, picks: list[dict], keep_tra
     if keep_transcript and (m["transcript"] or "").strip():
         made.append(store_document(matter["id"], base + " (typed-out recording).txt",
                                    (f"Typed out automatically on Vellum's own server from the recording of {_when(m)}. "
-                                    "It may contain mistakes and has no speaker names.\n\n" + m["transcript"]).encode("utf-8"),
+                                    "It may contain mistakes. Speaker names marked ~ were worked out by the AI from what was "
+                                    "said, so check them; the others come from the call itself.\n\n" + m["transcript"]).encode("utf-8"),
                                    "text/plain", u["name"], u["username"], "Attendance notes"))
     if keep_audio:
         try:
