@@ -90,13 +90,8 @@ def restore(path: str):
     """Restore a backup over the current data (run with the app stopped).
     The backup is checked first, and the current database is kept as casebook.db.before-restore."""
     with zipfile.ZipFile(path) as z:
-        data = crypto._fernet().decrypt(z.read("casebook.db.enc"))
         new = db.DB_PATH + ".restore"
-        with open(new, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        _check_db(new)
+        _decrypt_to(z, new)
         os.makedirs(crypto.FILES_DIR, exist_ok=True)
         for n in z.namelist():
             if n.startswith("files/"):
@@ -107,6 +102,80 @@ def restore(path: str):
             if os.path.exists(db.DB_PATH + extra):
                 os.remove(db.DB_PATH + extra)
         os.replace(new, db.DB_PATH)
+
+
+def _decrypt_to(z: zipfile.ZipFile, path: str):
+    with open(path, "wb") as f:
+        f.write(crypto._fernet().decrypt(z.read("casebook.db.enc")))
+        f.flush()
+        os.fsync(f.fileno())
+    _check_db(path)
+
+
+def list_backups() -> list[dict]:
+    """Newest first."""
+    d = backup_dir()
+    if not os.path.isdir(d):
+        return []
+    out = []
+    for f in sorted((f for f in os.listdir(d) if f.endswith(".cbk")), reverse=True):
+        p = os.path.join(d, f)
+        out.append({"file": f, "size": os.path.getsize(p),
+                    "made": datetime.datetime.fromtimestamp(os.path.getmtime(p)).strftime("%Y-%m-%d %H:%M")})
+    return out
+
+
+def backup_path(name: str) -> str:
+    """A backup in the backup folder, by its name only (never a path someone typed)."""
+    name = os.path.basename(name or "")
+    p = os.path.join(backup_dir(), name)
+    if not name.endswith(".cbk") or not os.path.isfile(p):
+        raise ValueError("That backup isn't in the backup folder")
+    return p
+
+
+_restoring = threading.Lock()
+
+
+def restore_live(name: str, who: str) -> dict:
+    """Put a backup back while Vellum is running, from Settings.
+
+    A fresh backup of the data as it is now is made first, so the restore itself can be undone by
+    restoring that one. The backed-up database is decrypted and checked before anything changes, then
+    copied into the live database in one step (SQLite's own backup, which holds the write lock while it
+    copies, so nobody's save lands half way). The document files in the backup are put back alongside."""
+    path = backup_path(name)
+    if not _restoring.acquire(blocking=False):
+        raise ValueError("A restore is already running")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = os.path.join(tmp, "restore.sqlite")
+            try:                                    # refuse a damaged backup before anything changes
+                z = zipfile.ZipFile(path)
+                _decrypt_to(z, snap)
+            except Exception as e:
+                raise ValueError("that backup is damaged or was made with a different key, so it can't be used. "
+                                 "Nothing has been changed.") from e
+            safety = os.path.basename(make_backup())
+            os.makedirs(crypto.FILES_DIR, exist_ok=True)
+            files = 0
+            for n in z.namelist():
+                if n.startswith("files/") and n.endswith(".enc"):
+                    crypto._write_atomic(os.path.join(crypto.FILES_DIR, os.path.basename(n)), z.read(n))
+                    files += 1
+            z.close()
+            src = sqlite3.connect(snap)
+            dst = sqlite3.connect(db.DB_PATH, timeout=60)
+            try:
+                src.backup(dst)
+            finally:
+                src.close()
+                dst.close()
+        db.run("DELETE FROM sessions")              # everyone signs in again, against the restored staff list
+        db.audit(who, "backup_restored", None, f"{os.path.basename(path)} (copy of the data before: {safety})")
+        return {"restored": os.path.basename(path), "safety_copy": safety, "files": files}
+    finally:
+        _restoring.release()
 
 
 def last_backup():
@@ -133,3 +202,18 @@ def start_nightly():
                 db.audit("system", "backup_failed", None, str(e)[:200])
             time.sleep(1800)
     threading.Thread(target=loop, daemon=True).start()
+
+
+if __name__ == "__main__":
+    # For when Vellum itself won't start: stop it, then (with the same settings it runs with)
+    #   python -m app.backup list
+    #   python -m app.backup restore casebook-2026-12-09_0100.cbk
+    import sys
+    if len(sys.argv) >= 2 and sys.argv[1] == "list":
+        for b in list_backups():
+            print(b["made"], b["file"], f"{b['size'] / 1e6:.1f} MB")
+    elif len(sys.argv) == 3 and sys.argv[1] == "restore":
+        restore(backup_path(sys.argv[2]))
+        print("Restored. The database as it was is kept as casebook.db.before-restore. Start Vellum again.")
+    else:
+        print("Use: python -m app.backup list | restore <backup file name>")

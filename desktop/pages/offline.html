@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'">
+<title>Vellum</title>
+<link rel="stylesheet" href="local.css">
+</head>
+<body data-page="offline">
+<div class="bar"><span class="mark">V</span><b>Vellum</b></div>
+<main><div class="card">
+  <h1 id="h">Can't reach Vellum</h1>
+  <p class="wait"><span class="spin"></span><span>Trying again…</span></p>
+  <p id="why"></p>
+  <p class="muted small cap">Vellum's address on this computer</p>
+  <p><span class="addr" id="addr"></span></p>
+  <div class="row"><button id="retry">Try again</button><button class="secondary" id="change">Change address</button></div>
+  <p class="muted small note">Your work is safe: it's kept by Vellum, not on this screen. This page goes away by itself as soon as Vellum answers.</p>
+</div></main>
+<script src="local.js"></script>
+</body>
+</html>

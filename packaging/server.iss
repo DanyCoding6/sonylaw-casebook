@@ -31,16 +31,23 @@ Source: "..\dist\CasebookServer\*"; DestDir: "{app}"; Flags: recursesubdirs igno
 Source: "casebook.ico"; DestDir: "{app}"
 Source: "phone-access.ps1"; DestDir: "{app}"
 Source: "update.ps1"; DestDir: "{app}"
+; The Vellum app for Windows (built from desktop/). The server also offers it to the other office PCs from Settings.
+Source: "..\dist-desktop\Vellum-Setup.exe"; DestDir: "{app}\desktop"; Flags: ignoreversion
 
 [InstallDelete]
 ; shortcuts from before the app was called Vellum
 Type: files; Name: "{autodesktop}\Casebook.lnk"
 Type: files; Name: "{autoprograms}\Casebook.lnk"
 Type: files; Name: "{autoprograms}\Casebook phone access (Tailscale).lnk"
+; older versions opened Vellum in a browser window from these; the app makes its own shortcuts.
+; Left alone by the nightly update, which can't install the app for the person signed in.
+Type: files; Name: "{autodesktop}\Vellum.lnk"; Check: not IsUpdate
+Type: files; Name: "{autoprograms}\Vellum.lnk"; Check: not IsUpdate
+
+[UninstallDelete]
+Type: files; Name: "{commonappdata}\Vellum\server.txt"
 
 [Icons]
-Name: "{autodesktop}\Vellum"; Filename: "{code:EdgePath}"; Parameters: "--app=https://localhost:8765/"; IconFilename: "{app}\casebook.ico"
-Name: "{autoprograms}\Vellum"; Filename: "{code:EdgePath}"; Parameters: "--app=https://localhost:8765/"; IconFilename: "{app}\casebook.ico"
 Name: "{autoprograms}\Vellum phone access (Tailscale)"; Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\phone-access.ps1"""; IconFilename: "{app}\casebook.ico"
 
 [Run]
@@ -58,7 +65,8 @@ Filename: "schtasks.exe"; Parameters: "/Create /F /TN ""Casebook Server"" /TR ""
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\update.ps1"" -Register"; Flags: runhidden waituntilterminated; Check: not IsUpdate
 Filename: "{app}\CasebookServer.exe"; Flags: nowait runasoriginaluser; Check: not IsUpdate
 Filename: "schtasks.exe"; Parameters: "/Run /TN ""Casebook Server"""; Flags: runhidden waituntilterminated; Check: IsUpdate
-Filename: "{code:EdgePath}"; Parameters: "--app=https://localhost:8765/"; Description: "Open Vellum now"; Flags: postinstall nowait skipifsilent runasoriginaluser
+; install the Vellum app for the person signed in (it updates itself after this), then open it
+Filename: "{app}\desktop\Vellum-Setup.exe"; Parameters: "{code:AppArgs}"; StatusMsg: "Installing the Vellum app..."; BeforeInstall: SaveServer; Flags: waituntilterminated runasoriginaluser; Check: not IsUpdate
 
 [UninstallRun]
 Filename: "schtasks.exe"; Parameters: "/Delete /F /TN ""Casebook Server"""; Flags: runhidden; RunOnceId: "task"
@@ -88,11 +96,18 @@ begin
     SaveStringToFile(ExpandConstant('{app}\version.txt'), '{#AppVer}', False);
 end;
 
-function EdgePath(Param: String): String;
+// The app reads this on first start, so it opens this PC's Vellum without asking.
+procedure SaveServer;
 begin
-  Result := ExpandConstant('{commonpf32}\Microsoft\Edge\Application\msedge.exe');
-  if not FileExists(Result) then
-    Result := ExpandConstant('{commonpf64}\Microsoft\Edge\Application\msedge.exe');
+  ForceDirectories(ExpandConstant('{commonappdata}\Vellum'));
+  SaveStringToFile(ExpandConstant('{commonappdata}\Vellum\server.txt'), 'https://localhost:8765', False);
+end;
+
+function AppArgs(Param: String): String;
+begin
+  Result := '/S';
+  if not WizardSilent then
+    Result := Result + ' --force-run';
 end;
 
 procedure CurPageChanged(CurPageID: Integer);

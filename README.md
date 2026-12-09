@@ -99,7 +99,8 @@ To run like the office server (HTTPS, data in ./home): `python casebook_server.p
 
 ## Done since the first prototype
 - Two-step sign-in with an authenticator app, lockout after 5 wrong tries, admin Staff page.
-- Nightly encrypted backups (keeps 30), restore tested.
+- Nightly encrypted backups (keeps 30). An admin can put one back from Settings › Technical set-up (a backup of the data as it is is made first, so it can be undone). If Vellum won't start: stop it, then `python -m app.backup list` and `python -m app.backup restore <file>` with the same settings it runs with.
+- Problems list (Settings › Technical set-up): errors on any screen, AI service failures and failed background jobs (backups, email filing, law updates), so nothing fails quietly. Staff see plain words when the AI is down, its key stops working or its spending limit is reached; the rest of Vellum carries on.
 - Scanned PDFs and photos are read (OCR) on the office PC, so bundles are searchable and AI requests can be anonymised.
 - Word documents are turned into PDF using the office's own copy of Word.
 

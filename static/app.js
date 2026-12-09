@@ -169,7 +169,8 @@ $("#themebtn").onclick = (e) => {
   setTimeout(() => document.addEventListener("click", hideMenu, { once: true }));
 };
 $("#logout").onclick = async () => { await api("/api/logout", { method: "POST" }); showLogin(); };
-$("#who").onclick = (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); showMenu(r.left, r.top - 132, [
+$("#who").onclick = (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); showMenu(r.left, r.top - (DESK ? 170 : 132), [
+  ...(DESK ? [{ label: "Vellum app…", fn: () => DESK.menu(r.left, r.top - 8) }] : []),   // desktop app: address, updates, text size
   { label: "Vellum on your phone", fn: () => (location.hash = "#/phone") },
   { label: "Page colour…", fn: () => $("#themebtn").click() },
   { label: "Sign out", fn: () => $("#logout").click() }]); };
@@ -661,8 +662,10 @@ async function viewHowWeWork() {
 }
 async function viewMail() {
   const [items, boxes, ms] = await Promise.all([api("/api/mail/unfiled"), api("/api/mailboxes"), api("/api/matters")]);
+  TYPES = TYPES || await api("/api/matter-types");
   const mine = boxes.filter((b) => b.user_id === ME.id);
   const opts = ms.map((m) => `<option value="${m.id}">${esc(m.ref)} · ${esc(m.client)} · ${esc(m.title)}</option>`).join("");
+  const fopts = TYPES.folders.filter((f) => f !== "Emails").map((f) => `<option value="${esc(f)}">Into ${esc(f)}</option>`).join("");
   app.innerHTML = `<h1>Emails to file</h1>
   <p class="sub">Vellum reads new emails in your Inbox and Sent folder every few minutes and files them to the right matter by itself,
   when the matter reference is in the email, it's a reply in a conversation already on a matter, or it's to or from the client.
@@ -673,6 +676,7 @@ async function viewMail() {
       <div class="actions">
         ${i.suggestions.map((m) => `<button data-file="${m.id}">File to ${esc(m.ref)} · ${esc(m.client)}</button>`).join("")}
         <select data-pick style="width:auto;max-width:340px"><option value="">Another matter…</option>${opts}</select>
+        <select data-folder style="width:auto" title="Which folder on the matter"><option value="">Into Emails</option>${fopts}</select>
         <button class="secondary" data-read>Read it</button>
         <button class="secondary" data-ignore>Not for a matter</button>
       </div><div data-text></div></div>`).join("") : `<p class="muted" style="padding:16px 20px;margin:0">Nothing waiting. Everything has been filed.</p>`}</div>
@@ -694,7 +698,7 @@ async function viewMail() {
   </div>`;
   app.querySelectorAll(".mailrow").forEach((row) => {
     const id = row.dataset.id;
-    const fileTo = async (mid) => { try { await api(`/api/mail/${id}/file`, { method: "POST", body: { matter_id: +mid } }); toast("Filed"); refreshMailCount(); route(); } catch (e) { toast(e.message, true); } };
+    const fileTo = async (mid) => { const folder = row.querySelector("[data-folder]").value; try { await api(`/api/mail/${id}/file`, { method: "POST", body: { matter_id: +mid, folder } }); toast(folder ? `Filed in ${folder}` : "Filed"); refreshMailCount(); route(); } catch (e) { toast(e.message, true); } };
     row.querySelectorAll("[data-file]").forEach((b) => (b.onclick = () => fileTo(b.dataset.file)));
     row.querySelector("[data-pick]").onchange = (e) => e.target.value && fileTo(e.target.value);
     row.querySelector("[data-ignore]").onclick = async () => { await api(`/api/mail/${id}/ignore`, { method: "POST" }); refreshMailCount(); route(); };
@@ -1540,6 +1544,21 @@ async function finderFetch(path) {
   if (!r.ok) { let msg = "The computer search didn't answer."; try { msg = (await r.json()).error || msg; } catch {} throw new Error(msg); }
   return r;
 }
+// ---- desktop app: the Vellum app for Windows searches this computer itself; in a browser, the small helper does ----
+const DESK = window.vellumDesktop;
+const deskErr = (e) => new Error(String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, ""));
+const PC = DESK ? {
+  search: (plan) => DESK.search(plan).catch((e) => { throw deskErr(e); }),
+  open: (f) => DESK.open(f.path).catch((e) => { throw deskErr(e); }),
+  reveal: (f) => DESK.reveal(f.path).catch((e) => { throw deskErr(e); }),
+  file: async (f) => { try { const r = await DESK.readFile(f.path); return new File([r.data], r.name); } catch (e) { throw deskErr(e); } },
+} : {
+  search: async (plan) => (await finderFetch("/search?plan=" + encodeURIComponent(JSON.stringify(plan)))).json(),
+  open: (f) => finderFetch("/open?path=" + encodeURIComponent(f.path)),
+  reveal: (f) => finderFetch("/reveal?path=" + encodeURIComponent(f.path)),
+  file: async (f) => new File([await (await finderFetch("/file?path=" + encodeURIComponent(f.path))).blob()], f.name),
+};
+// ---- end desktop app ----
 const kb = (n) => n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
 async function searchComputer(q, mid) {
   if (!q) {
@@ -1550,8 +1569,9 @@ async function searchComputer(q, mid) {
   openModal("On this computer", `<p class="muted" id="pcsq">Looking for “${esc(q)}” on this computer…</p><div id="pcres"></div>`, { wide: true });
   let plan, res;
   try { plan = await api(`/api/finder/plan?q=${encodeURIComponent(q)}${mid ? "&matter_id=" + mid : ""}`); } catch (e) { $("#pcsq").textContent = e.message; return; }
-  try { res = await (await finderFetch("/search?plan=" + encodeURIComponent(JSON.stringify(plan)))).json(); }
-  catch {
+  try { res = await PC.search(plan); }
+  catch (e) {
+    if (DESK) { $("#pcsq").textContent = "Couldn't search this computer: " + e.message; return; }
     $("#pcsq").innerHTML = `<b>Computer search isn't set up on this PC yet.</b>`;
     $("#pcres").innerHTML = `<p>It needs Vellum's small search helper on this computer. Set it up once (no administrator needed):</p>
       <p><a class="btn secondary" href="/finder/install-computer-search.cmd">Download the set-up</a></p>
@@ -1571,13 +1591,12 @@ async function searchComputer(q, mid) {
       ${add ? "" : `<p class="muted small">To add a file to a matter, search from that matter (+ New › Find a file on this computer).</p>`}
       ${plan.roots.length ? "" : `<p class="muted small">Shared drives aren't searched unless they're listed in Settings › Technical set-up › Computer search.</p>`}` : "";
   const go = (sel, fn) => $("#pcres").querySelectorAll(`[${sel}]`).forEach((b) => (b.onclick = () => fn(res.results[+b.getAttribute(sel)], b)));
-  go("data-pco", async (f) => { try { await finderFetch("/open?path=" + encodeURIComponent(f.path)); } catch (e) { toast(e.message, true); } });
-  go("data-pcr", async (f) => { try { await finderFetch("/reveal?path=" + encodeURIComponent(f.path)); } catch (e) { toast(e.message, true); } });
+  go("data-pco", async (f) => { try { await PC.open(f); } catch (e) { toast(e.message, true); } });
+  go("data-pcr", async (f) => { try { await PC.reveal(f); } catch (e) { toast(e.message, true); } });
   go("data-pca", async (f, b) => {
     b.disabled = true; b.textContent = "Adding…";
     try {
-      const blob = await (await finderFetch("/file?path=" + encodeURIComponent(f.path))).blob();
-      const fd = new FormData(); fd.append("files", new File([blob], f.name));
+      const fd = new FormData(); fd.append("files", await PC.file(f));
       await api(`/api/matters/${add.id}/documents`, { method: "POST", body: fd });
       b.textContent = `Added to ${add.ref}`; toast(`Added ${f.name} to ${add.ref}. The copy on this computer is unchanged.`);
     } catch (e) { b.disabled = false; b.textContent = `Add to ${add.ref}`; toast(e.message, true); }
@@ -3344,22 +3363,32 @@ async function viewStaff(sec) {
     technical: `<p class="set-sub" style="margin-top:-6px">For whoever looks after Vellum's set-up. Day-to-day work never needs this page.</p><form id="ff" data-nomic>
       <div class="set-card"><h3>Signing in</h3><p class="set-sub">Everyone signs in with a password and a 6-digit code from their phone, and must sign in again at least every 12 hours.</p>
         <div class="row"><div><label>Sign out after this many minutes without use</label><input name="idle_minutes" type="number" min="5" max="480" value="${esc(fs.idle_minutes || "60")}"></div><div></div></div></div>
-      ${save}</form><div class="set-card"><h3>Health check</h3><div class="health"><div><i class="${bk.ocr ? "hc-ok" : "hc-warn"}"></i>Reading scanned documents<b>${bk.ocr ? "Working" : "Not installed"}</b></div><div><i class="${bk.ai ? "hc-ok" : "hc-warn"}"></i>AI<b>${bk.ai ? "On" : "Off: add the key below"}</b></div><div><i class="${bk.voice ? "hc-ok" : "hc-warn"}"></i>Speaking and voice notes<b>${bk.voice ? "Working" : "Not installed"}</b></div><div><i class="${fs.address_api_key ? "hc-ok" : "hc-warn"}"></i>Address lookup<b>${fs.address_api_key ? "Full addresses" : "Postcodes only"}</b></div></div></div>
+      ${save}</form><div class="set-card"><h3>Health check</h3><div class="health"><div><i class="${bk.ocr ? "hc-ok" : "hc-warn"}"></i>Reading scanned documents<b>${bk.ocr ? "Working" : "Not installed"}</b></div><div><i class="${bk.ai ? "hc-ok" : "hc-warn"}"></i>AI<b>${bk.ai ? "On" : "Off: add the key below"}</b></div><div><i class="${bk.voice ? "hc-ok" : "hc-warn"}"></i>Speaking and voice notes<b>${bk.voice ? "Working" : "Not installed"}</b></div><div><i class="${fs.address_api_key ? "hc-ok" : "hc-warn"}"></i>Address lookup<b>${fs.address_api_key ? "Full addresses" : "Postcodes only"}</b></div><div><i class="${bk.last_age_hours != null && bk.last_age_hours < 36 ? "hc-ok" : "hc-warn"}"></i>Backups<b>${bk.last_age_hours == null ? "None yet: press Back up now" : bk.last_age_hours < 36 ? "Up to date" : `Last one ${Math.round(bk.last_age_hours / 24)} days ago`}</b></div></div></div>
+      <div class="set-card" id="probcard"></div>
       <div class="set-card"><h3>AI</h3><p class="set-sub">The firm's key from console.anthropic.com. Vellum shows what each AI job costs.</p>
+        ${bk.ai_spend ? `<p>AI this month so far: <b>about ${money(Math.round(bk.ai_spend.this_month * 100))}</b> <span class="muted">(${bk.ai_spend.this_month_calls} AI requests; last month about ${money(Math.round(bk.ai_spend.last_month * 100))})</span></p>
+        <p class="muted small">For a firm limit, set a monthly spend limit at console.anthropic.com. If it is ever reached, staff are told in plain words and everything else in Vellum carries on.</p>` : ""}
         <form id="kf" class="row"><div><label>AI key</label><input name="key" type="password" placeholder="${bk.ai ? "Saved. Paste a new one to replace it" : "sk-ant-…"}"></div><div style="flex:0"><button>Save</button></div></form></div>
       <div class="set-card"><h3>Address lookup</h3><p class="set-sub">Type part of an address in any address box and pick it from the list. Without a key, Vellum completes the postcode only. With an <a href="https://ideal-postcodes.co.uk" target="_blank" rel="noopener">Ideal Postcodes</a> key it finds full Royal Mail addresses. Searching is free; each address you pick uses one credit (about 4p). Only the words typed in the box are sent.</p>
         <form id="adf" class="row" data-nomic><div><label>Ideal Postcodes API key</label><input name="address_api_key" type="password" placeholder="${fs.address_api_key ? "Saved. Paste a new one to replace it" : "ak_…"}"></div><div style="flex:0"><button>Save</button></div></form></div>
       <div class="set-card"><h3>Use Vellum from Claude</h3><p>Lets everyone ask Claude (the firm's Claude Team account, on the web, desktop or phone) things like <i>"what's on my to-do list?"</i> or <i>"find the Home Office letter for Amina and summarise it"</i>. Each person signs in with their own Vellum password and code, and everything is in the activity log.</p>
         <p><b>Set up once (Claude Team owner):</b> in Claude go to <b>Settings › Connectors › Add custom connector</b>, name it Vellum, and paste this address:</p><input readonly id="mcpurl" data-select>
         <p class="muted small">Vellum must be on its web address (the cloud set-up) for Claude to reach it. Then each person clicks <b>Connect</b> next to Vellum in Claude and signs in.</p></div>
+      <div class="set-card"><h3>Vellum app for Windows</h3>${DESK
+        ? `<p>This computer has the Vellum app (version ${esc(DESK.version)}), connected to <b>${esc(DESK.server)}</b>. It updates itself when it's closed.</p>
+        <p><button class="secondary" id="deskaddr">Change Vellum's address</button> <button class="secondary" id="deskupd">Check for updates</button></p>`
+        : `<p>Vellum in its own window, with its own taskbar icon, a notice when a new alert comes in, and search of that computer's files built in. It keeps itself up to date.</p>
+        <ol class="muted" style="padding-left:18px"><li>On each computer, signed in as the person who uses it, download the app and double-click it. No administrator is needed.</li><li>When it asks for Vellum's address, type <b>${esc(location.host)}</b>.</li></ol>
+        <a class="btn secondary" href="/desktop/Vellum-Setup.exe">Download the Vellum app</a>`}</div>
       <div class="set-card"><h3>Computer search</h3><p>Lets Vellum find files saved on each computer (Desktop, Documents, Downloads, OneDrive, Pictures) as well as in Vellum: search, then choose <b>Search this computer</b>. Files stay where they are unless someone adds one to a matter.</p>
-        <ol class="muted" style="padding-left:18px"><li>On each computer, signed in as the person who uses it, download the set-up below and double-click it.</li><li>If the browser asks to let Vellum look at devices on this computer, press <b>Allow</b>.</li></ol>
-        <a class="btn secondary" href="/finder/install-computer-search.cmd">Download the computer search set-up</a>
+        <p class="muted">The Vellum app for Windows does this by itself. Computers that use Vellum in a browser instead need the small search helper: download it there, signed in as the person who uses it, and double-click it.</p>
+        <a class="btn secondary" href="/finder/install-computer-search.cmd">Download the search helper (browser only)</a>
         <form id="frf" data-nomic style="margin-top:12px"><label>Shared drives to search as well (one per line, e.g. S:\Clients)</label><textarea name="finder_roots" rows="2" placeholder="S:\Clients">${esc(fs.finder_roots || "")}</textarea><p class="right"><button>Save</button></p></form></div>
       <div class="set-card"><h3>Word add-in</h3><p>Puts <b>Save to Vellum</b> on Word's Home tab, so a letter is saved straight to its matter (and time recorded, which is required on family matters).</p>
         <ol class="muted" style="padding-left:18px"><li>On each office computer, download the installer below and double-click it.</li><li>Close Word completely and open it again.</li><li>Press <b>Save to Vellum</b> on the Home tab and sign in once.</li></ol>
         <a class="btn secondary" href="/office/install-word-addin.cmd">Download the Word add-in installer</a></div>`,
-    backups: `<div class="set-card"><h3>Backups</h3><p>Last backup: <b>${esc(bk.last || "none yet")}</b></p><p class="muted">Saved to ${esc(bk.folder)}. A new backup is made every night.</p><button id="bk" class="secondary">Back up now</button></div>
+    backups: `<div class="set-card"><h3>Backups</h3><p>Last backup: <b>${esc(bk.last || "none yet")}</b></p><p class="muted">Saved to ${esc(bk.folder)}. A new backup is made every night.</p><button id="bk" class="secondary">Back up now</button>
+        <details id="restorebox"><summary>Put back an earlier backup</summary><p class="muted small">Use this if something has gone badly wrong, for example a lot of work deleted by mistake. Everything goes back to how it was when that backup was made. A backup of the data as it is now is made first, so this can be undone. Everyone has to sign in again afterwards.</p><div id="restorelist"><p class="muted">Loading…</p></div></details></div>
       <div class="set-card" id="exportcard"></div>
       ${bk.cloud ? `<div class="set-card"><h3>Updates</h3><p>This is version <b>${esc(bk.version)}</b>. Vellum runs in a UK data centre and updates itself at 3am when there's a new version.</p>${bk.update_last ? `<p class="muted">Last check: ${esc(bk.update_last)}</p>` : ""}</div>`
       : `<div class="set-card"><h3>Updates</h3><p>This is version <b>${esc(bk.version)}</b>. New versions install themselves at night (or just after this PC is switched on), never during office hours. Only this PC needs updating: the other computers and phones use it.</p>
@@ -3378,6 +3407,8 @@ async function viewStaff(sec) {
     <aside class="set-nav"><h1>Settings</h1>${SET_SECS.map(([k, l]) => `<a href="${k === "howwework" ? "#/howwework" : "#/staff/" + k}" class="${k === SET_SEC ? "on" : ""}">${l}</a>`).join("")}</aside>
     <section class="set-main"><h2>${title}</h2>${SET_SEC === "technical" ? S.technical + S.backups + S.moving : S[SET_SEC]}</section></div>`;
   const on = (id, ev, fn) => { const el = $("#" + id); if (el) el[ev] = fn; };
+  on("deskaddr", "onclick", () => DESK.changeAddress());       // desktop app only
+  on("deskupd", "onclick", () => DESK.checkUpdates());
   on("ff", "onsubmit", async (e) => { e.preventDefault(); try { await api("/api/admin/settings", { method: "POST", body: Object.fromEntries(new FormData(e.target)) }); toast("Saved"); } catch (err) { toast(err.message, true); } });
   on("frf", "onsubmit", async (e) => { e.preventDefault();
     try { await api("/api/admin/settings", { method: "POST", body: { finder_roots: e.target.finder_roots.value.trim() } }); toast("Saved. Computer search will look in those folders too."); } catch (err) { toast(err.message, true); } });
@@ -3392,6 +3423,8 @@ async function viewStaff(sec) {
   if ($("#cubox")) clientUpdateSettings($("#cubox"));
   if ($("#tlbox")) todoListSettings($("#tlbox"));
   if ($("#exportcard")) exportCard($("#exportcard"));
+  if ($("#probcard")) problemsCard($("#probcard"));
+  if ($("#restorebox")) $("#restorebox").ontoggle = () => $("#restorebox").open && restoreList($("#restorelist"));
   if ($("#mcpurl")) api("/api/claude-connector").then((r) => { if ($("#mcpurl")) $("#mcpurl").value = r.url; });
   on("bk", "onclick", async () => { $("#bk").disabled = true; try { const r = await api("/api/admin/backup", { method: "POST" }); toast("Backed up: " + r.file); viewStaff(); } catch (e) { toast(e.message, true); } });
   on("af", "onsubmit", async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(e.target)); v.hourly_rate = v.hourly_rate ? +v.hourly_rate : null; try { await api("/api/staff", { method: "POST", body: v }); toast("Added"); viewStaff(); } catch (err) { toast(err.message, true); } });
@@ -3911,6 +3944,32 @@ async function clientUpdateSettings(box) {
   f3.onsubmit = async (e) => { e.preventDefault(); await saveKey("needs_" + f3.type.value, f3.text.value); toast("List saved"); };
 }
 
+async function problemsCard(box) {
+  let list = [];
+  try { list = await api("/api/admin/problems"); } catch (e) { box.innerHTML = `<h3>Problems</h3><p class="owed">${esc(e.message)}</p>`; return; }
+  const when = (t) => { const d = new Date(t.replace(" ", "T") + "Z"); return d.toLocaleDateString("en-GB", { day: "numeric", month: "short" }) + ", " + d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }); };
+  box.innerHTML = `<h3>Problems in the last 30 days</h3>${list.length ? `<p class="set-sub">Anything that went wrong on a screen or in the background. Staff were told at the time; this list is so nothing fails quietly. If the same thing keeps happening, send this list to whoever looks after Vellum.</p>
+    <table><tr><th>When</th><th>What</th><th>What happened</th><th>Who</th></tr>${list.map((p) => `<tr><td class="muted">${when(p.at)}</td><td>${esc(p.place || "")}</td><td>${esc(p.message || "")}${p.ref ? ` <span class="muted small">(ref ${p.ref})</span>` : ""}</td><td class="muted">${esc(p.who || "")}</td></tr>`).join("")}</table>`
+    : `<p class="muted" style="margin-bottom:0">Nothing has gone wrong. Backups, email filing, law updates and the AI have all worked.</p>`}`;
+}
+
+async function restoreList(box) {
+  let list = [];
+  try { list = await api("/api/admin/backups"); } catch (e) { box.innerHTML = `<p class="owed">${esc(e.message)}</p>`; return; }
+  if (!list.length) { box.innerHTML = `<p class="muted">No backups in the backup folder yet.</p>`; return; }
+  box.innerHTML = `<table><tr><th>Made</th><th class="num">Size</th><th></th></tr>${list.map((b) => `<tr><td>${esc(ukDate(b.made.slice(0, 10)))}, ${esc(b.made.slice(11))}</td><td class="num muted">${(b.size / 1e6).toFixed(1)} MB</td><td class="right"><button class="secondary small" data-restore="${esc(b.file)}">Put this back</button></td></tr>`).join("")}</table>`;
+  box.querySelectorAll("[data-restore]").forEach((btn) => (btn.onclick = async () => {
+    const t = await askText(`Everything in Vellum goes back to how it was on ${btn.closest("tr").cells[0].textContent}. Work done since then is taken out (it stays in the backup made first).\n\nType RESTORE to confirm:`, "", { ok: "Put this backup back", danger: true });
+    if (!t) return;
+    btn.disabled = true; btn.textContent = "Putting it back…";
+    try {
+      const r = await api("/api/admin/backups/restore", { method: "POST", body: { file: btn.dataset.restore, confirm: t } });
+      await smallBox(`<p class="sb-msg">Done. Vellum is back to ${esc(r.restored)}. The data as it was a moment ago is saved as ${esc(r.safety_copy)}. Everyone, including you, now signs in again.</p>`, { ok: "Sign in again", no: "Close" });
+      location.reload();
+    } catch (e) { toast(e.message, true); btn.disabled = false; btn.textContent = "Put this back"; }
+  }));
+}
+
 async function exportCard(box) {
   const draw = (s) => {
     box.innerHTML = `<h3>Export everything</h3><p>Every matter, document, client and account as ordinary folders and spreadsheets that open without Vellum. Yours to keep, at any time.</p>
@@ -4262,6 +4321,23 @@ function prCard(x) {
       ${x.detail ? `<div class="pc-detail">${esc(x.detail)}</div>` : ""}<div class="pc-meta">${meta}</div></div>
     <div class="pc-act">${act}${x.task_id ? `<button class="dots" data-tmenu="${x.task_id}" aria-label="More">${ICON.more}</button>` : ""}</div></div>`;
 }
+// First-run steps for the admin, on Today until they're done (or hidden).
+async function setupCard(box) {
+  let r;
+  try { r = await api("/api/admin/setup-steps", { bg: true }); } catch { return; }
+  const left = r.steps.filter((s) => !s.done);
+  if (r.hidden || !left.length) { box.innerHTML = ""; return; }
+  box.innerHTML = `<section class="tdcard setup-steps"><header><h2>Finish setting up Vellum</h2><span class="muted">${r.steps.length - left.length} of ${r.steps.length} done</span></header>
+    ${r.steps.map((s) => `<div class="setup-step ${s.done ? "done" : ""}"><i>${s.done ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>` : ""}</i><div class="grow"><div>${esc(s.title)}</div>${s.done ? "" : `<div class="muted small">${esc(s.why || "")}</div>`}</div>
+      ${s.done ? "" : s.tick ? `<button class="secondary small" data-stepdone="${esc(s.key)}">I've done this</button>` : `<a class="btn secondary small" href="${esc(s.href)}">Do it</a>`}</div>`).join("")}
+    <p class="right" style="margin:8px 0 0"><button class="link small" data-stephide>Hide this list</button></p></section>`;
+  box.querySelectorAll("[data-stepdone]").forEach((b) => (b.onclick = async () => { await api("/api/admin/setup-steps", { method: "POST", body: { key: b.dataset.stepdone } }); setupCard(box); }));
+  box.querySelector("[data-stephide]").onclick = async () => {
+    if (!await askConfirm("Hide this list? You can still do each step from Settings.")) return;
+    await api("/api/admin/setup-steps", { method: "POST", body: { hide: true } }); box.innerHTML = "";
+  };
+}
+
 async function viewToday() {
   const t0 = today();
   const [pr, d, todo, cc, enq, al, jobs] = await Promise.all([api("/api/today"), api("/api/dashboard"), api("/api/todo"),
@@ -4277,6 +4353,7 @@ async function viewToday() {
       <h1>Good ${h < 12 ? "morning" : h < 18 ? "afternoon" : "evening"}, ${esc(ME.name.split(" ")[0])}</h1></div>
       <div class="td-figs"><a href="#/" data-figtab="priorities"><span>Need attention</span><b>${pr.top.length}</b></a><a href="#/calendar"><span>This week</span><b>${pr.upcoming.length}</b></a>
         <a href="#/todo"><span>Your to-dos</span><b>${mineOpen}</b></a><a href="${ME.role === "admin" ? "#/reports" : "#/matters"}"><span>Owed to us</span><b class="${d.total_owed > 0 ? "owed" : ""}">${money(d.total_owed || 0)}</b></a></div></div>
+    ${ME.role === "admin" ? `<div id="setupcard"></div>` : ""}
     <form class="askbar" id="askbar" data-nomic><span class="ask-mark">${ICON.spark}</span><input id="askbarq" autocomplete="off" placeholder="Ask Vellum about a client or matter, or say what to do">
       <button type="button" class="icon" id="askbarmic" title="Say it" aria-label="Say it">${ICON.mic}</button><button class="ask-send" aria-label="Ask">${ICON.send}</button></form>
     ${d.reconciliation_due && d.reconciliation_due.length ? `<div class="warnbox tdwarn"><b>Client account reconciliation is due.</b> The accounts rules need one at least every 5 weeks. <a href="#/accounts">Do it now</a></div>` : ""}
@@ -4299,6 +4376,7 @@ async function viewToday() {
           ${d.unpaid.length ? d.unpaid.slice(0, 6).map((m) => `<a class="owe-row" href="#/matter/${m.id}/accounts"><div><div>${esc(m.client)}</div><div class="muted">${esc(m.ref)} · ${esc(m.matter_type || m.title)}</div></div><b>${money(m.owed)}</b></a>`).join("")
             + (d.unpaid.length > 6 ? `<a class="muted small" href="${ME.role === "admin" ? "#/reports" : "#/matters"}" style="display:block;margin:8px 0 0">and ${d.unpaid.length - 6} more</a>` : "") : `<p class="empty-note">Everyone has paid.</p>`}</section>
       </aside></div></div>`;
+  if ($("#setupcard")) setupCard($("#setupcard"));
   // Ask Vellum
   const af = $("#askbar");
   af.onsubmit = (e) => { e.preventDefault(); const t = $("#askbarq").value.trim(); if (!t) return openAsk(); $("#askbarq").value = ""; openAsk({ text: t, fresh: true }); };

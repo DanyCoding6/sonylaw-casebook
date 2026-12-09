@@ -18,11 +18,31 @@ from . import ask as askv
 from . import export as exporter
 from . import currency as currency_mod
 from . import mcpserver, xero, compliance, address, calwatch, meetbot, agents, review, workflows, access, portal, billing, bankimport, forms
-from . import benefits, casesummary, payslips, finder
+from . import benefits, casesummary, payslips, finder, problems
 import urllib.parse
 
 app = FastAPI(openapi_url=None, title="Vellum", docs_url=None, redoc_url=None)
 app.add_middleware(GZipMiddleware, minimum_size=1500)
+
+
+@app.exception_handler(Exception)
+async def _unexpected(request: Request, exc: Exception):
+    """Anything not already handled: staff are told in plain words, and whoever looks after Vellum
+    sees the details in Settings › Technical set-up."""
+    from fastapi.responses import JSONResponse
+    who = None
+    try:
+        s = SESSIONS.get(request.cookies.get("cb_session", ""))
+        who = s and s.get("username")
+    except Exception:
+        pass
+    plain = ai.plain_error(exc)
+    if plain:
+        problems.record("ai", "The AI service", plain, exc, who)
+        return JSONResponse({"detail": plain}, status_code=503)
+    ref = problems.record("error", f"{request.method} {request.url.path}", f"{exc.__class__.__name__}: {str(exc)[:300]}", exc, who)
+    return JSONResponse({"detail": "Something went wrong and it has been noted for whoever looks after Vellum"
+                         + (f" (reference {ref})" if ref else "") + ". Please try again."}, status_code=500)
 STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
 class _Sessions(dict):
     """Who is signed in: token -> person. Kept in memory and also in the database (only a hash of each
@@ -104,6 +124,8 @@ SENSITIVE_WORDS = re.compile(r"passport|brp|biometric|evisa|e-visa|id card|ident
 @app.on_event("startup")
 def _startup():
     db.init()
+    problems.init()
+    ai.init()
     search.init()
     accounts.init()
     billing.init()
@@ -158,6 +180,7 @@ def _startup():
     if os.environ.get("CASEBOOK_NO_LAWUPDATES") != "1":
         lawupdates.start_daily()
     workflows.start_weekly()
+    mailsync._file_fn = _file_email         # filing an email by hand works even if the mailbox check is off
     if os.environ.get("CASEBOOK_NO_MAILSYNC") != "1":
         mailsync.start(_file_email)
     if os.environ.get("CASEBOOK_NO_XERO") != "1":
@@ -519,8 +542,13 @@ def remove_staff(sid: int, u=Depends(admin)):
 
 @app.get("/api/admin/backup")
 def backup_status(u=Depends(admin)):
-    return {"last": backup.last_backup(), "folder": os.path.abspath(backup.backup_dir()),
-            "ocr": ocr.available(), "ai": ai.available(), "voice": voice.available(), **_update_info()}
+    last = backup.last_backup()
+    age = None
+    if last:
+        import time as _t
+        age = round((_t.time() - os.path.getmtime(os.path.join(backup.backup_dir(), last))) / 3600, 1)
+    return {"last": last, "last_age_hours": age, "folder": os.path.abspath(backup.backup_dir()),
+            "ocr": ocr.available(), "ai": ai.available(), "voice": voice.available(), "ai_spend": ai.spend(), **_update_info()}
 
 
 def _config() -> dict:
@@ -579,6 +607,75 @@ def set_updates(body: UpdateSettings, u=Depends(admin)):
 @app.post("/api/admin/backup")
 def backup_now(u=Depends(admin)):
     return {"file": os.path.basename(backup.make_backup())}
+
+
+@app.get("/api/admin/backups")
+def backups_list(u=Depends(admin)):
+    return backup.list_backups()
+
+
+class RestoreIn(BaseModel):
+    file: str
+    confirm: str = ""
+
+
+@app.post("/api/admin/backups/restore")
+def backups_restore(body: RestoreIn, u=Depends(admin)):
+    if body.confirm.strip().upper() != "RESTORE":
+        raise HTTPException(400, "Type RESTORE to confirm")
+    try:
+        r = backup.restore_live(body.file, u["username"])
+    except (ValueError, OSError) as e:
+        raise HTTPException(400, f"Couldn't restore that backup: {e}")
+    SESSIONS.clear()
+    return r
+
+
+@app.get("/api/admin/problems")
+def problems_list(u=Depends(admin)):
+    return problems.recent()
+
+
+def _set(key: str, value: str):
+    db.run("INSERT INTO settings(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, value)
+
+
+@app.get("/api/admin/setup-steps")
+def setup_steps(u=Depends(admin)):
+    """What's left to do after the admin account is made, shown on Today until it's all done."""
+    if db.setting("setup_steps_hidden") == "1":
+        return {"steps": [], "hidden": True}
+    key_where = ("on the server, in the secrets folder (see the set-up guide)" if os.environ.get("CASEBOOK_CLOUD")
+                 else f"on this computer at {os.path.abspath(crypto.KEY_PATH)}")
+    steps = [
+        {"key": "firm", "title": "Add the firm's name, address and SRA number", "why": "They go on letters, bills and the file cover sheet.",
+         "href": "#/staff/firm", "done": bool(db.setting("firm_name", "").strip())},
+        {"key": "staff", "title": "Add everyone who will use Vellum, with their hourly rates", "why": "Each person signs in with their own password and a code from their phone.",
+         "href": "#/staff/people", "done": db.one("SELECT COUNT(*) AS n FROM users")["n"] > 1},
+        {"key": "ai", "title": "Paste the firm's AI key", "why": "Summaries, drafts, finding dates in letters and Ask Vellum need it. Everything else works without it.",
+         "href": "#/staff/technical", "done": ai.available()},
+        {"key": "banks", "title": "Add the client and office bank accounts", "why": "Needed before any money is recorded.",
+         "href": "#/accounts", "done": bool(db.one("SELECT 1 FROM bank_accounts"))},
+        {"key": "backup", "title": "Make the first backup", "why": "After this, a backup is made every night by itself.",
+         "href": "#/staff/technical", "done": bool(backup.last_backup())},
+        {"key": "keycopy", "title": "Keep a copy of the key file somewhere safe",
+         "why": f"Without it, documents and backups can't be opened if this computer fails. The file is {key_where}. "
+                "Copy it to a USB stick and lock it away, apart from the backups.", "tick": True,
+         "done": db.setting("setup_keycopy") == "1"},
+        {"key": "matters", "title": "Bring files across from the old system, or start the first matter", "why": "Nothing in the old system is changed.",
+         "href": "#/import", "done": bool(db.one("SELECT 1 FROM matters"))},
+    ]
+    return {"steps": steps, "hidden": False}
+
+
+@app.post("/api/admin/setup-steps")
+def setup_steps_mark(body: dict, u=Depends(admin)):
+    if body.get("hide"):
+        _set("setup_steps_hidden", "1")
+    elif body.get("key") == "keycopy":
+        _set("setup_keycopy", "1")
+        db.audit(u["username"], "key_copy_confirmed", None, "")
+    return {"ok": True}
 
 
 class AIKey(BaseModel):
@@ -1314,10 +1411,13 @@ def mail_file(iid: int, body: dict, u=Depends(user)):
     _guard_dest(mid)
     _my_item(iid, u)
     try:
-        mailsync.file_item(iid, mid, u["name"])
+        docs = mailsync.file_item(iid, mid, u["name"])
     except ValueError as e:
         raise HTTPException(400, str(e))
-    db.audit(u["username"], "email_filed", mid, f"by hand (item {iid})")
+    folder = str(body.get("folder") or "").strip()[:60]
+    if folder and docs:             # the email itself goes in the folder chosen; attachments go where they belong
+        db.run("UPDATE documents SET category=? WHERE id=?", folder, docs[0]["id"])
+    db.audit(u["username"], "email_filed", mid, f"by hand (item {iid})" + (f" to {folder}" if folder else ""))
     return {"ok": True}
 
 
@@ -1482,6 +1582,17 @@ def finder_exe():
     if os.path.isfile(f):
         return FileResponse(f, media_type="application/octet-stream", filename="VellumFinder.exe")
     return RedirectResponse(finder.RELEASE_URL)
+
+
+@app.get("/desktop/Vellum-Setup.exe")
+def desktop_app():
+    """The Vellum app for Windows: from this server if it came with it, otherwise the latest published build."""
+    import sys
+    here = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else STATIC
+    for f in (os.path.join(here, "desktop", "Vellum-Setup.exe"), os.path.join(STATIC, "desktop", "Vellum-Setup.exe")):
+        if os.path.isfile(f):
+            return FileResponse(f, media_type="application/octet-stream", filename="Vellum-Setup.exe")
+    return RedirectResponse(finder.DESKTOP_URL)
 
 
 @app.get("/office/icon-{size}.png")

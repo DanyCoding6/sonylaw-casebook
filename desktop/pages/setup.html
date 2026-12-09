@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'">
+<title>Vellum</title>
+<link rel="stylesheet" href="local.css">
+</head>
+<body data-page="setup">
+<div class="bar"><span class="mark">V</span><b>Vellum</b></div>
+<main><form class="card" id="f" autocomplete="off">
+  <h1>Connect to your firm's Vellum</h1>
+  <p>Type where your firm's Vellum is. You only do this once on each computer.</p>
+  <p class="muted small tight">In the office, it's the name of the main office computer, for example <b>MAINPC</b>. Away from the office, it's your firm's Vellum web address, for example <b>vellum.yourfirm.co.uk</b>.</p>
+  <label for="a">Vellum's address</label>
+  <input id="a" name="a" spellcheck="false" placeholder="MAINPC or vellum.yourfirm.co.uk" required>
+  <p class="msg" id="msg"></p>
+  <div class="row"><button id="go">Connect</button><button type="button" class="secondary" id="cancel" hidden>Cancel</button></div>
+  <div class="foot"><span class="muted small" id="ver"></span><span class="muted small">Ask whoever set up Vellum if you're not sure.</span></div>
+</form></main>
+<script src="local.js"></script>
+</body>
+</html>

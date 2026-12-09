@@ -9,3 +9,7 @@ build/
 dist-installers/
 *.spec
 static/finder/
+!desktop/build/
+desktop/node_modules/
+dist-desktop/
+static/desktop/

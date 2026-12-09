@@ -18,7 +18,7 @@ import re
 import threading
 import traceback
 
-from . import ai, crypto, db
+from . import ai, crypto, db, problems
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS review_tables (
@@ -158,7 +158,7 @@ def fill(tid: int) -> float:
             db.run("UPDATE review_rows SET status='done' WHERE id=?", r["id"])
         except Exception as e:
             traceback.print_exc()
-            db.run("UPDATE review_rows SET status='failed', error=? WHERE id=?", str(e)[:300], r["id"])
+            db.run("UPDATE review_rows SET status='failed', error=? WHERE id=?", problems.background("Review table", e), r["id"])
 
     try:
         with concurrent.futures.ThreadPoolExecutor(WORKERS) as ex:
@@ -169,7 +169,8 @@ def fill(tid: int) -> float:
                round(total, 4), _now(), tid)
     except Exception as e:
         traceback.print_exc()
-        db.run("UPDATE review_tables SET status='stopped', error=?, cost_gbp=cost_gbp+? WHERE id=?", str(e)[:300], round(total, 4), tid)
+        db.run("UPDATE review_tables SET status='stopped', error=?, cost_gbp=cost_gbp+? WHERE id=?",
+               problems.background("Review table", e), round(total, 4), tid)
     return total
 
 

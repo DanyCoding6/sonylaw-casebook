@@ -1,0 +1,61 @@
+/* The app's own pages (loading, offline, set-up), in Vellum's look. */
+@font-face { font-family: "Vellum Sans"; src: url("fonts/sans.woff2") format("woff2"); font-weight: 200 900; font-display: block; }
+@font-face { font-family: "Vellum Serif"; src: url("fonts/serif.woff2") format("woff2"); font-weight: 200 900; font-display: block; }
+:root {
+  --rail: #13223a; --rail-ink: #ece5d3; --rail-dim: rgba(236, 229, 211, .64); --rail-faint: rgba(236, 229, 211, .38);
+  --bg: #ede6d4; --card: #faf6ec; --field: #fffcf5; --ink: #1c1913; --ink-2: #3f382c; --muted: #6c6350; --line: #d9cdb1; --line-3: #c9bb98;
+  --accent: #1d4c8a; --focus: rgba(29, 76, 138, .28); --bad: #a3302a; --warn: #855800; --gold: #c8a35a;
+  --sans: "Vellum Sans", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; --serif: "Vellum Serif", Georgia, serif;
+  --bar: 48px;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { font: 15px/1.5 var(--sans); color: var(--ink); background: var(--bg); -webkit-font-smoothing: antialiased; user-select: none; overflow: hidden; }
+
+/* the window's title bar: Windows draws its own buttons on the right */
+.bar { position: fixed; inset: 0 0 auto 0; height: var(--bar); background: var(--rail); color: var(--rail-ink); display: flex; align-items: center; gap: 10px; padding: 0 16px; -webkit-app-region: drag; }
+.mark { width: 26px; height: 26px; border-radius: 6px; background: var(--rail-ink); color: var(--rail); display: grid; place-items: center; font: 600 17px/1 var(--serif); }
+.bar b { font: 600 17px/1 var(--serif); letter-spacing: .005em; }
+
+main { position: absolute; inset: var(--bar) 0 0 0; display: grid; place-items: center; padding: 24px; }
+.card { width: min(560px, 100%); background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 34px 36px 30px; box-shadow: 0 1px 0 rgba(19, 34, 58, .03), 0 18px 48px -28px rgba(19, 34, 58, .35); }
+h1 { font: 600 27px/1.2 var(--serif); margin: 0 0 10px; letter-spacing: -.005em; color: var(--ink); }
+p { margin: 0 0 14px; color: var(--ink-2); }
+.muted { color: var(--muted); }
+.small { font-size: 13px; }
+.addr { font: 500 14px/1.4 var(--sans); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 7px 10px; display: inline-block; user-select: text; word-break: break-all; }
+label { display: block; font-weight: 600; font-size: 14px; margin: 18px 0 6px; color: var(--ink); }
+input { width: 100%; font: 16px/1.3 var(--sans); color: var(--ink); background: var(--field); border: 1px solid var(--line-3); border-radius: 6px; padding: 10px 12px; outline: none; user-select: text; }
+input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--focus); }
+.row { display: flex; gap: 10px; align-items: center; margin-top: 16px; }
+.row .grow { flex: 1; }
+button { font: 600 14px/1 var(--sans); border-radius: 6px; padding: 0 16px; height: 38px; cursor: pointer; border: 1px solid var(--rail); background: var(--rail); color: var(--rail-ink); transition: background .12s, border-color .12s; }
+button:hover { background: #22375a; border-color: #22375a; }
+button:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus); }
+button.secondary { background: transparent; color: var(--ink); border-color: var(--line-3); }
+button.secondary:hover { background: rgba(19, 34, 58, .05); }
+button.link { background: none; border: 0; color: var(--accent); padding: 0; height: auto; font-weight: 600; }
+button.link:hover { text-decoration: underline; background: none; }
+button[disabled] { opacity: .6; cursor: default; }
+.msg { min-height: 20px; margin: 8px 0 0; font-size: 14px; }
+.cap { margin-bottom: 6px; }
+.tight { margin: 0; }
+.note { margin: 22px 0 0; }
+.msg.bad { color: var(--bad); }
+.msg.warn { color: var(--warn); }
+.foot { margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--line); display: flex; justify-content: space-between; align-items: center; }
+
+.wait { display: inline-flex; align-items: center; gap: 10px; color: var(--muted); font-size: 14px; }
+.spin { width: 14px; height: 14px; border-radius: 50%; border: 2px solid rgba(19, 34, 58, .16); border-top-color: var(--rail); animation: turn .9s linear infinite; }
+@keyframes turn { to { transform: rotate(360deg); } }
+
+/* loading: the whole window is Vellum's navy while the firm's Vellum answers */
+body.loading { background: var(--rail); -webkit-app-region: drag; }
+.splash { position: absolute; inset: 0; display: grid; place-items: center; }
+.splash .in { display: flex; flex-direction: column; align-items: center; gap: 18px; animation: rise .5s ease-out both; }
+.splash .mark { width: 64px; height: 64px; border-radius: 14px; font-size: 42px; box-shadow: 0 18px 40px -18px rgba(0, 0, 0, .55); }
+.splash .name { font: 600 30px/1 var(--serif); color: var(--rail-ink); letter-spacing: .01em; }
+.splash .track { width: 140px; height: 2px; border-radius: 2px; background: rgba(236, 229, 211, .12); overflow: hidden; margin-top: 6px; }
+.splash .track i { display: block; width: 40%; height: 100%; background: var(--rail-ink); opacity: .75; border-radius: 2px; animation: slide 1.3s ease-in-out infinite; }
+@keyframes slide { 0% { transform: translateX(-110%); } 100% { transform: translateX(260%); } }
+@keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }

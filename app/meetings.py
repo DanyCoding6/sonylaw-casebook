@@ -15,7 +15,7 @@ import io
 import threading
 from datetime import date, datetime
 
-from . import ai, crypto, db, voice
+from . import ai, crypto, db, problems, voice
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meetings (
@@ -249,7 +249,8 @@ def _write_safe(meeting_id):
     try:
         write(meeting_id)
     except Exception as e:
-        db.run("UPDATE meetings SET status='failed', error=? WHERE id=?", f"Couldn't write the note: {e}"[:400], meeting_id)
+        db.run("UPDATE meetings SET status='failed', error=? WHERE id=?",
+               "Couldn't write the note. " + problems.background("Meeting note", e), meeting_id)
     finally:
         with _lock:
             _writing.discard(meeting_id)

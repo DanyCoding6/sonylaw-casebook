@@ -355,10 +355,11 @@ def file_item(item_id, matter_id, who):
     it = db.one("SELECT * FROM mail_items WHERE id=?", item_id)
     if not it or it["status"] != "unfiled" or not it["stored_name"]:
         raise ValueError("That email has already been dealt with")
-    _file_fn(matter_id, crypto.load(it["stored_name"]), it["direction"], who)
+    docs = _file_fn(matter_id, crypto.load(it["stored_name"]), it["direction"], who)
     crypto.delete(it["stored_name"])
     db.run("UPDATE mail_items SET status='filed', matter_id=?, stored_name=NULL, filed_by=? WHERE id=?",
            matter_id, who, item_id)
+    return docs or []
 
 
 def ignore_item(item_id):

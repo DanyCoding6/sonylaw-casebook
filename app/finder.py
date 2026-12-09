@@ -11,7 +11,9 @@ from urllib.parse import urlsplit
 from . import db, search
 
 PORT = 8766
-RELEASE_URL = "https://github.com/DanyCoding6/sonylaw-casebook/releases/latest/download/VellumFinder.exe"
+# the builds are published under the tag "latest" (as a pre-release, which /releases/latest/ never points at)
+RELEASE_URL = "https://github.com/DanyCoding6/sonylaw-casebook/releases/download/latest/VellumFinder.exe"
+DESKTOP_URL = "https://github.com/DanyCoding6/sonylaw-casebook/releases/download/latest/Vellum-Setup.exe"
 
 BANKS = ["barclays", "hsbc", "lloyds", "natwest", "santander", "nationwide", "halifax", "monzo", "starling", "tsb",
          "revolut", "metro bank", "first direct", "virgin money", "co-op", "rbs", "bank of scotland", "chase", "kroo"]

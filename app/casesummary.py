@@ -21,7 +21,7 @@ import threading
 import time
 import traceback
 
-from . import ai, db, search, voice
+from . import ai, db, problems, search, voice
 
 DELAY = 75                      # seconds after the last document is read
 REFRESH_AFTER = 5               # new documents that bring the summary up to date by itself
@@ -377,7 +377,7 @@ def _run(sid: int, mid: int):
         except Exception as e:
             if not isinstance(e, (RuntimeError, ValueError)):
                 traceback.print_exc()
-            msg = str(e) if isinstance(e, (RuntimeError, ValueError)) else f"Something went wrong ({e.__class__.__name__}). Try again."
+            msg = str(e) if isinstance(e, (RuntimeError, ValueError)) else problems.background("Case summary", e)
             db.run("UPDATE case_summaries SET status='failed', error=?, finished_at=? WHERE id=?", msg[:400], _now(), sid)
 
 
@@ -427,10 +427,11 @@ def _write(sid: int, mid: int):
     data = _restore(data, client)
     data["not_fully_read"] = cut
     tasks = _key_dates(m, data, sid)
+    cost = ai.cost_gbp(model, msg.usage, searches)
     db.run("""UPDATE case_summaries SET status='done', finished_at=?, docs_count=?, last_doc_id=?, data=?, cost_gbp=?, model=?,
               tasks_added=?, error=NULL WHERE id=?""", _now(), len(docs), max(d["id"] for d in docs), json.dumps(data),
-           ai.cost_gbp(model, msg.usage, searches), msg.model, tasks, sid)
-    db.audit("Vellum", "case_summary_written", mid, f"{len(docs)} documents, {tasks} dates added (£{ai.cost_gbp(model, msg.usage, searches):.2f})")
+           cost, msg.model, tasks, sid)
+    db.audit("Vellum", "case_summary_written", mid, f"{len(docs)} documents, {tasks} dates added (£{cost:.2f})")
 
 
 def _earlier(m: dict) -> str:

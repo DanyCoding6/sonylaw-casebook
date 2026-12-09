@@ -1,0 +1,52 @@
+{
+  "name": "vellum",
+  "productName": "Vellum",
+  "version": "0.1.0",
+  "description": "Vellum for Windows",
+  "author": "Vellum",
+  "license": "UNLICENSED",
+  "private": true,
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node test/smoke.js",
+    "dist": "electron-builder --win nsis --publish never"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  },
+  "devDependencies": {
+    "electron": "45.6.2",
+    "electron-builder": "^26.18.0",
+    "playwright-core": "^1.63.0"
+  },
+  "build": {
+    "appId": "app.vellum.desktop",
+    "productName": "Vellum",
+    "copyright": "Vellum",
+    "directories": { "output": "../dist-desktop", "buildResources": "build" },
+    "files": ["src/**", "pages/**", "build/icon.png", "build/badge.png", "package.json"],
+    "asar": true,
+    "protocols": [{ "name": "Vellum", "schemes": ["vellum"] }],
+    "win": {
+      "target": [{ "target": "nsis", "arch": ["x64"] }],
+      "icon": "build/icon.ico",
+      "artifactName": "Vellum-Setup.${ext}"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "allowElevation": false,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true,
+      "shortcutName": "Vellum",
+      "uninstallDisplayName": "Vellum",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "deleteAppDataOnUninstall": false,
+      "runAfterFinish": true
+    },
+    "publish": [{ "provider": "generic", "url": "https://github.com/DanyCoding6/sonylaw-casebook/releases/download/latest" }],
+    "linux": { "target": "dir", "icon": "build/icon.png", "category": "Office" }
+  }
+}

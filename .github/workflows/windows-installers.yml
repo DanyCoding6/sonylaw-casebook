@@ -11,13 +11,19 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
 
       - name: Install Python packages
         run: |
@@ -54,6 +60,24 @@ jobs:
           if (-not ($r.results | Where-Object { $_.name -eq "Barclays statement Nov 2026.txt" })) { throw "the test file wasn't found" }
           if ($r.results | Where-Object { $_.name -eq "Shopping list.txt" }) { throw "found a file that doesn't match" }
           Write-Host "Computer search found the file and refused other websites"
+
+      - name: Build the Vellum app for Windows
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          npm ci --no-audit --no-fund
+          npx electron-builder --win nsis --x64 --publish never "--config.extraMetadata.version=0.1.${{ github.run_number }}"
+          if ($LASTEXITCODE) { throw "the Vellum app didn't build" }
+          Get-ChildItem ..\dist-desktop
+
+      - name: Test the Vellum app for Windows
+        working-directory: desktop
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $env:VELLUM_EXE = (Resolve-Path ..\dist-desktop\win-unpacked\Vellum.exe).Path
+          node test/smoke.js
+          if ($LASTEXITCODE) { throw "the Vellum app failed its checks" }
 
       - name: Build CasebookServer.exe
         run: >
@@ -132,12 +156,16 @@ jobs:
           Copy-Item dist-installers\Casebook-Main-PC-Setup.exe dist-installers\Vellum-Main-PC-Setup.exe
           Copy-Item dist-installers\Casebook-App-Setup.exe dist-installers\Vellum-App-Setup.exe
           Copy-Item dist\VellumFinder.exe dist-installers\VellumFinder.exe
+          # the Vellum app for Windows, with the two files its updater reads
+          Copy-Item dist-desktop\Vellum-Setup.exe, dist-desktop\Vellum-Setup.exe.blockmap, dist-desktop\latest.yml dist-installers\
           Get-ChildItem dist-installers
 
       - uses: actions/upload-artifact@v4
         with:
           name: Vellum-installers
-          path: dist-installers/*.exe
+          path: |
+            dist-installers/*.exe
+            dist-installers/latest.yml
           retention-days: 30
 
       - name: Publish as the "latest" download
@@ -147,4 +175,4 @@ jobs:
         run: |
           gh release delete latest --yes --cleanup-tag 2>$null
           $global:LASTEXITCODE = 0
-          gh release create latest (Get-ChildItem dist-installers\*.exe).FullName --title "Vellum 0.1.${{ github.run_number }}" --notes "Test build from ${{ github.sha }}. Use made-up data only." --prerelease --target ${{ github.sha }}
+          gh release create latest (Get-ChildItem dist-installers\* -Include *.exe, *.yml, *.blockmap).FullName --title "Vellum 0.1.${{ github.run_number }}" --notes "Test build from ${{ github.sha }}. Use made-up data only." --prerelease --target ${{ github.sha }}

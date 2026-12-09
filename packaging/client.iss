@@ -1,4 +1,5 @@
-; Vellum App: install on every other office PC. Puts a Vellum icon on the desktop.
+; Vellum App: install on every other office PC. Installs the Vellum app for Windows for the person
+; running it, points it at the main office PC and puts a Vellum icon on the desktop.
 ; The AppId, install folder and installer file name keep their old names so existing installs update in place.
 #define AppVer GetEnv("CASEBOOK_VERSION")
 #if AppVer == ""
@@ -23,33 +24,45 @@ WizardStyle=modern
 [Files]
 Source: "casebook.ico"; DestDir: "{app}"
 Source: "trust-ca.ps1"; DestDir: "{app}"
+; The Vellum app for Windows (built from desktop/). Kept here so anyone on this PC can install it again.
+Source: "..\dist-desktop\Vellum-Setup.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [InstallDelete]
 Type: files; Name: "{autodesktop}\Casebook.lnk"
 Type: files; Name: "{autoprograms}\Casebook.lnk"
+; Older versions opened Vellum in a browser window from these shortcuts. The app makes its own.
+Type: files; Name: "{autodesktop}\Vellum.lnk"
+Type: files; Name: "{autoprograms}\Vellum.lnk"
 
-[Icons]
-Name: "{autodesktop}\Vellum"; Filename: "{code:EdgePath}"; Parameters: "--app=https://{code:Server}:8765/"; IconFilename: "{app}\casebook.ico"
-Name: "{autoprograms}\Vellum"; Filename: "{code:EdgePath}"; Parameters: "--app=https://{code:Server}:8765/"; IconFilename: "{app}\casebook.ico"
+[UninstallDelete]
+Type: files; Name: "{commonappdata}\Vellum\server.txt"
 
 [Run]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\trust-ca.ps1"" -Server ""{code:Server}"""; StatusMsg: "Connecting securely to the main office PC..."; Flags: runhidden waituntilterminated
-Filename: "{code:EdgePath}"; Parameters: "--app=https://{code:Server}:8765/"; Description: "Open Vellum now"; Flags: postinstall nowait skipifsilent runasoriginaluser
+; Installs the app for the person who started this installer (no admin needed for its own updates), then opens it.
+Filename: "{app}\Vellum-Setup.exe"; Parameters: "{code:AppArgs}"; StatusMsg: "Installing the Vellum app..."; BeforeInstall: SaveServer; Flags: waituntilterminated runasoriginaluser
 
 [Code]
 var
   ServerPage: TInputQueryWizardPage;
 
-function EdgePath(Param: String): String;
-begin
-  Result := ExpandConstant('{commonpf32}\Microsoft\Edge\Application\msedge.exe');
-  if not FileExists(Result) then
-    Result := ExpandConstant('{commonpf64}\Microsoft\Edge\Application\msedge.exe');
-end;
-
 function Server(Param: String): String;
 begin
   Result := Trim(ServerPage.Values[0]);
+end;
+
+// The app reads this on first start, so nobody has to type the address in.
+procedure SaveServer;
+begin
+  ForceDirectories(ExpandConstant('{commonappdata}\Vellum'));
+  SaveStringToFile(ExpandConstant('{commonappdata}\Vellum\server.txt'), 'https://' + Server('') + ':8765', False);
+end;
+
+function AppArgs(Param: String): String;
+begin
+  Result := '/S';
+  if not WizardSilent then
+    Result := Result + ' --force-run';
 end;
 
 procedure InitializeWizard;

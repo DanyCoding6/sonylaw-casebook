@@ -21,7 +21,7 @@ import re
 import threading
 import traceback
 
-from . import ai, ask, assistant, clientcare, db, lawupdates, playbook, review
+from . import ai, ask, assistant, clientcare, db, lawupdates, playbook, problems, review
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS agent_defs (
@@ -396,7 +396,8 @@ def _plan(jid):
         event(jid, None, "plan", f"Plan ready: {len(steps)} steps. Waiting for approval.")
     except Exception as e:
         traceback.print_exc()
-        db.run("UPDATE agent_jobs SET status='failed', error=?, updated_at=? WHERE id=?", f"Couldn't plan the job: {str(e)[:300]}", _now(), jid)
+        db.run("UPDATE agent_jobs SET status='failed', error=?, updated_at=? WHERE id=?",
+               "Couldn't plan the job. " + problems.background("Planning a job", e), _now(), jid)
 
 
 def approve(jid: int, steps: list[dict], extra: str, mode: str, u: dict):
@@ -568,8 +569,9 @@ def _run(jid):
         raise RuntimeError("The job took too many steps, so it stopped. Look at what it did, then press Carry on if it should go on.")
     except Exception as e:
         traceback.print_exc()
-        db.run("UPDATE agent_jobs SET status='stopped', error=?, cost_gbp=cost_gbp+?, updated_at=? WHERE id=?", str(e)[:400], round(cost, 4), _now(), jid)
-        event(jid, None, "error", str(e)[:400])
+        said = problems.background("Running a job", e)
+        db.run("UPDATE agent_jobs SET status='stopped', error=?, cost_gbp=cost_gbp+?, updated_at=? WHERE id=?", said, round(cost, 4), _now(), jid)
+        event(jid, None, "error", said)
         last = db.one("SELECT id, role, content FROM agent_msgs WHERE job_id=? ORDER BY id DESC LIMIT 1", jid)
         if last and last["role"] == "assistant" and '"tool_use"' in last["content"]:
             db.run("DELETE FROM agent_msgs WHERE id=?", last["id"])

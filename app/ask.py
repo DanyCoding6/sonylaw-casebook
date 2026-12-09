@@ -13,7 +13,7 @@ import re
 import threading
 import traceback
 
-from . import ai, assistant, clientcare, db, playbook, workspace
+from . import ai, assistant, clientcare, db, playbook, problems, workspace
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS ask_chats (
@@ -686,7 +686,7 @@ def _work(cid, u):
                datetime.datetime.now().isoformat(timespec="seconds"), cid)
     except Exception as e:
         traceback.print_exc()
-        db.run("UPDATE ask_chats SET status='idle', error=?, cost_gbp=cost_gbp+? WHERE id=?", f"Something went wrong: {str(e)[:300]}", round(cost, 4), cid)
+        db.run("UPDATE ask_chats SET status='idle', error=?, cost_gbp=cost_gbp+? WHERE id=?", problems.background("Ask Vellum", e), round(cost, 4), cid)
         last = db.one("SELECT id, role, content FROM ask_msgs WHERE chat_id=? ORDER BY id DESC LIMIT 1", cid)
         if last and last["role"] == "assistant" and '"tool_use"' in last["content"]:
             db.run("DELETE FROM ask_msgs WHERE id=?", last["id"])

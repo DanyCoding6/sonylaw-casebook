@@ -33,7 +33,42 @@ def cost_gbp(model: str, usage, searches: int = 0) -> float:
     cr = getattr(usage, "cache_read_input_tokens", 0) or 0
     cw = getattr(usage, "cache_creation_input_tokens", 0) or 0
     usd = ((usage.input_tokens or 0) * pin + cw * pin * 1.25 + cr * pcache + (usage.output_tokens or 0) * pout) / 1e6 + searches * 0.01
-    return round(usd * 0.8, 4)
+    gbp = round(usd * 0.8, 4)
+    _note_spend(gbp)
+    return gbp
+
+
+SPEND_SCHEMA = "CREATE TABLE IF NOT EXISTS ai_spend (month TEXT PRIMARY KEY, gbp REAL NOT NULL DEFAULT 0, calls INTEGER NOT NULL DEFAULT 0)"
+
+
+def init():
+    from . import db
+    db.run(SPEND_SCHEMA)
+
+
+def _note_spend(gbp: float):
+    """A running total for each month, so Settings can show what the AI has cost the firm.
+    Called once for every AI call (cost_gbp is worked out once per call)."""
+    if gbp <= 0:
+        return
+    try:
+        import datetime
+        from . import db
+        db.run("INSERT INTO ai_spend(month, gbp, calls) VALUES (?,?,1) ON CONFLICT(month) DO UPDATE SET "
+               "gbp=gbp+excluded.gbp, calls=calls+1", datetime.date.today().strftime("%Y-%m"), gbp)
+    except Exception:
+        pass
+
+
+def spend() -> dict:
+    import datetime
+    from . import db
+    this = datetime.date.today().replace(day=1)
+    last = (this - datetime.timedelta(days=1)).replace(day=1)
+    got = {r["month"]: r for r in db.rows("SELECT * FROM ai_spend WHERE month IN (?,?)", this.strftime("%Y-%m"), last.strftime("%Y-%m"))}
+    t, l = got.get(this.strftime("%Y-%m")), got.get(last.strftime("%Y-%m"))
+    return {"this_month": round(t["gbp"], 2) if t else 0.0, "this_month_calls": t["calls"] if t else 0,
+            "last_month": round(l["gbp"], 2) if l else 0.0}
 
 
 def _extra(model: str) -> dict:
@@ -164,6 +199,39 @@ def check_citations(text: str) -> list[dict]:
 
 def available() -> bool:
     return bool(os.environ.get("ANTHROPIC_API_KEY"))
+
+
+def plain_error(e: BaseException) -> str:
+    """What to tell staff when the AI service fails, in plain words, or "" if it isn't an AI service error.
+    Nothing is lost when this happens: the request simply didn't run."""
+    try:
+        import anthropic
+    except ImportError:
+        return ""
+    if not isinstance(e, anthropic.APIError):
+        return ""
+
+    def kinds(*names):
+        return tuple(c for c in (getattr(anthropic, n, None) for n in names) if isinstance(c, type))
+
+    msg = str(e).lower()
+    status = getattr(e, "status_code", 0) or 0
+    if isinstance(e, kinds("AuthenticationError", "PermissionDeniedError")) or status in (401, 403):
+        return ("The AI key isn't working (it may have been cancelled or pasted wrongly). An admin can paste a new one "
+                "in Settings › Technical set-up. Nothing has been lost.")
+    if (isinstance(e, kinds("EnforcedSpendLimitReachedError", "ContractSpendLimitReachedError", "PaymentRequiredError",
+                            "OrganizationOnHoldError"))
+            or status == 402 or any(w in msg for w in ("credit balance", "usage limit", "spend limit"))):
+        return ("The firm's AI credit or monthly spending limit has run out. An admin can top it up or raise the limit "
+                "at console.anthropic.com. Nothing has been lost.")
+    if isinstance(e, kinds("RateLimitError")) or status == 429:
+        return "The AI is handling too many requests just now. Wait a minute and try again."
+    if isinstance(e, kinds("APIConnectionError", "InternalServerError")) or status >= 500 or status == 408:
+        return ("The AI service didn't answer (it may be busy, or the internet connection may be down). "
+                "Nothing has been lost. Try again in a few minutes.")
+    if isinstance(e, kinds("RequestTooLargeError", "ContentTooLargeError")) or status == 413 or "too long" in msg:
+        return "That was too much for the AI to read in one go. Try again with fewer or shorter documents."
+    return "The AI couldn't do this request. Nothing has been lost. Try again with fewer documents, or do this part by hand."
 
 
 def doc_blocks(docs: list[dict], client: dict) -> list[dict]:
