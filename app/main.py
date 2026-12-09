@@ -1156,7 +1156,7 @@ def write_off_bill(iid: int, body: dict, u=Depends(user)):
 
 # ---------- firm settings & letter templates ----------
 
-SETTING_KEYS = ("firm_name", "firm_address", "firm_sra", "firm_vat", "firm_bank", "hourly_rate", "invoice_start", "phone_url", "bookings_ics_url", "oanda_api_key", "retention_years", "address_api_key", "idle_minutes", "payment_approval_over", "firm_phone", "firm_email", "bills_need_approval", "finder_roots", "ai_budget_gbp")
+SETTING_KEYS = ("firm_name", "firm_address", "firm_sra", "firm_vat", "firm_bank", "hourly_rate", "invoice_start", "phone_url", "bookings_ics_url", "oanda_api_key", "retention_years", "address_api_key", "idle_minutes", "payment_approval_over", "firm_phone", "firm_email", "bills_need_approval", "finder_roots", "ai_budget_gbp", "ai_fast")
 
 
 @app.get("/api/admin/settings")
@@ -1174,6 +1174,8 @@ def save_settings(body: dict, u=Depends(admin)):
                     v = "https://" + v
                 if not v.startswith("https://"):
                     raise HTTPException(400, "The phone address must start with https://")
+            if k == "ai_fast":
+                v = "1" if v in (True, 1, "1", "true", "on") else "0"
             if k == "ai_budget_gbp":
                 try:
                     v = round(float(str(v).replace("£", "").replace(",", "").strip() or 0), 2)

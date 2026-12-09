@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS ask_msgs (
 );
 """
 PROGRESS = {}     # chat id -> step labels while working
+LIVE = {}         # chat id -> {"text": the reply so far, "doing": what is happening now}, while working
 MAX_ROUNDS = 24
 
 SYSTEM = """You are Ask Vellum, the assistant built into Vellum, the case management system of {firm}, a high-street law firm
@@ -140,6 +141,9 @@ H = {}   # hooks from main: enquiry_add(body, user) -> dict, conflicts(names) ->
 def init():
     with db.tx() as c:
         c.executescript(SCHEMA)
+        if "context" not in [r[1] for r in c.execute("PRAGMA table_info(ask_chats)")]:
+            # the matter's record, read once when a chat about a matter starts, so the first answer needs one step less
+            c.execute("ALTER TABLE ask_chats ADD COLUMN context TEXT")
         c.execute("UPDATE ask_chats SET status='idle', error='Vellum restarted while working. Ask again.' WHERE status='working'")
 
 
@@ -600,6 +604,43 @@ def _system(u, cid):
                          today=datetime.date.today().strftime("%A %d %B %Y"), staff=", ".join(_people()), matter=mt)
 
 
+def _context(cid, u) -> str:
+    """For a chat started on a matter: its record as it was when the chat began, read once and kept, so the
+    AI doesn't spend a step fetching it (and every later turn sends exactly the same words, which the AI's cache
+    then reads quickly)."""
+    c = db.one("SELECT matter_id, context FROM ask_chats WHERE id=?", cid)
+    if not c or not c["matter_id"]:
+        return ""
+    if c["context"] is None:
+        try:
+            a = {"matter_id": c["matter_id"]}
+            rec = hide_ids(_read("matter_overview", a, u, {"made": [], "ui": []}), a)
+            ctx = ("<matter_record_when_this_chat_began>\n" + rec + "\n</matter_record_when_this_chat_began>\n"
+                   "(Already read for you. Call matter_overview again only for changes made since.)")
+        except Exception:
+            ctx = ""
+        db.run("UPDATE ask_chats SET context=? WHERE id=?", ctx, cid)
+        return ctx
+    return c["context"]
+
+
+def _live(cid):
+    """Shows the reply word by word as it is written, and what the AI is doing between replies."""
+    live = LIVE[cid] = {"text": "", "doing": ""}
+    doing = {"write_document": "Writing the draft", "draft_client_update": "Drafting a message for the client",
+             "adapt_earlier_work": "Getting ready to rewrite it for this client"}
+
+    def on_event(ev):
+        kind = getattr(ev, "type", "")
+        if kind == "message_start":
+            live.update(text="", doing="")
+        elif kind == "content_block_start" and getattr(ev.content_block, "type", "") == "tool_use":
+            live["doing"] = doing.get(ev.content_block.name, "")
+        elif kind == "text":
+            live["text"] += ev.text
+    return on_event
+
+
 def _work(cid, u):
     import anthropic
     steps = PROGRESS.setdefault(cid, [])
@@ -609,14 +650,17 @@ def _work(cid, u):
     try:
         client = anthropic.Anthropic()
         messages = history(cid)
+        ctx = _context(cid, u)
+        if ctx and messages and messages[0]["role"] == "user":
+            messages[0] = {"role": "user", "content": [{"type": "text", "text": ctx}] + list(messages[0]["content"])}
         system = _system(u, cid)
         auto = bool(db.one("SELECT auto FROM ask_chats WHERE id=?", cid)["auto"])
         final = None
+        on_event = _live(cid)
         for _ in range(MAX_ROUNDS):
-            with client.beta.messages.stream(model=model, max_tokens=16000, system=system, tools=TOOLS,
-                                             thinking={"type": "adaptive"}, output_config={"effort": "medium"},
-                                             messages=assistant._with_cache(messages), **ai._extra(model)) as stream:
-                msg = stream.get_final_message()
+            msg = ai.stream(client, on_event, model=model, max_tokens=16000, system=system, tools=TOOLS,
+                            thinking={"type": "adaptive"}, output_config={"effort": "medium"},
+                            messages=assistant._with_cache(messages), **ai._extra(model))
             cost += ai.cost_gbp(model, msg.usage)
             content = assistant._dump(msg.content)
             messages.append({"role": "assistant", "content": content})
@@ -692,6 +736,7 @@ def _work(cid, u):
             db.run("DELETE FROM ask_msgs WHERE id=?", last["id"])
     finally:
         PROGRESS.pop(cid, None)
+        LIVE.pop(cid, None)
 
 
 def view(cid):
@@ -705,4 +750,7 @@ def view(cid):
             msgs.append({"role": "decision", "decision": x["decision"], "summaries": x.get("summaries", []), "at": r["created_at"]})
     pend = json.loads(c.pop("pending") or "null")
     c["pending"] = [p["summary"] for p in pend["calls"] if p["name"] in ACTIONS] if pend else []
-    return {**c, "messages": msgs, "progress": list(PROGRESS.get(cid, []))}
+    live = LIVE.get(cid) or {}
+    c.pop("context", None)
+    return {**c, "messages": msgs, "progress": list(PROGRESS.get(cid, [])),
+            "live": show_ids(live.get("text") or ""), "doing": live.get("doing") or ""}

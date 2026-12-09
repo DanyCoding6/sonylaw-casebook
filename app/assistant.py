@@ -471,12 +471,12 @@ def _work(chat_id, user):
             m["area"] if m else None, m["matter_type"] if m else None) + lawupdates.context(m["area"] if m else "")
         final_text = ""
         for _ in range(MAX_ROUNDS):
-            with client.beta.messages.stream(
+            msg = ai.stream(                 # someone is waiting in the Ask Vellum panel: fast speed where allowed
+                    client, None,
                     model=ai.MODEL, max_tokens=32000, system=system, tools=TOOLS,
                     thinking={"type": "adaptive"}, output_config={"effort": "high"},
                     messages=_with_cache(messages),
-                    betas=["server-side-fallback-2026-07-01"], fallbacks="default") as stream:
-                msg = stream.get_final_message()
+                    betas=["server-side-fallback-2026-07-01"], fallbacks="default")
             u = msg.usage
             searches = getattr(getattr(u, "server_tool_use", None), "web_search_requests", 0) or 0
             cost += ai.cost_gbp(ai.MODEL, u, searches)

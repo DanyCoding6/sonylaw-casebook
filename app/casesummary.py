@@ -14,6 +14,10 @@ documents have come in since, with a button to update it.
 
 The client's details are hidden from the AI as for every other AI task. A solicitor checks it before relying on it.
 
+Speed: while a person is waiting (a summary they asked for, or the first one on a new file) the AI writes at fast
+speed where the firm allows it (Settings › AI), and each part of the summary appears on screen as soon as it is
+written, so the overview is readable well before the last key date is done.
+
 Keeping the cost down: an automatic update (not the first summary, and not one a person asked for) goes as a batch,
 which costs half and comes back within the day (usually well within the hour); a person can still press Update now.
 Automatic summaries wait while the firm's monthly AI budget is used up. A document whose words are exactly the same
@@ -29,11 +33,14 @@ import traceback
 
 from . import ai, db, problems, search, voice
 
-DELAY = 75                      # seconds after the last document is read
+DELAY = 30                      # seconds after the last document is read (files dropped in together are read in one go)
 REFRESH_AFTER = 5               # new documents that bring the summary up to date by itself
 REFRESH_AFTER_TAKEOVER = 3
 TEXT_BUDGET = 600_000           # characters of document text sent in one go (about 150,000 tokens)
 BATCH_CHECK = 60                # seconds between checks on automatic updates sent as a batch
+LIVE_EFFORT = "medium"          # someone is waiting: the model's own default amount of thinking
+BATCH_EFFORT = "high"           # nobody is waiting (half-price queue): it can take longer over it
+SAVE_EVERY = 1.5                # seconds between saving what has been written so far, for the screen
 matter_record = None            # set by main: everything known about the matter apart from its documents
 
 _pending: dict[int, float] = {}
@@ -204,7 +211,7 @@ def init():
             c.execute("ALTER TABLE matters ADD COLUMN apply_on TEXT")
         # an automatic update sent as a batch (half price, back within the day): its id, and what it was sent with
         scols = [r[1] for r in c.execute("PRAGMA table_info(case_summaries)")]
-        for col in ("batch_id", "batch_meta"):
+        for col in ("batch_id", "batch_meta", "progress"):
             if col not in scols:
                 c.execute(f"ALTER TABLE case_summaries ADD COLUMN {col} TEXT")
         # summaries run by themselves only for matters opened from today; older ones have a button
@@ -265,8 +272,24 @@ def view(mid: int) -> dict:
     s = latest(mid)
     nc = new_client(m)
     return {"summary": s, "docs": len(_docs(mid)), "ai": ai.available(), "taken_over": m.get("taken_over"),
-            "new_client": nc, "automatic": automatic(m),
+            "new_client": nc, "automatic": automatic(m), "live": live(m),
             "ask_takeover": nc and m.get("taken_over") is None and m.get("status") == "Open" and not s}
+
+
+def live(m: dict) -> dict | None:
+    """The summary being written now: what stage it is at, and the parts already finished."""
+    w = db.one("SELECT id, created_at, progress FROM case_summaries WHERE matter_id=? AND status='working' AND batch_id IS NULL "
+               "ORDER BY id DESC LIMIT 1", m["id"])
+    if not w:
+        return None
+    p = json.loads(w["progress"]) if w.get("progress") else {}
+    client = db.one("SELECT * FROM clients WHERE id=?", m["client_id"]) or {}
+    try:
+        secs = int((datetime.datetime.now() - datetime.datetime.fromisoformat(w["created_at"])).total_seconds())
+    except (TypeError, ValueError):
+        secs = 0
+    return {"stage": p.get("stage") or "reading", "data": _restore(ai.partial_json(p.get("text") or ""), client),
+            "seconds": max(0, secs)}
 
 
 # ---------- when it runs ----------
@@ -455,7 +478,7 @@ def _guarded(sid: int, job):
         if not isinstance(e, (RuntimeError, ValueError)):
             traceback.print_exc()
         msg = str(e) if isinstance(e, (RuntimeError, ValueError)) else problems.background("Case summary", e)
-        db.run("UPDATE case_summaries SET status='failed', error=?, finished_at=?, batch_id=NULL WHERE id=?", msg[:400], _now(), sid)
+        db.run("UPDATE case_summaries SET status='failed', error=?, finished_at=?, batch_id=NULL, progress=NULL WHERE id=?", msg[:400], _now(), sid)
 
 
 def _write(sid: int, mid: int, batch: bool = False):
@@ -502,8 +525,35 @@ def _write(sid: int, mid: int, batch: bool = False):
             return
         except Exception:
             traceback.print_exc()   # the batch queue couldn't take it: write it the ordinary way
-    msg, cost = _call(model, system, content, later)
+    msg, cost = _call(model, system, content, later, progress=_progress(sid))
     _finish(sid, m, client, meta, msg, cost)
+
+
+def _progress(sid: int):
+    """Saves the stage and the text written so far every SAVE_EVERY seconds, so the screen can show each part
+    of the summary as soon as it is finished."""
+    st = {"stage": "reading", "parts": [], "saved": 0.0}
+
+    def save():
+        st["saved"] = time.time()
+        db.run("UPDATE case_summaries SET progress=? WHERE id=? AND status='working'",
+               json.dumps({"stage": st["stage"], "text": "".join(st["parts"])}), sid)
+
+    def on_event(ev):
+        kind = getattr(ev, "type", "")
+        if kind == "message_start":
+            st["parts"] = []            # a fresh answer (after a pause in the searching, or at normal speed after fast)
+        elif kind == "content_block_start":
+            stage = {"server_tool_use": "searching", "text": "writing"}.get(getattr(ev.content_block, "type", ""), "")
+            if stage and stage != st["stage"]:
+                st["stage"] = stage
+                save()
+        elif kind == "text":
+            st["parts"].append(ev.text)
+            if time.time() - st["saved"] >= SAVE_EVERY:
+                save()
+    save()
+    return on_event
 
 
 def _finish(sid: int, m: dict, client: dict, meta: dict, msg, cost: float):
@@ -517,7 +567,7 @@ def _finish(sid: int, m: dict, client: dict, meta: dict, msg, cost: float):
     data["not_fully_read"] = meta["cut"]
     tasks = _key_dates(m, data, sid)
     db.run("""UPDATE case_summaries SET status='done', finished_at=?, docs_count=?, last_doc_id=?, data=?, cost_gbp=?, model=?,
-              tasks_added=?, error=NULL, batch_id=NULL, batch_meta=NULL WHERE id=?""", _now(), meta["docs"], meta["last_doc_id"],
+              tasks_added=?, error=NULL, batch_id=NULL, batch_meta=NULL, progress=NULL WHERE id=?""", _now(), meta["docs"], meta["last_doc_id"],
            json.dumps(data), cost, msg.model, tasks, sid)
     db.audit("Vellum", "case_summary_written", m["id"], f"{meta['docs']} documents, {tasks} dates added (£{cost:.2f})")
 
@@ -527,7 +577,7 @@ def _finish(sid: int, m: dict, client: dict, meta: dict, msg, cost: float):
 def _send_batch(sid: int, model: str, system: str, content: list, meta: dict):
     import anthropic
     params = dict(model=model, max_tokens=32000, system=system, thinking={"type": "adaptive"},
-                  output_config={"effort": "high", "format": {"type": "json_schema", "schema": SCHEMA}},
+                  output_config={"effort": BATCH_EFFORT, "format": {"type": "json_schema", "schema": SCHEMA}},
                   messages=[{"role": "user", "content": content}])
     b = anthropic.Anthropic().messages.batches.create(requests=[{"custom_id": f"summary-{sid}", "params": params}])
     db.run("UPDATE case_summaries SET batch_id=?, batch_meta=? WHERE id=?", b.id, json.dumps(meta), sid)
@@ -605,14 +655,16 @@ LOOKUP_NOTE = ("\n\nThe application is planned for later. Use web_search on GOV.
                "that date, and read the ones that matter before answering.")
 
 
-def _call(model: str, system: str, content: list, later: bool, schema: dict | None = None, note: str | None = None):
-    """One request; when the application is planned for later, with GOV.UK search so changes coming in before then
-    can be read. Falls back to no search if the search can't be used. Returns the answer and what it cost in pounds
-    (every request counted, including the ones that carry on after a pause)."""
+def _call(model: str, system: str, content: list, later: bool, schema: dict | None = None, note: str | None = None,
+          progress=None):
+    """One request, written while a person waits (see ai.stream); when the application is planned for later, with
+    GOV.UK search so changes coming in before then can be read. Falls back to no search if the search can't be used.
+    progress sees the answer as it is written. Returns the answer and what it cost in pounds (every request counted,
+    including the ones that carry on after a pause)."""
     import anthropic
     client = anthropic.Anthropic()
     kwargs = dict(model=model, max_tokens=32000, system=system, thinking={"type": "adaptive"},
-                  output_config={"effort": "high", "format": {"type": "json_schema", "schema": schema or SCHEMA}}, **ai._extra(model))
+                  output_config={"effort": LIVE_EFFORT, "format": {"type": "json_schema", "schema": schema or SCHEMA}}, **ai._extra(model))
     cost = 0.0
     if later:
         try:
@@ -624,8 +676,7 @@ def _call(model: str, system: str, content: list, later: bool, schema: dict | No
             container = None
             for _ in range(4):
                 extra = {"container": container} if container else {}
-                with client.beta.messages.stream(messages=msgs, tools=tools, **kwargs, **extra) as stream:
-                    msg = stream.get_final_message()
+                msg = ai.stream(client, progress, messages=msgs, tools=tools, **kwargs, **extra)
                 cost += ai.cost_gbp(model, msg.usage, getattr(getattr(msg.usage, "server_tool_use", None), "web_search_requests", 0) or 0)
                 if getattr(msg, "container", None):
                     container = msg.container.id
@@ -637,8 +688,7 @@ def _call(model: str, system: str, content: list, later: bool, schema: dict | No
             traceback.print_exc()
             content = content[:-1] + [{"type": "text", "text": content[-1]["text"] + "\n\nYou can't look anything up: "
                                        "mark anything that may change before the application date [CHECK: rules in force on that date]."}]
-    with client.beta.messages.stream(messages=[{"role": "user", "content": content}], **kwargs) as stream:
-        msg = stream.get_final_message()
+    msg = ai.stream(client, progress, messages=[{"role": "user", "content": content}], **kwargs)
     return msg, round(cost + ai.cost_gbp(model, msg.usage), 4)
 
 

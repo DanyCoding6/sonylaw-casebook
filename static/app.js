@@ -1817,7 +1817,7 @@ function caseSummaryHtml(m) {
     if (v.ask_takeover) return `<section class="csum csum-empty" id="csum"><div class="csum-q"><b>New client.</b> Have you taken this file over from another firm or adviser?
       <div class="csum-qb"><button class="small" data-takeover="1">Yes, taken over</button><button class="small secondary" data-takeover="0">No, new instructions</button></div></div>
       <p class="muted small" style="margin:8px 0 0">Either way, add the documents and Vellum reads them all: a case summary, the ${hist.toLowerCase()}, every key date and the options appear here.</p></section>`;
-    if (busy) return `<section class="csum csum-empty" id="csum"><div class="csum-busy"><span class="spin"></span> Reading ${v.docs} document${v.docs === 1 ? "" : "s"} and writing the case summary. This takes a few minutes: carry on working.</div></section>`;
+    if (busy) return csLiveHtml(v);
     if (failed) return `<section class="csum csum-empty" id="csum"><p class="small" style="margin:0"><b>The case summary couldn't be written.</b> ${esc(failed)} <button class="link" id="csgo">Try again</button></p></section>`;
     if (!v.docs || m.status !== "Open") return m.taken_over === 1 ? `<section class="csum csum-empty" id="csum"><p class="small" style="margin:0"><b>Taken over from another firm.</b> Drag the whole old file into the documents on the right. Vellum reads all of it and writes the case summary, key dates, options and what's missing.</p></section>` : "";
     return `<section class="csum csum-empty" id="csum"><p class="small" style="margin:0">${v.ai ? `<button class="small" id="csgo">Write a case summary</button> <span class="muted">Vellum reads all ${v.docs} documents: a summary, the ${hist.toLowerCase()}, key dates, the options and what's missing.</span>` : `<span class="muted">Case summaries need AI, which is switched off on this server.</span>`}</p></section>`;
@@ -1835,7 +1835,7 @@ function caseSummaryHtml(m) {
     <header class="csum-head"><div class="grow"><h2>Case summary</h2>
       <div class="muted small">Written by AI from ${s.docs_count} document${s.docs_count === 1 ? "" : "s"} on ${ukDate(s.finished_at.slice(0, 10))} · ${checked}${s.cost_gbp ? ` · £${s.cost_gbp.toFixed(2)}` : ""}</div></div>
       <div class="csum-actions">${busy && s.now && s.now.queued ? `<span class="muted small" title="Automatic updates wait in the AI's half-price queue, usually under an hour">Update queued</span> <button class="small secondary" id="csgo">Update now</button>`
-        : busy ? `<span class="muted small"><span class="spin"></span> Updating…</span>` : s.new_docs ? `<button class="small" id="csgo">Update: ${s.new_docs} new document${s.new_docs === 1 ? "" : "s"}</button>` : ""}
+        : busy ? `<span class="muted small"><span class="spin"></span> Updating: ${esc(csStage(v).toLowerCase())}…</span>` : s.new_docs ? `<button class="small" id="csgo">Update: ${s.new_docs} new document${s.new_docs === 1 ? "" : "s"}</button>` : ""}
         ${!s.checked_by ? `<button class="small secondary" id="cscheck">I've checked it</button>` : ""}<button class="icon" id="csmore" title="More"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg></button></div></header>
     ${failed && !busy ? `<p class="small bad-text">The last update failed: ${esc(failed)}</p>` : ""}
     <p class="csum-route">${esc(d.route)}</p>
@@ -1864,6 +1864,24 @@ function caseSummaryHtml(m) {
       <p class="muted small">A draft for the solicitor: check it before relying on it. Key dates are already on the to-do list.</p>
     </details></section>`;
 }
+// the summary while it is being written: what Vellum is doing, and each part as soon as it is finished
+function csStage(v) {
+  const L = v.live || {}, n = v.docs;
+  return L.stage === "searching" ? "Checking GOV.UK for rule changes before the application date"
+    : L.stage === "writing" ? "Writing the case summary" : `Reading ${n} document${n === 1 ? "" : "s"}`;
+}
+function csLiveHtml(v) {
+  const L = v.live || {}, d = L.data || {}, secs = L.seconds || 0;
+  const took = secs < 60 ? `${secs} seconds` : `${Math.floor(secs / 60)} min ${secs % 60 ? (secs % 60) + " s" : ""}`.trim();
+  const dates = (d.key_dates || []).filter((k) => k.date).sort((a, b) => a.date.localeCompare(b.date));
+  const parts = [
+    d.route ? `<p class="csum-route">${esc(d.route)}</p>` : "",
+    d.summary ? `<p class="csum-text">${ctext(d.summary)}</p>` : "",
+    d.current_status ? `<h4>Position today</h4><p class="small">${ctext(d.current_status)}</p>` : "",
+    dates.length ? `<h4>Key dates so far</h4><ul class="csd">${dates.map((k) => `<li><span class="csd-date">${ukDate(k.date)}</span><span class="csd-what"><span class="pill">${KIND_LABEL[k.kind] || ""}</span> ${esc(k.what)}</span></li>`).join("")}</ul>` : "",
+    (d.options || []).length ? `<h4>Options so far</h4><ul class="small">${d.options.map((o) => `<li>${esc(o.title)} <span class="pill ${PROSPECT[o.prospects] || ""}">${esc(o.prospects || "")}</span></li>`).join("")}</ul>` : ""].join("");
+  return `<section class="csum${parts ? "" : " csum-empty"}" id="csum"><div class="csum-busy"><span class="spin"></span> ${esc(csStage(v))}${secs >= 5 ? ` <span class="muted small">(${took})</span>` : ""}. ${parts ? "The rest appears as it is written." : "Each part appears here as soon as it is written: carry on working."}</div>${parts}</section>`;
+}
 function wireCaseSummary(el, m) {
   const v = m.case_summary || {}, s = v.summary;
   el.querySelectorAll("[data-takeover]").forEach((b) => (b.onclick = async () => {
@@ -1873,7 +1891,7 @@ function wireCaseSummary(el, m) {
     route(); }));
   const go = el.querySelector("#csgo");
   if (go) go.onclick = async () => { go.disabled = true;
-    try { await api(`/api/matters/${m.id}/case-summary`, { method: "POST" }); toast("Reading the file. The summary appears here in a few minutes."); route(); }
+    try { await api(`/api/matters/${m.id}/case-summary`, { method: "POST" }); toast("Reading the file. Each part of the summary appears here as it is written."); route(); }
     catch (e) { toast(e.message, true); go.disabled = false; } };
   const ty = el.querySelector("#cstype"); if (ty) ty.onclick = () => editMatter(m);
   const ap = el.querySelector("#csapply");
@@ -1904,11 +1922,17 @@ function pollSummary(m) {
   SUMTIMER = setTimeout(async () => {
     if (!location.hash.startsWith(`#/matter/${m.id}`) || !document.getElementById("csum") && !document.querySelector(".lp")) return;
     const v = await api(`/api/matters/${m.id}/case-summary`).catch(() => null);
-    if (!v) return;
+    if (!v) return pollSummary(m);
     const was = JSON.stringify(m.case_summary && m.case_summary.summary && [m.case_summary.summary.id, m.case_summary.summary.status, (m.case_summary.summary.now || {}).status]);
     const now = JSON.stringify(v.summary && [v.summary.id, v.summary.status, (v.summary.now || {}).status]);
-    if (was !== now) route(); else pollSummary(m);
-  }, 8000);
+    if (was !== now) return route();
+    // still being written: redraw only the summary box with what is finished so far
+    m.case_summary = v;
+    const el = document.getElementById("csum");
+    if (el) { const t = document.createElement("div"); t.innerHTML = caseSummaryHtml(m); const fresh = t.firstElementChild;
+      if (fresh && fresh.outerHTML !== el.outerHTML) { el.replaceWith(fresh); wireCaseSummary(fresh, m); return; } }
+    pollSummary(m);
+  }, 3000);
 }
 
 // ---------- what Vellum spotted on the file ----------
@@ -3805,7 +3829,9 @@ async function viewStaff(sec) {
         ${s.used_up ? `<p class="bad-text"><b>The budget for this month is used up.</b> The AI jobs that run by themselves are paused until the 1st${s.paused ? ` (${s.paused} paused so far)` : ""}: updating case summaries, finding dates in new documents (whoever runs the file gets a to-do to check each one instead), checking payslips and statements, and summarising voice notes. Anything someone asks the AI for still runs.</p>` : ""}
         <p class="muted small">These are estimates from the AI's published prices, in pounds. The bill at console.anthropic.com is the final word.</p></div>
       <div class="set-card"><h3>Monthly AI budget</h3><p class="set-sub">Once ${esc(FIRM || "the firm")} has spent this much on AI in a month, the AI jobs that run by themselves stop until the 1st of the next month, and admins are told on Today. Anything a person asks the AI for still runs, with a note that the budget is used up. Use 0 for no budget.</p>
-        <form id="abf" class="row" data-nomic><div><label>Monthly AI budget (£)</label><input name="ai_budget_gbp" type="number" min="0" step="1" value="${esc(s.budget ?? 150)}"></div><div style="flex:0"><button>Save</button></div></form></div>`)(bk.ai_spend || {}),
+        <form id="abf" class="row" data-nomic><div><label>Monthly AI budget (£)</label><input name="ai_budget_gbp" type="number" min="0" step="1" value="${esc(s.budget ?? 150)}"></div><div style="flex:0"><button>Save</button></div></form></div>
+      <div class="set-card"><h3>Speed</h3><p class="set-sub">When someone is waiting for a case summary or a draft from a matter's AI help, the AI can write up to two and a half times faster. Those answers cost about twice as much. Work that runs by itself, and Ask Vellum's everyday answers, always go at normal speed.</p>
+        <label class="check"><input type="checkbox" id="aifast" ${s.fast !== false ? "checked" : ""}> Faster answers when someone is waiting</label></div>`)(bk.ai_spend || {}),
     moving: `<div class="set-card"><h3>Bring everything across from your old system</h3><p>Matters, clients, balances and documents, from your old system's export. Nothing in the old system is changed.</p><a class="btn" href="#/import">Start bringing files across</a></div>`,
   };
   const title = SET_SECS.find(([k]) => k === SET_SEC)[1];
@@ -3820,6 +3846,9 @@ async function viewStaff(sec) {
     try { await api("/api/admin/settings", { method: "POST", body: { finder_roots: e.target.finder_roots.value.trim() } }); toast("Saved. Computer search will look in those folders too."); } catch (err) { toast(err.message, true); } });
   on("abf", "onsubmit", async (e) => { e.preventDefault();
     try { await api("/api/admin/settings", { method: "POST", body: { ai_budget_gbp: e.target.ai_budget_gbp.value.trim() } }); toast("Saved. The monthly AI budget has been changed."); viewStaff(); } catch (err) { toast(err.message, true); } });
+  on("aifast", "onchange", async (e) => { const yes = e.target.checked;
+    try { await api("/api/admin/settings", { method: "POST", body: { ai_fast: yes ? "1" : "0" } }); toast(yes ? "Saved. Answers someone is waiting for are written at fast speed." : "Saved. The AI now always writes at normal speed."); }
+    catch (err) { toast(err.message, true); e.target.checked = !yes; } });
   on("adf", "onsubmit", async (e) => { e.preventDefault(); const v = e.target.address_api_key.value.trim(); if (!v) return toast("Paste the key first", true);
     try { await api("/api/admin/settings", { method: "POST", body: { address_api_key: v } }); toast("Saved. Address boxes now find full addresses."); viewStaff(); } catch (err) { toast(err.message, true); } });
   on("uf", "onsubmit", async (e) => { e.preventDefault(); const body = { auto_update: e.target.auto.checked }; if (e.target.token.value) body.token = e.target.token.value;
@@ -4634,10 +4663,14 @@ function renderAsk(c) {
     return `<div class="am bot">${m.steps && m.steps.length ? `<details class="ask-steps"><summary>${m.steps.length} step${m.steps.length === 1 ? "" : "s"}</summary><ul>${m.steps.map((s) => `<li>${esc(s)}</li>`).join("")}</ul></details>` : ""}
       <div class="md">${renderMd(m.text) || `<p class="muted">Done.</p>`}</div>${made ? `<div class="ask-made">${made}</div>` : ""}${ui ? `<div class="ask-ui">${ui}</div>` : ""}</div>`;
   }).join("");
-  const working = c.status === "working" ? `<div class="am bot working"><div class="ask-think"><span class="dots3"><i></i><i></i><i></i></span> ${esc(c.progress.length ? c.progress[c.progress.length - 1] : "Thinking…")}</div></div>` : "";
+  // while working: the reply word by word as it is written, or what Vellum is doing now
+  const now = c.doing || (c.progress.length ? c.progress[c.progress.length - 1] : "Thinking…");
+  const working = c.status !== "working" ? "" : c.live ? `<div class="am bot working"><div class="md">${renderMd(c.live)}</div><div class="ask-think"><span class="dots3"><i></i><i></i><i></i></span></div></div>`
+    : `<div class="am bot working"><div class="ask-think"><span class="dots3"><i></i><i></i><i></i></span> ${esc(now)}</div></div>`;
   const pending = c.status === "waiting" ? `<div class="ask-approve"><div class="aa-h">${ICON.check} Vellum would like to:</div><ul>${c.pending.map((s) => `<li>${esc(s)}</li>`).join("")}</ul>
       <div class="aa-btns"><button type="button" data-dec="once">Approve</button><button type="button" class="secondary" data-dec="all">Approve all in this chat</button><button type="button" class="link" data-dec="no">Cancel</button></div></div>` : "";
   const err = c.error ? `<div class="am bot"><div class="ask-err">${esc(c.error)}</div></div>` : "";
+  const stick = body.scrollHeight - body.scrollTop - body.clientHeight < 120 || c.status !== "working";
   body.innerHTML = out + working + pending + err + (c.status === "idle" && c.cost_gbp ? `<div class="ask-cost">AI cost for this conversation: about £${c.cost_gbp.toFixed(2)}</div>` : "");
   body.querySelectorAll("[data-dec]").forEach((b) => (b.onclick = async () => {
     body.querySelectorAll("[data-dec]").forEach((x) => (x.disabled = true));
@@ -4648,7 +4681,7 @@ function renderAsk(c) {
     const m = { id: +b.dataset.mid, client: { name: b.dataset.client } }; b.dataset.do === "chase" ? chaseClient(m) : updateClient(m); }));
   body.querySelectorAll("a[data-pre]").forEach((a) => a.dataset.pre && (a.onclick = () => sessionStorage.setItem("fromEnquiry", a.dataset.pre)));
   $("#asksend").disabled = c.status !== "idle";
-  body.scrollTop = body.scrollHeight;
+  if (stick) body.scrollTop = body.scrollHeight;
 }
 // a microphone button that types what's said (spoken words are turned into text on Vellum's own server)
 function voiceInto(btn, done) {

@@ -22,6 +22,8 @@ STANDARD_MODEL = os.environ.get("CASEBOOK_STANDARD_MODEL", "claude-sonnet-5-5") 
 FAST_MODEL = os.environ.get("CASEBOOK_FAST_MODEL", "claude-haiku-5-5")            # spotting dates, sorting, estimating
 # list prices, US$ per million tokens (input, output, cache read)
 PRICES = {"claude-opus-5-5": (4, 20, 0.2), "claude-sonnet-5-5": (2, 10, 0.1), "claude-haiku-5-5": (0.1, 0.5, 0.01)}
+# fast speed: the same model writing up to 2.5 times quicker, at this multiple of the price (used only while a person waits)
+FAST_PRICE = {"claude-opus-5-5": 2.0}
 # jobs that don't need the strongest model
 STANDARD_TASKS = {"summarise", "email", "translate", "bank_statements", "ask", "chronology", "evidence_table"}
 
@@ -67,6 +69,8 @@ def cost_gbp(model: str, usage, searches: int = 0, batch: bool = False) -> float
     if model and model.startswith("claude-haiku") and (usage.input_tokens or 0) + cr + cw > 100_000:
         pin, pout, pcache = 0.5, 2.5, 0.05          # Haiku's price for prompts over 100,000 tokens
     usd = ((usage.input_tokens or 0) * pin + cw * pin * 1.25 + cr * pcache + (usage.output_tokens or 0) * pout) / 1e6
+    if getattr(usage, "speed", None) == "fast":
+        usd *= next((v for k, v in FAST_PRICE.items() if model and model.startswith(k)), 2.0)
     usd = usd * (0.5 if batch else 1) + searches * 0.01
     gbp = round(usd * 0.8, 4)
     _note_spend(gbp)
@@ -144,7 +148,86 @@ def budget() -> dict:
         paused = int(db.setting(_paused_key(), "0") or 0)
     except ValueError:
         paused = 0
-    return {**s, "budget": b, "used_up": bool(b) and s["this_month"] >= b, "paused": paused}
+    return {**s, "budget": b, "used_up": bool(b) and s["this_month"] >= b, "paused": paused, "fast": fast_on()}
+
+
+# ---------- answers a person is waiting for ----------
+
+_fast_off_until = 0.0     # fast speed refused for this account (not just busy): don't ask again for a while
+
+
+def fast_on() -> bool:
+    """Settings › AI: write faster while someone waits (on unless an admin turns it off)."""
+    from . import db
+    return db.setting("ai_fast", "1") == "1"
+
+
+def stream(client, on_event=None, live: bool = True, **kwargs):
+    """One streamed request, returning the final message. on_event sees every event as it arrives (for showing
+    progress). live: a person is waiting, so where the firm allows it the model writes at fast speed (same model,
+    same answer, quicker, about twice the price). If fast speed is busy or not open to this account, the same
+    request goes again at normal speed straight away."""
+    global _fast_off_until
+    import time
+    import anthropic
+    model = kwargs.get("model") or ""
+    if live and model in FAST_PRICE and time.time() >= _fast_off_until and fast_on():
+        try:
+            return _stream(client.with_options(max_retries=0), on_event, speed="fast", **kwargs)
+        except anthropic.APIStatusError as e:
+            if e.status_code < 429 and re.search(r"speed|fast", str(e), re.I):
+                _fast_off_until = time.time() + 3600     # not offered to this account: normal speed for an hour
+        except anthropic.APIConnectionError:
+            pass
+    return _stream(client, on_event, **kwargs)
+
+
+def _stream(client, on_event, **kwargs):
+    with client.beta.messages.stream(**kwargs) as st:
+        if on_event:
+            for ev in st:
+                on_event(ev)
+        return st.get_final_message()
+
+
+def partial_json(text: str) -> dict:
+    """The finished parts of a JSON object the AI is still writing: every complete value, with the brackets
+    still open closed off. Lists can be part-written; an object inside shows only once it is whole.
+    {} until there is something whole to show."""
+    text = (text or "").lstrip()
+    if not text.startswith("{"):
+        return {}
+    import json
+    stack, in_str, esc, cut = [], False, False, None
+    whole = lambda st: all(c == "]" for c in st[1:])     # nothing open but the answer itself and lists
+    for i, ch in enumerate(text):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+            if whole(stack):
+                cut = (i + 1, "".join(reversed(stack)))
+        elif ch in "}]":
+            if stack:
+                stack.pop()
+            if whole(stack):
+                cut = (i + 1, "".join(reversed(stack)))
+        elif ch == "," and whole(stack):
+            cut = (i, "".join(reversed(stack)))
+    if not cut:
+        return {}
+    try:
+        out = json.loads(text[:cut[0]] + cut[1])
+    except ValueError:
+        return {}
+    return out if isinstance(out, dict) else {}
 
 
 def automatic_ok(job: str) -> bool:
@@ -379,9 +462,10 @@ def _cache_last(content: list[dict]):
 
 
 def run(task: str, docs: list[dict], client: dict, extra: str = "", research: bool = False, house: str = "",
-        model: str | None = None, area: str = "", budget: int = 0) -> dict:
+        model: str | None = None, area: str = "", budget: int = 0, live: bool = True) -> dict:
     """docs: [{filename, text, image: (bytes, mime) | None, pdf: bytes | None}]
-    budget: for a read of the whole file, the most characters of document text to send (0: everything chosen)."""
+    budget: for a read of the whole file, the most characters of document text to send (0: everything chosen).
+    live: a person is waiting for the answer (see stream); False for work done in the background."""
     if not available():
         raise RuntimeError("AI is switched off: no ANTHROPIC_API_KEY set on the server.")
     import anthropic
@@ -415,8 +499,7 @@ def run(task: str, docs: list[dict], client: dict, extra: str = "", research: bo
     if tools:
         kwargs["tools"] = tools
         _cache_last(content)
-    with client_api.beta.messages.stream(**kwargs) as stream:
-        msg = stream.get_final_message()
+    msg = stream(client_api, None, live, **kwargs)
     if msg.stop_reason == "refusal":
         raise RuntimeError("The AI declined this request. Please do it manually.")
     text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
@@ -461,14 +544,14 @@ def verify_citations(text: str, cites: list[dict]) -> tuple[list[dict], float]:
     msg_text = VERIFY_PROMPT + "\n<citations>\n" + "\n".join(c["citation"] for c in cites) + "\n</citations>\n\n<draft>\n" + text[:60000] + "\n</draft>"
     # each search re-reads the draft, so it is marked for the cache; and the searches are capped (two for each
     # citation, at most VERIFY_MAX_SEARCHES): anything not confirmed comes back as "unsure" for the solicitor to check
-    with anthropic.Anthropic().beta.messages.stream(
+    msg = stream(
+            anthropic.Anthropic(), None,
             model=MODEL, max_tokens=16000, thinking={"type": "adaptive"}, output_config={"effort": "medium"},
             tools=[{"type": "web_search_20260318", "name": "web_search", "max_uses": min(VERIFY_MAX_SEARCHES, max(4, 2 * len(cites))),
                     "allowed_domains": ["caselaw.nationalarchives.gov.uk", "tribunalsdecisions.service.gov.uk",
                                         "bailii.org", "gov.uk", "legislation.gov.uk"]}],
             messages=[{"role": "user", "content": [{"type": "text", "text": msg_text, "cache_control": {"type": "ephemeral"}}]}],
-            **_extra(MODEL)) as st:
-        msg = st.get_final_message()
+            **_extra(MODEL))
     out = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
     a, b = out.find("["), out.rfind("]")
     rows = json.loads(out[a:b + 1]) if a >= 0 and b > a else []

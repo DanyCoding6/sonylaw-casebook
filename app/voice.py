@@ -213,7 +213,7 @@ def transcribe(doc_id: int):
                 m = db.one("SELECT client_id FROM matters WHERE id=?", d["matter_id"])
                 client = db.one("SELECT * FROM clients WHERE id=?", m["client_id"]) if m else {}
                 res = ai.run(VOICE_TASK.format(lang=lang), [{"filename": f"{stem} - transcript ({lang})", "text": text}],
-                             client or {}, model=ai.STANDARD_MODEL)
+                             client or {}, model=ai.STANDARD_MODEL, live=False)
                 out = res["text"].strip()
                 summary = out.split("SUMMARY", 1)[-1].strip(" :#\n")[:1500] if "SUMMARY" in out else out[:1500]
                 saved.append(store_document(d["matter_id"], f"{stem} - English and summary.txt",
