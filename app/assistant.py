@@ -307,9 +307,10 @@ def run_tool(name, inp, chat):
                                                     "data": base64.b64encode(p["pdf"]).decode()}}]
         if p.get("image"):
             import base64
-            data, mime = p["image"]
-            if mime not in ("image/jpeg", "image/png", "image/gif", "image/webp"):
+            ready = ai.prepare_image(*p["image"])
+            if not ready:
                 return head + " It is a picture in a format that can't be shown."
+            data, mime = ready
             return [{"type": "text", "text": head + " Picture follows."},
                     {"type": "image", "source": {"type": "base64", "media_type": mime, "data": base64.b64encode(data).decode()}}]
         text = p.get("text") or ""

@@ -1,4 +1,5 @@
 import io
+import math
 import mimetypes
 import json
 import os
@@ -1662,15 +1663,24 @@ def finder_exe():
     return RedirectResponse(finder.RELEASE_URL)
 
 
-@app.get("/desktop/Vellum-Setup.exe")
-def desktop_app():
-    """The Vellum app for Windows: from this server if it came with it, otherwise the latest published build."""
+DESKTOP_FILES = {"Vellum-Setup.exe": "application/octet-stream", "Vellum-Setup.exe.blockmap": "application/octet-stream",
+                 "latest.yml": "text/yaml"}
+
+
+@app.get("/desktop/{name}")
+def desktop_app(name: str):
+    """The Vellum app for Windows, and what its quiet updates read (latest.yml and the blockmap): from this
+    server, which gets them with its own updates. Without a copy here, the installer comes from the latest build."""
     import sys
+    if name not in DESKTOP_FILES:
+        raise HTTPException(404)
     here = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else STATIC
-    for f in (os.path.join(here, "desktop", "Vellum-Setup.exe"), os.path.join(STATIC, "desktop", "Vellum-Setup.exe")):
+    for f in (os.path.join(here, "desktop", name), os.path.join(STATIC, "desktop", name)):
         if os.path.isfile(f):
-            return FileResponse(f, media_type="application/octet-stream", filename="Vellum-Setup.exe")
-    return RedirectResponse(finder.DESKTOP_URL)
+            return FileResponse(f, media_type=DESKTOP_FILES[name], filename=name, headers={"Cache-Control": "no-cache"})
+    if name == "Vellum-Setup.exe":
+        return RedirectResponse(finder.DESKTOP_URL)
+    raise HTTPException(404, "No copy of the Vellum app on this server yet.")
 
 
 @app.get("/office/icon-{size}.png")
@@ -3923,6 +3933,7 @@ TIME_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["it
 class TimeEstimateIn(BaseModel):
     document_ids: list[int] = []
     since: str | None = None
+    until: str | None = None
 
 
 @app.post("/api/matters/{mid}/time-estimate")
@@ -3938,9 +3949,12 @@ def time_estimate(mid: int, body: TimeEstimateIn, u=Depends(user)):
         docs = [d for d in docs if d["id"] in body.document_ids]
     if body.since:
         docs = [d for d in docs if d["uploaded_at"][:10] >= body.since]
+    if body.until:
+        docs = [d for d in docs if d["uploaded_at"][:10] <= body.until]
     docs = [d for d in docs if not ai.ai_made(d["uploaded_by"]) and not (d["uploaded_by"] or "").startswith(("Vellum", "Casebook"))]
     notes = [n for n in db.rows("SELECT * FROM notes WHERE matter_id=? AND kind != 'ai_draft' ORDER BY created_at", mid)
-             if not body.document_ids and (not body.since or n["created_at"][:10] >= body.since)]
+             if not body.document_ids and (not body.since or n["created_at"][:10] >= body.since)
+             and (not body.until or n["created_at"][:10] <= body.until)]
     done = {r["source"] for r in db.rows("SELECT source FROM time_entries WHERE matter_id=? AND source IS NOT NULL", mid)}
     items, lines = [], []
     for d in docs[:150]:
@@ -3993,6 +4007,219 @@ def time_estimate_save(mid: int, body: TimeRows, u=Depends(user)):
         n += 1
     db.audit(u["username"], "time_from_file", mid, f"{n} entries")
     return {"saved": n}
+
+
+# ---------------- a bill for a period: all the work, itemised, for checking ----------------
+# Everything done on the matter between two dates: time already recorded, plus each email, letter, document
+# and note no one has recorded time for yet, with the units a reasonable solicitor would charge. The person
+# checks each line (and can open the document behind it); then one click records the new time, drafts the
+# bill with every item and its units, and saves a schedule of work in Word.
+
+PERIOD_STYLE = """
+Write each description as a bill line the client will read, in the firm's usual ledger style, naming what the
+item was: e.g. "Perusing email from client re payslips", "Email to client re documents needed: drafting and
+sending", "Perusing letter from Home Office dated 3 November 2026", "Drafting witness statement",
+"Attendance on client by telephone", "Considering court order and diarising dates". Never write a vague line
+like "Work done" or "Email"."""
+
+
+def _guess_units(d: dict | None, n: dict | None) -> tuple[int, str]:
+    """Units without the AI: a fair default by kind of item, for the person to adjust."""
+    if n:
+        words = len((n.get("body") or "").split())
+        return max(1, math.ceil(words / 150)), f"File note: {n.get('title') or 'attendance'}"
+    name = d["filename"]
+    low = name.lower()
+    stem = name.rsplit(".", 1)[0]
+    if low.startswith("email in"):
+        return 1, "Perusing " + stem[6:].strip(" -").replace(" - ", ": ", 1) if len(stem) > 6 else "Perusing email"
+    if low.startswith("email out"):
+        return 1, "Email " + stem[9:].strip(" -").replace(" - ", ": ", 1) + ": drafting and sending"
+    if (d.get("category") or "") in ("Letters", "Drafts") or low.endswith(".docx"):
+        return 3, f"Drafting {stem}"
+    pages = d.get("pages") or 1
+    return max(1, math.ceil(pages / 5)), f"Perusing {stem}"
+
+
+class PeriodIn(BaseModel):
+    start: str
+    end: str
+
+
+@app.post("/api/matters/{mid}/period-work")
+def period_work(mid: int, body: PeriodIn, u=Depends(user)):
+    import json as _json
+    m = matter_or_404(mid)
+    start, end = body.start[:10], body.end[:10]
+    if not start or not end or start > end:
+        raise HTTPException(400, "Choose a start date before the end date.")
+    staff = {r["name"] for r in db.rows("SELECT name FROM users")}
+    who_of = lambda name: name if name in staff else u["name"]
+    items = []
+    # time already recorded and not yet billed
+    for t in db.rows("""SELECT * FROM time_entries WHERE matter_id=? AND invoice_id IS NULL AND entry_date BETWEEN ? AND ?
+                        ORDER BY entry_date, id""", mid, start, end):
+        src = t.get("source") or ""
+        items.append({"kind": "recorded", "time_id": t["id"], "date": t["entry_date"], "who": t["user_name"],
+                      "description": t["description"] or "", "units": max(1, math.ceil(t["minutes"] / 6)),
+                      "rate": t["rate_pence"] or user_rate(t["user_name"]),
+                      "doc_id": int(src[4:]) if src.startswith("doc:") and src[4:].isdigit() else None})
+    # work on the file no one has recorded time for (billed or not)
+    covered = {r["source"] for r in db.rows("SELECT source FROM time_entries WHERE matter_id=? AND source IS NOT NULL", mid)}
+    docs = [d for d in db.rows("""SELECT * FROM documents WHERE matter_id=? AND deleted_at IS NULL
+                                  AND substr(uploaded_at,1,10) BETWEEN ? AND ? ORDER BY uploaded_at""", mid, start, end)
+            if f"doc:{d['id']}" not in covered and not ai.ai_made(d["uploaded_by"])
+            and not (d["uploaded_by"] or "").startswith(("Vellum", "Casebook"))
+            and (d.get("category") or "") != "Bills and accounts"]
+    notes = [n for n in db.rows("""SELECT * FROM notes WHERE matter_id=? AND kind != 'ai_draft'
+                                   AND substr(created_at,1,10) BETWEEN ? AND ? ORDER BY created_at""", mid, start, end)
+             if f"note:{n['id']}" not in covered]
+    found = []
+    for d in docs[:150]:
+        units, desc = _guess_units(d, None)
+        found.append({"kind": "found", "key": f"doc:{d['id']}", "date": d["uploaded_at"][:10], "who": who_of(d["uploaded_by"]),
+                      "description": desc[:200], "units": units, "doc_id": d["id"], "name": d["filename"],
+                      "sensitive": bool(d.get("sensitive")), "_d": d})
+    for n in notes[:60]:
+        units, desc = _guess_units(None, n)
+        found.append({"kind": "found", "key": f"note:{n['id']}", "date": n["created_at"][:10], "who": who_of(n.get("created_by")),
+                      "description": desc[:200], "units": units, "doc_id": None, "name": n.get("title") or "File note", "_n": n})
+    cost, guessed = 0.0, not ai.available()
+    if found and ai.available():
+        import anthropic
+        client = db.one("SELECT * FROM clients WHERE id=?", m["client_id"])
+        lines = []
+        for it in found:
+            if "_d" in it:
+                d = it["_d"]
+                text = search.extract_text(d) if not voice.is_audio(d["filename"], d["mime"]) else ""
+                lines.append(f'<item ref="{it["key"]}" date="{it["date"]}" name="{ai.redact(d["filename"], client)}" '
+                             f'pages="{d.get("pages") or ""}" words="{len(text.split())}">\n{ai.redact(text[:1200], client)}\n</item>')
+            else:
+                n = it["_n"]
+                lines.append(f'<item ref="{it["key"]}" date="{it["date"]}" name="File note: {ai.redact(n.get("title") or "", client)}" '
+                             f'words="{len((n.get("body") or "").split())}">\n{ai.redact((n.get("body") or "")[:800], client)}\n</item>')
+        try:
+            msg = anthropic.Anthropic().messages.create(
+                model=ai.STANDARD_MODEL, max_tokens=16000,
+                output_config={"effort": "medium", "format": {"type": "json_schema", "schema": TIME_SCHEMA}},
+                messages=[{"role": "user", "content": TIME_PROMPT.format(area=m["area"]) + PERIOD_STYLE + "\n\n" + "\n".join(lines)}])
+            est = {e["ref"]: e for e in _json.loads("".join(b.text for b in msg.content if getattr(b, "type", "") == "text")).get("items", [])}
+            for it in found:
+                e = est.get(it["key"])
+                if e:
+                    it["units"] = max(1, math.ceil(max(1, int(e["minutes"])) / 6))
+                    it["description"] = ai.restore(e["description"], client)[:200]
+            cost = ai.cost_gbp(ai.STANDARD_MODEL, msg.usage)
+            db.audit(u["username"], "ai_request", mid, f"bill for {start} to {end}: {len(found)} items")
+        except Exception as e:
+            guessed = True                     # the person still gets the list, with fair defaults to adjust
+            problems.record("ai", "Bill for a period", "The AI couldn't estimate the time, so Vellum used its usual defaults.", e, u["name"])
+    for it in found:
+        it.pop("_d", None); it.pop("_n", None)
+        it["rate"] = user_rate(it["who"])
+    items += found
+    items.sort(key=lambda x: (x["date"], 0 if x["kind"] == "recorded" else 1))
+    return {"items": items, "start": start, "end": end, "cost_gbp": cost, "guessed": guessed,
+            "staff": sorted(staff), "rates": {n: user_rate(n) for n in staff}}
+
+
+class PeriodBillIn(BaseModel):
+    start: str
+    end: str
+    items: list[dict]
+    vat: bool = True
+    schedule: bool = True
+
+
+def _schedule_docx(m: dict, client: dict, start: str, end: str, rows: list[dict]) -> bytes:
+    """A schedule of work for the period, in Word, so it can be adjusted or sent with the bill."""
+    from docx import Document
+    from docx.shared import Pt
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    doc = Document()
+    st = doc.styles["Normal"]; st.font.name = "Arial"; st.font.size = Pt(10)
+    fmt = lambda v: f"£{v / 100:,.2f}"
+    ukd = lambda s: date.fromisoformat(s).strftime("%d/%m/%Y")
+    doc.add_heading("Schedule of work", level=1)
+    doc.add_paragraph(f"{db.setting('firm_name', '') or ''}\n{client['name']}: {m['title']} ({m['ref']})\n"
+                      f"Work from {ukd(start)} to {ukd(end)}, in 6-minute units")
+    t = doc.add_table(rows=1, cols=5); t.style = "Table Grid"
+    for c, h in zip(t.rows[0].cells, ["Date", "Fee earner", "Work done", "Units", "Value"]):
+        c.text = h; c.paragraphs[0].runs[0].bold = True
+    per = {}
+    for r in rows:
+        val = round(r["units"] * 6 / 60 * r["rate"])
+        p = per.setdefault(r["who"], {"units": 0, "value": 0, "rate": r["rate"]})
+        p["units"] += r["units"]; p["value"] += val
+        cells = t.add_row().cells
+        for c, v in zip(cells, [ukd(r["date"]), r["who"], r["description"], str(r["units"]), fmt(val)]):
+            c.text = v
+        for c in cells[3:]:
+            c.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    doc.add_heading("Summary", level=2)
+    s = doc.add_table(rows=1, cols=5); s.style = "Table Grid"
+    for c, h in zip(s.rows[0].cells, ["Fee earner", "Units", "Time", "Hourly rate", "Value"]):
+        c.text = h; c.paragraphs[0].runs[0].bold = True
+    tu = tv = 0
+    for who, p in per.items():
+        mins = p["units"] * 6
+        for c, v in zip(s.add_row().cells, [who, str(p["units"]), f"{mins // 60}h {mins % 60:02d}m", fmt(p["rate"]), fmt(p["value"])]):
+            c.text = v
+        tu += p["units"]; tv += p["value"]
+    cells = s.add_row().cells
+    for c, v in zip(cells, ["Total", str(tu), f"{tu * 6 // 60}h {tu * 6 % 60:02d}m", "", fmt(tv)]):
+        c.text = v
+        if c.paragraphs[0].runs:
+            c.paragraphs[0].runs[0].bold = True
+    doc.add_paragraph("Values are before VAT.")
+    buf = io.BytesIO(); doc.save(buf)
+    return buf.getvalue()
+
+
+@app.post("/api/matters/{mid}/period-bill")
+def period_bill(mid: int, body: PeriodBillIn, u=Depends(user)):
+    m = matter_or_404(mid)
+    start, end = body.start[:10], body.end[:10]
+    staff = {r["name"] for r in db.rows("SELECT name FROM users")}
+    picked = [it for it in body.items if int(it.get("units") or 0) > 0]
+    if not picked:
+        raise HTTPException(400, "Tick at least one item to bill.")
+    ids, rows = [], []
+    with db.write_lock():
+        for it in picked:
+            units = min(int(it["units"]), 999)
+            desc = " ".join(str(it.get("description") or "").split())[:300]
+            if not desc:
+                raise HTTPException(400, "Every line needs a description of the work.")
+            who = it.get("who") if it.get("who") in staff else u["name"]
+            day = str(it.get("date") or "")[:10] or date.today().isoformat()
+            if it.get("kind") == "recorded":
+                t = db.one("SELECT * FROM time_entries WHERE id=? AND matter_id=? AND invoice_id IS NULL", int(it.get("time_id") or 0), mid)
+                if not t:
+                    raise HTTPException(400, "Some of this time has been billed or changed meanwhile. Gather the work again.")
+                db.run("UPDATE time_entries SET minutes=?, description=? WHERE id=?", units * 6, desc, t["id"])
+                ids.append(t["id"]); rate = t["rate_pence"] or user_rate(t["user_name"]); who = t["user_name"]
+            else:
+                key = str(it.get("key") or "")
+                if key and db.one("SELECT 1 FROM time_entries WHERE matter_id=? AND source=?", mid, key):
+                    raise HTTPException(400, "Some of this work has been recorded meanwhile. Gather the work again.")
+                rate = user_rate(who)
+                ids.append(db.run("""INSERT INTO time_entries(matter_id, user_name, entry_date, minutes, description, rate_pence, source)
+                                     VALUES (?,?,?,?,?,?,?)""", mid, who, day, units * 6, desc, rate, key or None))
+            rows.append({"date": day, "who": who, "description": desc, "units": units, "rate": rate})
+        inv = _bill_call(billing.draft, mid, u, user_rate, True, 0, "", [], body.vat, ids)
+    sched = None
+    if body.schedule:
+        client = db.one("SELECT * FROM clients WHERE id=?", m["client_id"])
+        rows.sort(key=lambda r: r["date"])
+        ukd = lambda s: date.fromisoformat(s).strftime("%d %b %Y")
+        d = store_document(mid, f"Schedule of work {ukd(start)} to {ukd(end)}.docx", _schedule_docx(m, client, start, end, rows),
+                           "application/vnd.openxmlformats-officedocument.wordprocessingml.document", u["name"], u["username"],
+                           "Bills and accounts", audit=False)
+        search.index_document(d["id"]); sched = d["id"]
+    db.audit(u["username"], "period_bill_drafted", mid, f"{start} to {end}: {len(rows)} items")
+    return {"id": inv["id"], "schedule_id": sched, "total": (inv["net_pence"] + inv["vat_pence"] + inv["disb_pence"]) / 100}
 
 
 # ---------------- currency (OANDA) ----------------

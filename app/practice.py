@@ -1,6 +1,7 @@
 """Day-to-day practice features: tasks and deadlines, time recording,
 invoices, and Word letter templates."""
 import io
+import math
 import re
 from datetime import date
 
@@ -76,9 +77,18 @@ def invoice_pdf(inv: dict, matter: dict, client: dict, lines: list[dict] | None 
         story.append(Paragraph(f"Against invoice {e(inv['original']['number'])} dated "
                                f"{ukdate(date.fromisoformat(inv['original']['issue_date']))}", st["Normal"]))
     story.append(Spacer(1, 6 * mm))
-    rows = [["Date", "Description", "Time", "Amount"]]
+    by = any(l.get("who") for l in lines)      # who did the work, by initials, when the bill says
+    rows = [["Date"] + (["By"] if by else []) + ["Description", "Units", "Amount"]]
+
+    def units(l):
+        # time lines keep "1h 12m"; bills show 6-minute units, as the firm records them
+        m = re.match(r"(\d+)h (\d+)m", l.get("time") or "")
+        return f"{math.ceil((int(m[1]) * 60 + int(m[2])) / 6)}" if m else ""
+
+    def initials(n):
+        return "".join(w[0] for w in (n or "").split()[:3]).upper()
     if credit:
-        rows.append(["", Paragraph(e(inv.get("reason") or "Reduction"), st["Normal"]), "", ""])
+        rows.append([""] + ([""] if by else []) + [Paragraph(e(inv.get("reason") or "Reduction"), st["Normal"]), "", ""])
     def ld(l):
         try:
             return date.fromisoformat(l["date"]).strftime("%d/%m/%Y") if l.get("date") else ""
@@ -87,25 +97,27 @@ def invoice_pdf(inv: dict, matter: dict, client: dict, lines: list[dict] | None 
     fee_lines = [l for l in lines if l.get("type", "fee") != "disb"]
     disb_lines = [l for l in lines if l.get("type") == "disb"]
     for l in fee_lines:
-        rows.append([ld(l), Paragraph(e(l["description"]), st["Normal"]), l.get("time", ""), money(l["amount"])])
+        rows.append([ld(l)] + ([initials(l.get("who"))] if by else []) + [Paragraph(e(l["description"]), st["Normal"]), units(l), money(l["amount"])])
     for l in disb_lines:
-        rows.append(["", Paragraph(e(l["description"]) + (" (plus VAT)" if l.get("vat") else " (no VAT)"), st["Normal"]), "", money(l["amount"])])
+        rows.append([""] + ([""] if by else []) + [Paragraph(e(l["description"]) + (" (plus VAT)" if l.get("vat") else " (no VAT)"), st["Normal"]), "", money(l["amount"])])
+    pad = [""] if by else []
     sign = -1 if credit else 1
     mv = lambda v: money(sign * v)
     if inv["net_pence"]:
-        rows.append(["", "Professional fees", "", mv(inv["net_pence"])])
+        rows.append(["", *pad, "Professional fees", "", mv(inv["net_pence"])])
     vat_disb = inv.get("vat_disb_pence") or 0
     if vat_disb:
-        rows.append(["", "Expenses we charge VAT on", "", mv(vat_disb)])
+        rows.append(["", *pad, "Expenses we charge VAT on", "", mv(vat_disb)])
     if inv["vat_pence"]:
-        rows.append(["", "VAT at 20%", "", mv(inv["vat_pence"])])
+        rows.append(["", *pad, "VAT at 20%", "", mv(inv["vat_pence"])])
     if inv["disb_pence"] - vat_disb:
-        rows.append(["", "Disbursements (no VAT)", "", mv(inv["disb_pence"] - vat_disb)])
+        rows.append(["", *pad, "Disbursements (no VAT)", "", mv(inv["disb_pence"] - vat_disb)])
     total = inv["net_pence"] + inv["vat_pence"] + inv["disb_pence"]
-    rows.append(["", "TOTAL CREDITED" if credit else "TOTAL DUE", "", money(sign * total)])
-    t = Table(rows, colWidths=[25 * mm, 100 * mm, 20 * mm, 30 * mm])
+    rows.append(["", *pad, "TOTAL CREDITED" if credit else "TOTAL DUE", "", money(sign * total)])
+    widths = [22 * mm, 12 * mm, 94 * mm, 17 * mm, 30 * mm] if by else [25 * mm, 103 * mm, 17 * mm, 30 * mm]
+    t = Table(rows, colWidths=widths)
     t.setStyle(TableStyle([("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"), ("LINEBELOW", (0, 0), (-1, 0), 0.5, colors.grey),
-                           ("ALIGN", (3, 0), (3, -1), "RIGHT"), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                           ("ALIGN", (-1, 0), (-1, -1), "RIGHT"), ("ALIGN", (-2, 0), (-2, -1), "RIGHT"), ("VALIGN", (0, 0), (-1, -1), "TOP"),
                            ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"), ("LINEABOVE", (0, -1), (-1, -1), 0.5, colors.black)]))
     story.append(t)
     story.append(Spacer(1, 8 * mm))

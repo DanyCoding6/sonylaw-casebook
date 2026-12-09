@@ -109,8 +109,14 @@ PREBUILT = [
                      "numbered paragraphs, in the order the court or tribunal will need: the client's account, then an answer to each "
                      "point in turn, quoting the refusal paragraph and the interview question numbers, with the suggested answer the "
                      "file supports written in, not left blank. Mark each suggested explanation [SUGGESTED: check with the client] and "
-                     "every other gap or uncertain fact [CLIENT TO CONFIRM: ...]. Use only facts from the file. End with the correct "
-                     "statement of truth. After the statement, for the solicitor only, add a table: refusal paragraph | the point | "
+                     "every other gap or uncertain fact [CLIENT TO CONFIRM: ...]. Use only facts from the file. For a family matter there may "
+                     "be no refusal: follow FPR Part 22 and Practice Direction 22A (heading with the court, case number and parties; "
+                     "whose statement it is; numbered paragraphs in date order; documents referred to as exhibits; the client's "
+                     "address left out if it must stay confidential on Form C8). For child arrangements, organise the account around "
+                     "the welfare checklist in section 1(3) of the Children Act 1989. For a non-molestation or occupation order "
+                     "(FL401), set out each incident with its date, what happened, any injury, police or medical involvement, and the "
+                     "effect on the client and the children. End with the correct statement of truth (FPR Practice Direction 17A for "
+                     "family proceedings). After the statement, for the solicitor only, add a table: refusal paragraph | the point | "
                      "interview questions | what the record actually says | suggested answer | evidence that would back it up. Add a "
                      "to-do to go through it with the client before the deadline."},
     {"key": "article8", "name": "Build the human rights case", "areas": ["immigration"], "careful": True,

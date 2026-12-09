@@ -33,6 +33,9 @@ Source: "phone-access.ps1"; DestDir: "{app}"
 Source: "update.ps1"; DestDir: "{app}"
 ; The Vellum app for Windows (built from desktop/). The server also offers it to the other office PCs from Settings.
 Source: "..\dist-desktop\Vellum-Setup.exe"; DestDir: "{app}\desktop"; Flags: ignoreversion
+; what the app's quiet updates read from this server
+Source: "..\dist-desktop\latest.yml"; DestDir: "{app}\desktop"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\dist-desktop\Vellum-Setup.exe.blockmap"; DestDir: "{app}\desktop"; Flags: ignoreversion skipifsourcedoesntexist
 
 [InstallDelete]
 ; shortcuts from before the app was called Vellum

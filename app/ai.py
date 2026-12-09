@@ -12,6 +12,7 @@ Confidentiality measures:
      anything that does not look like a UK citation is flagged in red.
 """
 import base64
+import io
 import os
 import re
 import urllib.parse
@@ -24,6 +25,38 @@ PRICES = {"claude-opus-5-5": (4, 20, 0.2), "claude-sonnet-5-5": (2, 10, 0.1), "c
 # jobs that don't need the strongest model
 STANDARD_TASKS = {"summarise", "email", "translate", "bank_statements", "ask", "chronology", "evidence_table"}
 
+
+
+AI_IMAGE_TYPES = ("image/jpeg", "image/png", "image/gif", "image/webp")
+
+
+def prepare_image(data: bytes, mime: str | None) -> tuple[bytes, str] | None:
+    """A photo or scan ready for the AI to read: turned the right way up (phones store photos sideways
+    with a note to rotate them), shrunk to a size the AI reads well, and as JPEG if it was TIFF or BMP.
+    None if it isn't a picture that can be read."""
+    try:
+        from PIL import Image, ImageOps
+        try:
+            import pillow_heif                      # iPhone photos, where the support is installed
+            pillow_heif.register_heif_opener()
+        except ImportError:
+            pass
+        img = Image.open(io.BytesIO(data))
+        if getattr(img, "is_animated", False) and mime in AI_IMAGE_TYPES and len(data) < 4_500_000:
+            return data, mime
+        img = ImageOps.exif_transpose(img)
+        if max(img.size) > 2000 or len(data) > 3_500_000 or mime not in AI_IMAGE_TYPES or img.mode not in ("RGB", "L"):
+            img.thumbnail((2000, 2000))
+            img = img.convert("RGB")
+            out = io.BytesIO()
+            img.save(out, "JPEG", quality=85, optimize=True)
+            return out.getvalue(), "image/jpeg"
+        out = io.BytesIO()
+        fmt = {"image/png": "PNG", "image/webp": "WEBP", "image/gif": "GIF"}.get(mime, "JPEG")
+        img.save(out, fmt, **({"quality": 90} if fmt == "JPEG" else {}))
+        return out.getvalue(), ("image/jpeg" if fmt == "JPEG" else mime)
+    except Exception:
+        return (data, mime) if mime in AI_IMAGE_TYPES and len(data) < 4_500_000 else None
 
 def cost_gbp(model: str, usage, searches: int = 0) -> float:
     """Rough cost in pounds (US$ list price x 0.8)."""
@@ -242,8 +275,8 @@ def doc_blocks(docs: list[dict], client: dict) -> list[dict]:
             content.append({"type": "document", "title": d["filename"],
                             "source": {"type": "base64", "media_type": "application/pdf",
                                        "data": base64.b64encode(d["pdf"]).decode()}})
-        elif d.get("image"):
-            data, mime = d["image"]
+        elif d.get("image") and prepare_image(*d["image"]):
+            data, mime = prepare_image(*d["image"])
             content.append({"type": "text", "text": f"Document: {d['filename']} (image follows)"})
             content.append({"type": "image", "source": {"type": "base64", "media_type": mime,
                                                          "data": base64.b64encode(data).decode()}})
@@ -375,8 +408,8 @@ def intake(docs: list[dict], fields: list[dict], areas: dict) -> dict:
         if d.get("pdf") is not None and not d.get("text"):
             content.append({"type": "document", "title": d["filename"],
                             "source": {"type": "base64", "media_type": "application/pdf", "data": base64.b64encode(d["pdf"]).decode()}})
-        elif d.get("image"):
-            data, mime = d["image"]
+        elif d.get("image") and prepare_image(*d["image"]):
+            data, mime = prepare_image(*d["image"])
             content.append({"type": "text", "text": f"Document: {d['filename']} (image follows)"})
             content.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": base64.b64encode(data).decode()}})
         else:

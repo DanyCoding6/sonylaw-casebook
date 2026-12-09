@@ -348,7 +348,8 @@ def _payloads(docs: list[dict], budget: int = TEXT_BUDGET) -> tuple[list[dict], 
             out.append({"filename": label, "text": t})
             continue
         low, mime = d["filename"].lower(), d.get("mime") or ""
-        if scans < 8 and (d.get("size") or 0) < 6_000_000 and (low.endswith(".pdf") or mime in ("image/jpeg", "image/png", "image/gif", "image/webp")):
+        picture = mime.startswith("image/") and mime != "image/svg+xml"
+        if scans < 8 and (d.get("size") or 0) < (6_000_000 if low.endswith(".pdf") else 25_000_000) and (low.endswith(".pdf") or picture):
             try:
                 data = crypto.load(d.get("ocr_name") or d["stored_name"])
                 out.append({"filename": label, "pdf": data} if low.endswith(".pdf") else {"filename": label, "image": (data, mime)})

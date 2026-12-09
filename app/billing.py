@@ -129,12 +129,16 @@ def time_line(t: dict, rate_for) -> dict:
 
 
 def draft(mid: int, u: dict, rate_for, include_time=True, fixed_fee_pence=0, fixed_description="",
-          disbursements=(), fee_vat=True) -> dict:
-    """A draft bill. Nothing goes to the client and no number is used until it is issued."""
+          disbursements=(), fee_vat=True, time_ids=None) -> dict:
+    """A draft bill. Nothing goes to the client and no number is used until it is issued.
+    time_ids limits the time to those entries (a bill for a period); otherwise all unbilled time."""
     with db.write_lock():
         lines = []
         time_rows = db.rows("SELECT * FROM time_entries WHERE matter_id=? AND invoice_id IS NULL ORDER BY entry_date, id", mid) \
             if include_time else []
+        if time_ids is not None:
+            keep = {int(i) for i in time_ids}
+            time_rows = [t for t in time_rows if t["id"] in keep]
         lines += [time_line(t, rate_for) for t in time_rows]
         if fixed_fee_pence:
             lines.append({"type": "fee", "description": fixed_description or "Agreed fixed fee", "amount": int(fixed_fee_pence)})

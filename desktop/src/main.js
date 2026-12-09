@@ -454,6 +454,11 @@ function setupUpdates() {
   try {
     updater = require("electron-updater").autoUpdater;
   } catch (e) { log("updater missing: " + e.message); return; }
+  // updates come from the firm's own Vellum (the main PC or the cloud server keeps the latest app),
+  // so no PC needs access to where the code is kept
+  const feed = origin();
+  if (!feed) { log("updates: no Vellum address yet"); return; }
+  updater.setFeedURL({ provider: "generic", url: feed + "/desktop/" });
   updater.autoDownload = true;
   updater.autoInstallOnAppQuit = true;            // installs when Vellum is closed, never in the middle of work
   updater.logger = { info: (m) => log("update: " + m), warn: (m) => log("update: " + m), error: (m) => log("update error: " + m), debug: () => {} };

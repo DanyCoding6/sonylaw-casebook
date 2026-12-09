@@ -1398,3 +1398,9 @@ html.desktop::-webkit-scrollbar-track { margin-top: 48px; }
 .lsug-b { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; padding: 8px 12px; border-radius: 8px;
   background: var(--field); color: var(--ink); border: 1px solid var(--line-2); font-weight: 400; }
 .lsug-b.on { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+
+/* bill for a period */
+.pb-card { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+.pbtable tr.off td:not(:first-child) { opacity: .45; }
+.pbtable .pbwho { min-width: 130px; }
+.pbtable tr.found td:first-child { box-shadow: inset 3px 0 0 var(--warn); }

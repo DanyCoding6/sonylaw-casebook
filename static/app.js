@@ -2623,6 +2623,7 @@ function tabAccounts(el, m) {
       <p class="muted">Entries are never deleted. To fix a mistake, use Correct on the entry: it adds a reversing entry, and both stay on record as the SRA Accounts Rules require.</p>`;
   } else if (MONEY_SUB === "office") {
     body = `${m.banks_ready ? actionCard(OFFICE_ACTIONS, "office") : ""}
+      <div class="card pb-card"><div class="grow"><h3 style="margin:0">Bill for a period</h3><p class="muted" style="margin:4px 0 0">Vellum lists every email, letter, document and note between two dates, with the time already recorded, in 6-minute units. You check each line, then it makes the draft bill and a schedule of work.</p></div><button id="pbgo">Bill for a period</button></div>
       <div class="card"><h3>Draft a bill</h3><form id="if">
       <label style="display:flex;gap:8px;font-weight:500"><input type="checkbox" name="include_time" checked> Bill all unbilled time (${money(m.wip || 0)})</label>
       <div class="row"><div><label>Fixed fee £ (optional)</label><input name="fixed_fee" type="number" step="0.01" min="0"></div><div style="flex:2"><label>Fixed fee description</label><input name="fixed_description" placeholder="e.g. Agreed fee for spouse visa application"></div></div>
@@ -2684,9 +2685,65 @@ function tabAccounts(el, m) {
     try { const r = await api(`/api/matters/${m.id}/invoices`, { method: "POST", body }); billEditor(m, r.id); }
     catch (err) { toast(err.message, true); }
   };
+  const pbgo = $("#pbgo"); if (pbgo) pbgo.onclick = () => periodBill(m);
   el.querySelectorAll("[data-bill-edit]").forEach((b) => (b.onclick = () => billEditor(m, +b.dataset.billEdit)));
   el.querySelectorAll("[data-bill]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); const r = b.getBoundingClientRect(); billMenu(m, m.invoices.find((i) => i.id === +b.dataset.bill), r.left, r.bottom + 4); }));
 }
+// ---------- a bill for a period: every item of work between two dates, checked line by line ----------
+async function periodBill(m) {
+  const billed = (m.time || []).filter((t) => t.invoice_id).map((t) => t.entry_date).sort().pop();
+  const next = (d) => { const x = new Date(d + "T12:00:00"); x.setDate(x.getDate() + 1); return x.toISOString().slice(0, 10); };
+  const start = billed ? next(billed) : String(m.opened || m.created_at || today()).slice(0, 10);
+  const b = openModal("Bill for a period", `<p class="muted" style="margin-top:0">Choose the dates. Vellum gathers the time already recorded and finds every email, letter, document and note that no one has recorded time for, with fair units for each. Open any document to check it.</p>
+    <div class="row" style="align-items:flex-end"><div><label>From</label><input type="date" id="pbs" value="${start}" max="${today()}"></div>
+    <div><label>To</label><input type="date" id="pbe" value="${today()}" max="${today()}"></div><div style="flex:0"><button id="pbfind">Gather the work</button></div></div><div id="pbout"></div>`, { wide: true });
+  const out = b.querySelector("#pbout");
+  b.querySelector("#pbfind").onclick = async (e) => {
+    const btn = e.target, s = b.querySelector("#pbs").value, en = b.querySelector("#pbe").value;
+    btn.disabled = true; btn.textContent = "Reading the file…"; out.innerHTML = `<p class="muted">This takes up to a minute for a busy period.</p>`;
+    try {
+      const r = await api(`/api/matters/${m.id}/period-work`, { method: "POST", body: { start: s, end: en } });
+      if (!r.items.length) { out.innerHTML = `<p class="muted">Nothing on the file between these dates.</p>`; return; }
+      const rec = r.items.filter((x) => x.kind === "recorded").length, fnd = r.items.length - rec;
+      const who = (x) => `<select class="pbwho" ${x.kind === "recorded" ? "disabled" : ""}>${(r.staff.includes(x.who) ? r.staff : [x.who, ...r.staff]).map((n) => `<option ${n === x.who ? "selected" : ""}>${esc(n)}</option>`).join("")}</select>`;
+      out.innerHTML = `<p class="small" style="margin:14px 0 6px">${[rec ? `${rec} already recorded` : "", fnd ? `${fnd} found on the file that no one recorded` : ""].filter(Boolean).join(", ")}.
+        ${r.guessed ? ` <span class="chk">The AI wasn't available, so the units are Vellum's usual defaults. Check each one.</span>` : ""}</p>
+        <div class="pick tall" style="max-height:48vh"><table class="sugg pbtable"><tr><th></th><th>Date</th><th>By</th><th>Work done</th><th class="num">Units</th><th class="num">Value</th></tr>
+        ${r.items.map((x, i) => `<tr data-i="${i}" class="${x.kind}"><td><input type="checkbox" checked></td><td class="nowrap small">${ukDate(x.date)}</td><td>${who(x)}</td>
+          <td><input class="desc" value="${esc(x.description)}"><div class="muted small">${x.kind === "recorded" ? "Recorded" : "Not recorded yet"}${x.doc_id ? ` · <button type="button" class="link" data-pbdoc="${i}">${esc(x.name || "Open the document")}</button>` : x.name ? ` · ${esc(x.name)}` : ""}</div></td>
+          <td class="num"><input type="number" min="1" max="999" value="${x.units}" style="width:64px"></td><td class="num pbval"></td></tr>`).join("")}</table></div>
+        <div class="stats" style="margin-top:12px" id="pbtot"></div>
+        <div class="row" style="margin-top:10px"><label class="tick"><input type="checkbox" id="pbvat" checked> Add VAT at 20% on fees</label><label class="tick"><input type="checkbox" id="pbsch" checked> Save a schedule of work in Word</label></div>
+        <div class="modal-foot"><span class="muted small">${r.cost_gbp ? `AI cost about £${r.cost_gbp.toFixed(2)}` : ""}</span><button id="pbmake">Make the draft bill</button></div>`;
+      const rows = () => [...out.querySelectorAll("tr[data-i]")].map((tr) => {
+        const x = r.items[+tr.dataset.i];
+        return { tr, x, on: tr.querySelector("input[type=checkbox]").checked, who: tr.querySelector(".pbwho").value,
+          description: tr.querySelector(".desc").value, units: +tr.querySelector("input[type=number]").value || 0 }; });
+      const total = () => {
+        let u = 0, v = 0;
+        rows().forEach((row) => { const pr = row.x.kind === "recorded" ? row.x.rate : (r.rates[row.who] ?? row.x.rate); const val = Math.round(row.units * 6 / 60 * pr);
+          row.tr.querySelector(".pbval").textContent = money(val); row.tr.classList.toggle("off", !row.on); if (row.on) { u += row.units; v += val; } });
+        const vat = out.querySelector("#pbvat").checked ? Math.round(v * 0.2) : 0;
+        out.querySelector("#pbtot").innerHTML = `<div><span>Units</span><b>${u}</b></div><div><span>Time</span><b>${Math.floor(u * 6 / 60)}h ${String((u * 6) % 60).padStart(2, "0")}m</b></div>
+          <div><span>Fees</span><b>${money(v)}</b></div><div><span>With VAT</span><b>${money(v + vat)}</b></div>`; };
+      out.oninput = total; out.onchange = total; total();
+      out.onclick = (ev) => { const d = ev.target.closest("[data-pbdoc]"); if (!d) return; const x = r.items[+d.dataset.pbdoc]; openDoc({ id: x.doc_id, filename: x.name || "", sensitive: x.sensitive }); };
+      out.querySelector("#pbmake").onclick = async (ev) => {
+        const items = rows().filter((row) => row.on).map((row) => ({ kind: row.x.kind, time_id: row.x.time_id, key: row.x.key, date: row.x.date, who: row.who, description: row.description, units: row.units }));
+        if (!items.length) return toast("Tick at least one item to bill", true);
+        if (items.some((x) => !x.description.trim())) return toast("Every line needs a description of the work", true);
+        ev.target.disabled = true; ev.target.textContent = "Making the bill…";
+        try {
+          const made = await api(`/api/matters/${m.id}/period-bill`, { method: "POST", body: { start: r.start, end: r.end, items, vat: out.querySelector("#pbvat").checked, schedule: out.querySelector("#pbsch").checked } });
+          closeModal(); toast(made.schedule_id ? "Draft bill made. The schedule of work is in Bills and accounts." : "Draft bill made.");
+          billEditor(m, made.id);
+        } catch (err) { toast(err.message, true); ev.target.disabled = false; ev.target.textContent = "Make the draft bill"; }
+      };
+    } catch (err) { out.innerHTML = `<div class="warnbox">${esc(err.message)}</div>`; }
+    finally { btn.disabled = false; btn.textContent = "Gather the work again"; }
+  };
+}
+
 // ---------- bills: draft, check, issue, send; credit notes and write-offs ----------
 function billState(i) {
   if (i.status === "draft") return ["Draft", "wait"];
@@ -3338,7 +3395,7 @@ function renderBundle(b, m) {
   app.innerHTML = `<div class="muted"><a href="#/matter/${m.id}/bundles">${esc(m.client.name)} · ${esc(m.title)}</a> › Bundle</div>
   <h1>${esc(b.name)}</h1><div class="sub">${esc(b.preset_label)} · ${b.hearing_date ? "Hearing " + ukDate(b.hearing_date) + " · " : ""}about ${total} pages of documents
    ${b.preset === "family" && total > 350 ? `<span class="owed"> · over the 350-page limit</span>` : ""}</div>
-  <div class="card"><div class="cmd"><input id="cmd" placeholder="Type or say what to do, e.g. “add passport to section C” or “move witness statement to the top of B”"><button class="secondary" id="mic" title="Dictate (uses your browser's speech service)">🎤</button><button id="run">Do it</button></div><div id="cmdmsg" class="muted" style="margin-top:6px"></div></div>
+  <div class="card"><div class="cmd"><input id="cmd" placeholder="Type or say what to do, e.g. “add passport to section C” or “move witness statement to the top of B”"><button class="secondary" id="mic" title="Dictate (uses your browser's speech service)" aria-label="Dictate">${ICON.mic}</button><button id="run">Do it</button></div><div id="cmdmsg" class="muted" style="margin-top:6px"></div></div>
   <div class="bundle"><div>
   ${b.sections.map((s) => { let k = 1; return `<div class="section"><div class="head"><span>Section ${s.letter}: <span contenteditable="true" class="sectitle" data-id="${s.id}">${esc(s.title)}</span></span><span class="muted">${s.items.length} docs</span></div>
     <ol data-section="${s.id}">${s.items.map((it) => { const [r, p] = pageRange(s, it, k); k += p; return `<li class="item" draggable="true" data-item="${it.id}">

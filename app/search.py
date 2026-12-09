@@ -21,6 +21,25 @@ def init():
                   "document_id UNINDEXED, matter_id UNINDEXED, filename, body, tokenize='porter unicode61')")
 
 
+def _docx_text(data: bytes) -> str:
+    """A Word document's words in reading order, tables included (schedules, chronologies, evidence tables)."""
+    import docx
+    body = docx.Document(io.BytesIO(data)).element.body
+    words = lambda el: "".join(t.text or "" for t in el.iter() if t.tag.endswith("}t"))
+    out = []
+    for el in body.iterchildren():
+        tag = el.tag.rsplit("}", 1)[-1]
+        if tag == "p":
+            out.append(words(el))
+        elif tag == "tbl":
+            for tr in el.iter():
+                if tr.tag.endswith("}tr"):
+                    cells = [" ".join(words(p) for p in tc.iter() if p.tag.endswith("}p")).strip()
+                             for tc in tr if tc.tag.endswith("}tc")]
+                    out.append(" | ".join(cells))
+    return "\n".join(out)
+
+
 def extract_text(d: dict) -> str:
     try:
         if d.get("ocr_name"):
@@ -31,8 +50,7 @@ def extract_text(d: dict) -> str:
             from pypdf import PdfReader
             return "\n".join((p.extract_text() or "") for p in PdfReader(io.BytesIO(data)).pages)
         if name.endswith(".docx"):
-            import docx
-            return "\n".join(p.text for p in docx.Document(io.BytesIO(data)).paragraphs)
+            return _docx_text(data)
         if name.endswith((".txt", ".csv", ".md")):
             return data.decode("utf-8", "replace")
         if name.endswith((".eml", ".msg")):
