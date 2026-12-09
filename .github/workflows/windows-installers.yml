@@ -198,4 +198,6 @@ jobs:
         run: |
           gh release delete latest --yes --cleanup-tag 2>$null
           $global:LASTEXITCODE = 0
-          gh release create latest (Get-ChildItem dist-installers\* -Include *.exe, *.yml, *.blockmap).FullName --title "Vellum 0.1.${{ github.run_number }}" --notes "Test build from ${{ github.sha }}. Use made-up data only." --prerelease --target ${{ github.sha }}
+          # only what people download, plus the old-name copy the nightly updater on installed PCs looks for
+          $files = "Vellum-Main-PC-Setup.exe", "Vellum-App-Setup.exe", "Casebook-Main-PC-Setup.exe" | ForEach-Object { (Resolve-Path "dist-installers\$_").Path }
+          gh release create latest $files --title "Vellum 0.1.${{ github.run_number }}" --notes "Test build from ${{ github.sha }}. Use made-up data only." --prerelease --target ${{ github.sha }}

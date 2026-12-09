@@ -112,7 +112,7 @@ try {
 
   if (-not $quiet) { Log "Version $latest is ready; will install tonight"; exit 0 }
 
-  $asset = $rel.assets | Where-Object { $_.name -eq "Casebook-Main-PC-Setup.exe" } | Select-Object -First 1
+  $asset = $rel.assets | Where-Object { $_.name -in @("Vellum-Main-PC-Setup.exe", "Casebook-Main-PC-Setup.exe") } | Sort-Object { $_.name -ne "Vellum-Main-PC-Setup.exe" } | Select-Object -First 1
   if (-not $asset) { throw "Installer missing from release" }
   $exe = Join-Path $Dir "Casebook-Main-PC-Setup-$latest.exe"
   $dl = $headers.Clone(); $dl["Accept"] = "application/octet-stream"
