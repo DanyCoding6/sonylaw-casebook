@@ -433,7 +433,7 @@ def _s(title, when="open", days=2, who="acting", urgent=False, rule=None, paid=F
 
 START = [
     _s("Send the client care letter and terms of business", days=1),
-    _s("Check ID and complete the client due diligence (Risk and compliance)", days=2),
+    _s("Check ID and complete the client due diligence (Compliance page)", days=2),
     _s("Ask the client for money on account", days=2, paid=True),
 ]
 HO_APP = START + [
@@ -532,7 +532,7 @@ FAMILY = START + [
 ]
 PROTECT = [
     _s("Prepare the application and statement, and consider asking for the order without notice", days=1, urgent=True),
-    _s("Check ID and complete the client due diligence (Risk and compliance)", days=2),
+    _s("Check ID and complete the client due diligence (Compliance page)", days=2),
     _s("Send the client care letter and terms of business", days=2),
     _s("Arrange personal service of the order on the respondent", "Order made", 1, urgent=True),
     _s("Send the client the order and explain what to do if it is broken", "Order made", 1),

@@ -169,6 +169,10 @@ $("#themebtn").onclick = (e) => {
   setTimeout(() => document.addEventListener("click", hideMenu, { once: true }));
 };
 $("#logout").onclick = async () => { await api("/api/logout", { method: "POST" }); showLogin(); };
+$("#who").onclick = (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); showMenu(r.left, r.top - 132, [
+  { label: "Vellum on your phone", fn: () => (location.hash = "#/phone") },
+  { label: "Page colour…", fn: () => $("#themebtn").click() },
+  { label: "Sign out", fn: () => $("#logout").click() }]); };
 $("#search").onfocus = $("#search").onclick = () => { $("#search").blur(); openPalette(""); };
 window.onhashchange = () => { document.body.classList.remove("menu-open"); route(); };
 $("#menu").onclick = () => document.body.classList.toggle("menu-open");
@@ -196,7 +200,7 @@ $("#menu").onclick = () => document.body.classList.toggle("menu-open");
 $("#scrim").onclick = () => document.body.classList.remove("menu-open");
 function markNav() {
   const first = (location.hash.slice(2).split(/[/?]/)[0]) || "";
-  const sect = ["matter", "bundle", "doc", "new", "agent", "review"].includes(first) ? "matters" : first === "import" ? "staff" : first;
+  const sect = ["matter", "bundle", "doc", "new", "agent", "review"].includes(first) ? "matters" : ["import", "howwework"].includes(first) ? "staff" : first;
   document.querySelectorAll("#side nav a").forEach((a) => a.classList.toggle("on", a.dataset.nav === sect));
 }
 
@@ -563,7 +567,8 @@ async function viewClaude() {
 async function refreshMailCount() {
   if (!document.body.classList.contains("authed")) return;
   try { const r = await api("/api/mail/count", { bg: true }); const b = $("#mailcount"); b.hidden = !r.unfiled; b.textContent = r.unfiled; } catch {}
-  try { const r = await api("/api/tocheck/count", { bg: true }); const b = $("#checkcount"); b.hidden = !r.count; b.textContent = r.count; } catch {}
+  try { const r = await api("/api/tocheck/count", { bg: true }); const b = $("#checkcount"); b.hidden = !r.count; b.textContent = r.count;
+    $("#checklink").hidden = !r.count && !location.hash.startsWith("#/check"); } catch {}
   try { const r = await api("/api/todo/count", { bg: true }); const b = $("#todocount"); b.hidden = !r.count; b.textContent = r.count; } catch {}
   try { const r = await api("/api/enquiries?status=open"); const b = $("#enqcount"); b.hidden = !r.due; b.textContent = r.due; } catch {}
 }
@@ -602,7 +607,7 @@ async function viewCheck() {
 async function viewHowWeWork() {
   const h = await api("/api/howwework");
   const ro = h.can_edit ? "" : "readonly";
-  app.innerHTML = `<h1>How we work</h1>
+  app.innerHTML = `${ME.role === "admin" ? `<div class="crumb"><a href="#/staff">Settings</a> › How we work</div>` : ""}<h1>How we work</h1>
   <p class="sub">Every AI job in Vellum reads this first, so drafts come out the way the firm does things. Write it as you would brief a new trainee.
   ${h.can_edit ? "Changes take effect straight away." : "Only the principal can change it."}</p>
   ${h.sections.map((x) => `<div class="card"><h3 style="margin-top:0">${esc(x.title)}</h3><p class="muted small">${esc(x.hint)}</p>
@@ -1090,7 +1095,7 @@ async function viewCompliance() {
   const tbl = (head, rows, empty) => rows.length ? `<table><tr>${head.map((h) => `<th>${h}</th>`).join("")}</tr>${rows.join("")}</table>` : `<p class="muted" style="padding:14px 18px;margin:0">${empty}</p>`;
   const ml = (x, id = x.matter_id ?? x.id) => x.ref ? `<a href="#/matter/${id}">${esc(x.ref)}</a>` : `<span class="muted">Firm</span>`;
   const n = (v, bad) => `<b class="${v && bad ? "owed" : ""}">${v}</b>`;
-  app.innerHTML = `<div class="mhead"><div class="grow"><h1>Risk and compliance</h1><p class="sub">The registers and checks the SRA expects, in one place. Anything in red needs doing.</p></div>
+  app.innerHTML = `<div class="mhead"><div class="grow"><h1>Compliance</h1><p class="sub">The registers and checks the SRA expects, in one place. Anything in red needs doing.</p></div>
     <div style="display:flex;gap:8px;margin-top:16px"><button class="secondary" id="gcomp">Log a complaint</button><button class="secondary" id="gund">Record an undertaking</button></div></div>
   <div class="stats"><div><span>Open complaints</span>${n(r.complaints.length, r.complaints.some((c) => c.overdue))}</div>
     <div><span>Open undertakings</span>${n(r.undertakings.length, r.undertakings.some((c) => c.overdue))}</div>
@@ -1466,7 +1471,7 @@ async function viewNew() {
 }
 
 // ---------- matter ----------
-const TABS = [["overview", "Matter and correspondence"], ["work", "Tasks & time"], ["accounts", "Money"], ["bundles", "Bundles"], ["ai", "AI agents"], ["activity", "Activity log"]];
+const TABS = [["overview", "File"], ["work", "Tasks and time"], ["accounts", "Money"], ["bundles", "Bundles"], ["ai", "AI help"], ["activity", "History"]];
 
 async function viewMatter(id, tab) {
   let m;
@@ -1480,11 +1485,12 @@ async function viewMatter(id, tab) {
       <span>${esc(m.fee_earner || "")}</span><span class="pill ${m.status === "Open" ? "good" : ""}">${esc(m.status)}</span>
       ${m.access && m.access.restricted ? `<button class="pill lockpill" id="lockpill" title="Only ${esc(m.access.people.map((p) => p.name).join(", "))} can see this matter">${LOCK_SVG} Restricted</button>` : ""}
       ${m.owed > 0 ? `<span class="owed">${money(m.owed)} owed</span>` : ""}</div></div>
-    <div class="mh-actions"><button class="secondary" id="timer">${timerLabel(id)}</button><button id="askclaude">Ask Claude</button><button class="icon" id="mmore" title="More"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg></button></div></div>
+    <div class="mh-actions"><button class="secondary" id="dictate" title="Speak a file note: Vellum types it up for you to check">Dictate</button><button class="secondary" id="timer">${timerLabel(id)}</button><button id="askclaude">Ask Claude</button><button class="icon" id="mmore" title="More"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg></button></div></div>
   ${m.status === "Closed" ? `<div class="notebox" style="margin:0 0 14px">This file was closed on ${ukDate(m.closed_at)}${m.closed_by ? " by " + esc(m.closed_by) : ""}. Keep it until <b>${ukDate(m.destroy_after)}</b>${m.destroyed_at ? `. Documents destroyed on ${ukDate(m.destroyed_at)}.` : ", then it can be destroyed from Risk and compliance."}</div>` : ""}
   <div class="tabs">${TABS.map(([k, l]) => `<a href="#/matter/${id}/${k}" class="${k === tab ? "on" : ""}">${l}${k === "overview" ? ` (${m.documents.length + m.notes.length})` : ""}</a>`).join("")}</div>
   <div id="tab"></div>`;
   $("#timer").onclick = () => toggleTimer(m);
+  $("#dictate").onclick = () => startMeeting(m, "note");
   MREF[m.id] = m.ref;
   $("#askclaude").onclick = async (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect();
     const firm = (await api("/api/claude-jobs").catch(() => [])).filter((j) => j.matter);
@@ -1857,24 +1863,27 @@ function openDoc(d) {
   else window.open(`/api/documents/${d.id}/file`, "_blank", "noopener");
 }
 function newMenu(m) {
-  return ["Create",
-    { label: "New document with AI, in our style", fn: () => newAIDocument(m, {}) },
+  const upload = () => { const i = document.createElement("input"); i.type = "file"; i.multiple = true; i.onchange = () => uploadFiles(m.id, i.files, CORR.folder === "__notes" ? "" : CORR.folder); i.click(); };
+  return ["Write",
     { label: "Letter from a template", fn: () => letterFromTemplate(m, null) },
-    { label: "New email (opens in Outlook)", fn: () => newEmail(m, {}) },
-    { label: "Take notes of a meeting or call", fn: () => startMeeting(m) },
-    { label: "Comment or file note", fn: () => newComment(m) },
-    { label: "Fill a court, tribunal or Home Office form", fn: () => formsPicker(m) },
+    { label: "Email (opens in Outlook)", fn: () => newEmail(m, {}) },
+    { label: "Court, tribunal or Home Office form", fn: () => formsPicker(m) },
+    { label: "Any document, drafted by AI in our style", fn: () => newAIDocument(m, {}) },
+    "-", "Notes",
+    { label: "Dictate a file note", fn: () => startMeeting(m, "note") },
+    { label: "Notes of a meeting or call", fn: () => startMeeting(m) },
+    { label: "Type a file note", fn: () => newComment(m) },
     "-", "Add",
-    { label: "Import files from this computer", fn: () => { const i = document.createElement("input"); i.type = "file"; i.multiple = true; i.onchange = () => uploadFiles(m.id, i.files, CORR.folder === "__notes" ? "" : CORR.folder); i.click(); } },
-    { label: "Record time", fn: () => quickTime(m) },
+    { label: "Files from this computer", fn: upload },
+    { label: "Bundle for court or tribunal", fn: () => (location.hash = `#/matter/${m.id}/bundles`) },
+    { label: "Time", fn: () => quickTime(m) },
+    { label: "Folder", fn: () => newFolder(m) },
+    "-", "Ask AI",
+    { label: "Where does this matter stand?", fn: () => askAssistant(m.id, "Read the whole file and tell me where this matter stands: what has happened, what is outstanding, and the next deadline.") },
+    { label: "What's missing from the file?", fn: () => askAssistant(m.id, MISSING_PROMPT) },
+    { label: "What are the client's options?", fn: () => askAssistant(m.id, OPTIONS_PROMPT(0, "")) },
     { label: "Work out time from the file", fn: () => timeFromFile(m) },
-    { label: "New folder", fn: () => newFolder(m) },
-    "-", "AI",
-    { label: "Ask Claude about this matter", fn: () => askAssistant(m.id, "Read the whole file and tell me where this matter stands: what has happened, what is outstanding, and the next deadline.") },
-    { label: "What's missing from the file? (checklist and email)", fn: () => askAssistant(m.id, MISSING_PROMPT) },
-    { label: "What are the client's options? (advice and email)", fn: () => askAssistant(m.id, OPTIONS_PROMPT(0, "")) },
-    { label: "Convert money to pounds (OANDA)", fn: () => currencyTool(m) },
-    { label: "Summarise the whole matter", fn: () => { sessionStorage.setItem("aiPreset", JSON.stringify({ task: "matter_summary", auto: true })); location.hash = `#/matter/${m.id}/ai`; } }];
+    { label: "Convert money to pounds", fn: () => currencyTool(m) }];
 }
 function docMenu(m, d, folders) {
   const ai = (task) => () => { sessionStorage.setItem("aiPreset", JSON.stringify({ did: d.id, task, autorun: true })); location.hash = `#/matter/${m.id}/ai`; };
@@ -3044,10 +3053,13 @@ async function viewPhone() {
 }
 
 // ---------- staff & backups (admin only) ----------
-const SET_SECS = [["firm", "Firm details"], ["people", "Staff and rates"], ["templates", "Letter templates"], ["clientupdates", "Client updates"], ["todolists", "To-do lists"], ["connections", "AI and connections"], ["backups", "Backups and updates"], ["moving", "Moving from another system"]];
+const SET_SECS = [["firm", "Your firm"], ["people", "Staff and rates"], ["billing", "Bills and client money"], ["templates", "Letter templates"],
+  ["howwework", "How we work"], ["todolists", "Usual to-dos"], ["clientupdates", "Client updates"], ["technical", "Technical set-up"]];
+const SET_OLD = { connections: "technical", backups: "technical", moving: "technical" };
 let SET_SEC = "firm";
 async function viewStaff(sec) {
-  if (sec) SET_SEC = sec;
+  if (sec) SET_SEC = SET_OLD[sec] || sec;
+  if (SET_SEC === "howwework") { SET_SEC = "firm"; location.hash = "#/howwework"; return; }
   if (!SET_SECS.some(([k]) => k === SET_SEC)) SET_SEC = "firm";
   const [st, bk, fs, tpls, fields] = await Promise.all([api("/api/staff"), api("/api/admin/backup"), api("/api/admin/settings"), api("/api/templates"), api("/api/templates/fields")]);
   const save = `<div class="set-save"><button>Save changes</button></div>`;
@@ -3058,11 +3070,11 @@ async function viewStaff(sec) {
         <div class="row"><div><label>Phone</label><input name="firm_phone" value="${esc(fs.firm_phone || "")}" placeholder="Shown to clients on the portal"></div><div><label>Email</label><input name="firm_email" type="email" value="${esc(fs.firm_email || "")}" placeholder="Shown to clients on the portal"></div></div>
         <label>Address</label><textarea name="firm_address" rows="3">${esc(fs.firm_address)}</textarea>
         <label>Bank details for invoices</label><textarea name="firm_bank" rows="3">${esc(fs.firm_bank)}</textarea></div>
-      <div class="set-card"><h3>Billing and files</h3>
+      ${save}</form>`,
+    billing: `<form id="ff" data-nomic>
+      <div class="set-card"><h3>Bills and files</h3>
         <div class="row"><div><label>Standard hourly rate £ (for anyone without their own)</label><input name="hourly_rate" type="number" step="0.01" value="${esc(fs.hourly_rate)}"></div><div><label>Invoice numbers start after</label><input name="invoice_start" type="number" value="${esc(fs.invoice_start || "1000")}"></div><div><label>Keep closed files for (years)</label><input name="retention_years" type="number" min="1" max="100" value="${esc(fs.retention_years || "6")}"></div></div>
         <div class="row"><div><label>Who issues bills</label><select name="bills_need_approval"><option value="" ${fs.bills_need_approval === "1" ? "" : "selected"}>Whoever drafts them</option><option value="1" ${fs.bills_need_approval === "1" ? "selected" : ""}>A manager checks and issues every bill</option></select></div><div></div><div></div></div></div>
-      <div class="set-card"><h3>Signing in</h3><p class="set-sub">Everyone signs in with a password and a 6-digit code from their phone, and must sign in again at least every 12 hours.</p>
-        <div class="row"><div><label>Sign out after this many minutes without use</label><input name="idle_minutes" type="number" min="5" max="480" value="${esc(fs.idle_minutes || "60")}"></div><div></div></div></div>
       <div class="set-card"><h3>Client account payments</h3><p class="set-sub">Payments out of client account of this amount or more wait until a second person approves them. Staff payments need an admin; an admin's payment needs anyone else. Use 0 to switch this off.</p>
         <div class="row"><div><label>Second approval for payments of £ or more</label><input name="payment_approval_over" type="number" min="0" step="1" value="${esc(fs.payment_approval_over || "1000")}"></div><div></div></div></div>
       ${save}</form>`,
@@ -3079,7 +3091,10 @@ async function viewStaff(sec) {
         <details><summary>All the fields you can use</summary><table>${Object.entries(fields).map(([k, v]) => `<tr><td><code>{{${k}}}</code></td><td>${esc(v)}</td></tr>`).join("")}</table></details></div>
       ${tpls.length ? `<div class="set-card flush"><table><tr><th>Template</th><th>Added by</th><th></th></tr>${tpls.map((t) => `<tr><td><b>${esc(t.name)}</b></td><td class="muted">${esc(t.uploaded_by)}</td><td class="right"><button class="link" data-call="delTpl" data-a1="${t.id}">Remove</button></td></tr>`).join("")}</table></div>` : ""}
       <div class="set-card"><h3>Add a template</h3><form id="tplf" class="row"><div><label>Template name</label><input name="name" required placeholder="e.g. Client care letter"></div><div><label>Word file (.docx)</label><input name="file" type="file" accept=".docx" required></div><div style="flex:0"><button>Add template</button></div></form></div>`,
-    connections: `<div class="set-card"><h3>Health check</h3><div class="health"><div><i class="${bk.ocr ? "hc-ok" : "hc-warn"}"></i>Reading scanned documents<b>${bk.ocr ? "Working" : "Not installed"}</b></div><div><i class="${bk.ai ? "hc-ok" : "hc-warn"}"></i>AI<b>${bk.ai ? "On" : "Off: add the key below"}</b></div><div><i class="${bk.voice ? "hc-ok" : "hc-warn"}"></i>Speaking and voice notes<b>${bk.voice ? "Working" : "Not installed"}</b></div><div><i class="${fs.address_api_key ? "hc-ok" : "hc-warn"}"></i>Address lookup<b>${fs.address_api_key ? "Full addresses" : "Postcodes only"}</b></div></div></div>
+    technical: `<p class="set-sub" style="margin-top:-6px">For whoever looks after Vellum's set-up. Day-to-day work never needs this page.</p><form id="ff" data-nomic>
+      <div class="set-card"><h3>Signing in</h3><p class="set-sub">Everyone signs in with a password and a 6-digit code from their phone, and must sign in again at least every 12 hours.</p>
+        <div class="row"><div><label>Sign out after this many minutes without use</label><input name="idle_minutes" type="number" min="5" max="480" value="${esc(fs.idle_minutes || "60")}"></div><div></div></div></div>
+      ${save}</form><div class="set-card"><h3>Health check</h3><div class="health"><div><i class="${bk.ocr ? "hc-ok" : "hc-warn"}"></i>Reading scanned documents<b>${bk.ocr ? "Working" : "Not installed"}</b></div><div><i class="${bk.ai ? "hc-ok" : "hc-warn"}"></i>AI<b>${bk.ai ? "On" : "Off: add the key below"}</b></div><div><i class="${bk.voice ? "hc-ok" : "hc-warn"}"></i>Speaking and voice notes<b>${bk.voice ? "Working" : "Not installed"}</b></div><div><i class="${fs.address_api_key ? "hc-ok" : "hc-warn"}"></i>Address lookup<b>${fs.address_api_key ? "Full addresses" : "Postcodes only"}</b></div></div></div>
       <div class="set-card"><h3>AI</h3><p class="set-sub">The firm's key from console.anthropic.com. Vellum shows what each AI job costs.</p>
         <form id="kf" class="row"><div><label>AI key</label><input name="key" type="password" placeholder="${bk.ai ? "Saved. Paste a new one to replace it" : "sk-ant-…"}"></div><div style="flex:0"><button>Save</button></div></form></div>
       <div class="set-card"><h3>Address lookup</h3><p class="set-sub">Type part of an address in any address box and pick it from the list. Without a key, Vellum completes the postcode only. With an <a href="https://ideal-postcodes.co.uk" target="_blank" rel="noopener">Ideal Postcodes</a> key it finds full Royal Mail addresses. Searching is free; each address you pick uses one credit (about 4p). Only the words typed in the box are sent.</p>
@@ -3106,8 +3121,8 @@ async function viewStaff(sec) {
   };
   const title = SET_SECS.find(([k]) => k === SET_SEC)[1];
   app.innerHTML = `<div class="set">
-    <aside class="set-nav"><h1>Settings</h1>${SET_SECS.map(([k, l]) => `<a href="#/staff/${k}" class="${k === SET_SEC ? "on" : ""}">${l}</a>`).join("")}</aside>
-    <section class="set-main"><h2>${title}</h2>${S[SET_SEC]}</section></div>`;
+    <aside class="set-nav"><h1>Settings</h1>${SET_SECS.map(([k, l]) => `<a href="${k === "howwework" ? "#/howwework" : "#/staff/" + k}" class="${k === SET_SEC ? "on" : ""}">${l}</a>`).join("")}</aside>
+    <section class="set-main"><h2>${title}</h2>${SET_SEC === "technical" ? S.technical + S.backups + S.moving : S[SET_SEC]}</section></div>`;
   const on = (id, ev, fn) => { const el = $("#" + id); if (el) el[ev] = fn; };
   on("ff", "onsubmit", async (e) => { e.preventDefault(); try { await api("/api/admin/settings", { method: "POST", body: Object.fromEntries(new FormData(e.target)) }); toast("Saved"); } catch (err) { toast(err.message, true); } });
   on("adf", "onsubmit", async (e) => { e.preventDefault(); const v = e.target.address_api_key.value.trim(); if (!v) return toast("Paste the key first", true);
@@ -3941,7 +3956,8 @@ function topActions() {
   $("#tbell").onclick = () => { TODAY.side = "alerts"; if (location.hash === "#/" || location.hash === "") viewToday(); else location.hash = "#/"; };
   $("#tcreate").onclick = (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); showMenu(r.right - 240, r.bottom + 6, [
     { label: "New matter", fn: () => (location.hash = "#/new") },
-    { label: "Take notes of a meeting or call", fn: () => startMeeting() },
+    { label: "Dictate a file note", fn: () => startMeeting(null, "note") },
+    { label: "Notes of a meeting or call", fn: () => startMeeting() },
     { label: "New enquiry", fn: () => newEnquiry() },
     { label: "New to-do", fn: () => quickTodo() },
     { label: "Record time", fn: () => pickMatterThen((id) => quickTime({ id })) },
