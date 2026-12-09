@@ -1619,6 +1619,7 @@ async function tabOverview(el, m) {
       ${kv("Date of birth", c.dob ? ukDate(c.dob) : "")}${kv("Nationality", c.nationality)}${kv("Language", c.language)}
       ${kv("Home Office ref", c.ho_ref)}${kv("Passport", c.passport_no)}${kv("Address", c.address)}</section>
     ${m.status === "Open" || (m.progress && m.progress.needs.length) ? needsSection(m) : ""}
+    ${m.status === "Open" || (m.portal && m.portal.link) ? portalSection(m) : ""}
     <section class="dsec"><header><h4>People and organisations</h4><button class="link" id="addcard">+ Add</button></header>
       ${m.cards.length ? Object.entries(byRole).map(([role, ks]) => `<div class="role">${esc(role)}</div>${ks.map((k) => `
         <div class="cardrow"><div class="avatar sm">${esc(initials(k.organisation || k.name))}</div><div class="grow"><b>${esc(k.name)}</b>${k.organisation ? `<span class="muted"> · ${esc(k.organisation)}</span>` : ""}
@@ -1656,6 +1657,7 @@ async function tabOverview(el, m) {
   if ($("#addrev")) $("#addrev").onclick = () => reviewFile(m);
   if (m.status === "Open") wireProgress(el, m);
   wireNeeds(el, m);
+  wirePortal(el, m);
   el.querySelector("[data-client]").onclick = (e) => showMenu(e.clientX, e.clientY, [
     { label: "Send the client an update", fn: () => updateClient(m) },
     { label: "Email the client", fn: () => newEmail(m, { to: [c.email].filter(Boolean) }) },
@@ -1784,7 +1786,7 @@ function renderCorr(box, m) {
       <div class="corr-list" id="clist">
         ${items.length ? items.map((d) => `<div class="crow ${d.pinned ? "pinned" : ""} ${d.deletedItem ? "deleted" : ""}" data-id="${d.id}" data-note="${d.isNote ? 1 : ""}" tabindex="0">
           <span class="ic">${ICONS[docKind(d)]}</span>
-          <div class="nm"><div class="t">${d.pinned ? "📌 " : ""}${esc(d.filename)}${d.sensitive ? ` <span class="pill lock">Confidential</span>` : ""}${voicePill(d)}${d.versions ? ` <span class="pill">v${d.versions + 1}</span>` : ""}</div>
+          <div class="nm"><div class="t">${d.pinned ? "📌 " : ""}${esc(d.filename)}${d.sensitive ? ` <span class="pill lock">Confidential</span>` : ""}${voicePill(d)}${d.versions ? ` <span class="pill">v${d.versions + 1}</span>` : ""}${d.shared ? ` <span class="pill shared" title="The client can see this on the portal">Shared</span>` : ""}${/\(client portal\)$/.test(d.uploaded_by || "") ? ` <span class="pill fromclient">From the client</span>` : ""}</div>
             <div class="muted small">${esc(d.isNote ? (d.body || "").slice(0, 140) : (d.summary || "").split("\n")[0].slice(0, 140) || d.category || "")}</div></div>
           <div class="when muted small">${ukDate(d.uploaded_at.slice(0, 10))}<br>${esc(d.uploaded_by || "")}</div>
           <button class="dots" aria-label="Actions">⋯</button></div>`).join("")
@@ -1860,6 +1862,9 @@ function docMenu(m, d, folders) {
     { label: "Check a refusal letter", fn: ai("refusal_review") },
     { label: "Explain a bank statement", fn: ai("bank_statements") },
     { label: "Ask Claude about it", fn: () => askAssistant(m.id, `Read document id=${d.id} and tell me what it is, what matters in it, and anything we need to do.`) },
+    "-", "Client portal",
+    { label: d.shared ? "Stop sharing with the client" : "Share with the client", fn: () => shareDoc(m, d) },
+    { label: "Ask the client to sign…", fn: () => askToSign(m, d) },
     "-", "File it",
     { label: d.pinned ? "Unpin" : "Pin to the top", fn: () => patchDoc(d.id, { pinned: d.pinned ? 0 : 1 }) },
     { label: "Rename", fn: () => { const n = prompt("New name:", d.filename); if (n && n.trim()) patchDoc(d.id, { filename: n.trim() }); } },
@@ -2843,6 +2848,7 @@ async function viewStaff(sec) {
     firm: `<form id="ff" data-nomic>
       <div class="set-card"><h3>The firm</h3><p class="set-sub">Used on invoices, letters and the matter cover sheet.</p>
         <div class="row"><div><label>Firm name</label><input name="firm_name" value="${esc(fs.firm_name || "")}"></div><div><label>SRA number</label><input name="firm_sra" value="${esc(fs.firm_sra)}"></div><div><label>VAT number</label><input name="firm_vat" value="${esc(fs.firm_vat)}"></div></div>
+        <div class="row"><div><label>Phone</label><input name="firm_phone" value="${esc(fs.firm_phone || "")}" placeholder="Shown to clients on the portal"></div><div><label>Email</label><input name="firm_email" type="email" value="${esc(fs.firm_email || "")}" placeholder="Shown to clients on the portal"></div></div>
         <label>Address</label><textarea name="firm_address" rows="3">${esc(fs.firm_address)}</textarea>
         <label>Bank details for invoices</label><textarea name="firm_bank" rows="3">${esc(fs.firm_bank)}</textarea></div>
       <div class="set-card"><h3>Billing and files</h3>
@@ -3001,6 +3007,131 @@ function progressStrip(m) {
       <span class="dot">${k < i ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg>` : ""}</span><span class="lbl">${esc(s)}</span></button></li>`).join("")}</ol>
     <div class="prog-side"><div class="small ${p.update_due ? "owed" : "muted"}">${p.last_update_at ? `Client last updated ${daysAgo(p.days_since_update)}` : "No update sent to the client yet"}</div>
       <button class="secondary" id="sendupd">Update the client</button></div></section>`;
+}
+
+// ---------- client portal and e-signature ----------
+const PORTAL_PIN = {};   // the PIN is shown once, kept here only while this page is open
+const firstName = (m) => ((m.client && m.client.name) || "the client").split(" ")[0];
+
+function portalSection(m) {
+  const p = m.portal || { shared: [], signatures: [] }, l = p.link;
+  const fresh = PORTAL_PIN[m.id] && Date.now() - PORTAL_PIN[m.id].at < 30 * 60e3 ? PORTAL_PIN[m.id] : null;
+  const st = { waiting: ["", "Waiting"], signed: ["good", "Signed"], declined: ["bad", "Didn't sign"], cancelled: ["", "Cancelled"] };
+  const sigs = (p.signatures || []).filter((s) => s.status !== "cancelled" || Date.now() - new Date(s.requested_at.replace(" ", "T") + "Z") < 7 * 864e5);
+  return `<section class="dsec portal-sec"><header><h4>Client portal</h4>${l ? `<button class="dots" id="portalmenu" aria-label="More">⋯</button>` : ""}</header>
+    ${fresh ? `<div class="pinbox"><div class="small"><b>Give ${esc(firstName(m))} this PIN by phone or text.</b> Never in the same email as the link.</div>
+      <div class="pinrow"><span class="pinnum">${esc(fresh.pin.slice(0, 3))} ${esc(fresh.pin.slice(3))}</span><button class="secondary small" data-copy="${esc(fresh.pin)}">Copy PIN</button>
+      ${fresh.url ? `<button class="secondary small" data-copy="${esc(fresh.url)}">Copy link</button>` : ""}</div>
+      ${fresh.online === false ? `<div class="small warn-t">Vellum isn't on the internet yet, so the link only opens inside the office.</div>` : ""}
+      <div class="small muted">Shown only now. If it's lost, make a new PIN. <button class="link small" id="pindone">Done</button></div></div>` : ""}
+    ${!l ? `<p class="muted small" style="margin:2px 0 8px">Let ${esc(firstName(m))} follow the case, send what you've asked for and sign papers online, with a private link and a PIN.</p>
+        <button class="secondary wide" id="portalon">Set up the client portal</button>`
+      : `<div class="kv"><span>Status</span><div>${l.state === "on" ? `<span class="pill good">On</span>` : l.state === "locked" ? `<span class="pill bad">Locked</span>` : `<span class="pill">Expired</span>`}
+          <div class="muted small">${l.state === "locked" ? "Too many wrong PINs. Give a new PIN to unlock it." : l.last_used_at ? `Last opened ${ukDate(l.last_used_at.slice(0, 10))}` : "Not opened yet"}${l.state === "on" ? ` · works until ${ukDate(l.expires_at.slice(0, 10))}` : ""}</div></div></div>
+        ${p.shared.length ? `<div class="kv"><span>Shared</span><div>${p.shared.length} document${p.shared.length === 1 ? "" : "s"}<div class="muted small">${esc(p.shared.slice(0, 3).map((x) => x.filename).join(", "))}${p.shared.length > 3 ? "…" : ""}</div></div></div>` : ""}`}
+    ${sigs.length ? `<div class="role">Signing</div>${sigs.map((s) => `<div class="cardrow sigrow"><div class="grow"><div>${esc(s.title)}</div>
+        <div class="muted small"><span class="pill ${st[s.status][0]}">${st[s.status][1]}</span> ${s.status === "signed" ? ukDate((s.signed_at || "").slice(0, 10)) : "sent " + ukDate(s.requested_at.slice(0, 10))}</div></div>
+        <button class="dots" data-sig="${s.id}" aria-label="More">⋯</button></div>`).join("")}` : ""}
+    ${l ? `<p class="muted small" style="margin:8px 0 0">Share or send a document to sign from its ⋯ menu.</p>` : ""}
+  </section>`;
+}
+
+function wirePortal(el, m) {
+  const on = el.querySelector("#portalon");
+  if (on) on.onclick = () => portalSetUp(m);
+  const pb = el.querySelector(".pinbox");
+  if (pb && PORTAL_PIN[m.id].scroll) { PORTAL_PIN[m.id].scroll = false; setTimeout(() => pb.scrollIntoView({ block: "center", behavior: "smooth" }), 50); }
+  const done = el.querySelector("#pindone");
+  if (done) done.onclick = () => { delete PORTAL_PIN[m.id]; route(); };
+  const pm = el.querySelector("#portalmenu");
+  if (pm) pm.onclick = (e) => showMenu(e.clientX, e.clientY, [
+    { label: "Give a new PIN (same link)", fn: async () => {
+      try { const r = await api(`/api/matters/${m.id}/portal/pin`, { method: "POST" }); PORTAL_PIN[m.id] = { pin: r.pin, at: Date.now(), scroll: true }; toast("New PIN made. The old one no longer works."); route(); } catch (err) { toast(err.message, true); } } },
+    { label: "New link and PIN…", fn: () => { if (confirm(`Make a new link? The link ${firstName(m)} has now will stop working.`)) portalSetUp(m); } },
+    { label: "Check a signed copy…", fn: () => checkSignedCopy() },
+    "-", { label: "Turn off the portal", danger: true, fn: async () => {
+      if (!confirm(`Turn off the portal? ${firstName(m)}'s link stops working straight away. Documents and signatures stay on the file.`)) return;
+      await api(`/api/matters/${m.id}/portal`, { method: "DELETE" }); delete PORTAL_PIN[m.id]; toast("Portal turned off"); route(); } }]);
+  el.querySelectorAll("[data-sig]").forEach((b) => (b.onclick = (e) => {
+    const s = m.portal.signatures.find((x) => x.id === +b.dataset.sig);
+    showMenu(e.clientX, e.clientY, [
+      { label: "Signing record", fn: () => signingRecord(s.id) },
+      ...(s.signed_document_id ? [{ label: "Open the signed copy", fn: () => openDoc({ id: s.signed_document_id, filename: s.title + ".pdf" }) }] : []),
+      ...(s.status === "waiting" ? ["-", { label: "Cancel signing", danger: true, fn: async () => {
+        if (!confirm("Cancel this? The client won't be able to sign it.")) return;
+        try { await api(`/api/signatures/${s.id}`, { method: "DELETE" }); route(); } catch (err) { toast(err.message, true); } } }] : [])]);
+  }));
+}
+
+async function portalSetUp(m) {
+  try {
+    const r = await api(`/api/matters/${m.id}/portal`, { method: "POST" });
+    PORTAL_PIN[m.id] = { pin: r.pin, url: r.url, online: r.online, at: Date.now(), scroll: true };
+    sendToClient(m, r.draft, { kind: "portal", title: `Email the link to ${firstName(m)}` });
+    const ft = document.querySelector(".modal .sf-foot");
+    if (ft) ft.insertAdjacentHTML("beforebegin", `<div class="notebox small" style="margin-top:10px">The PIN is <b>not</b> in this email. Once you close this, the PIN is shown on the matter page for you to give ${esc(firstName(m))} by phone or text.</div>`);
+    route();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function shareDoc(m, d) {
+  try {
+    const r = await api(`/api/documents/${d.id}/share`, { method: "POST", body: { shared: !d.shared } });
+    toast(r.shared ? (r.portal ? `Shared. ${firstName(m)} can open it on the portal.` : "Shared. Set up the client portal so the client can see it.") : "No longer shared with the client");
+    route();
+  } catch (e) { toast(e.message, true); }
+}
+
+function askToSign(m, d) {
+  const b = openModal("Ask the client to sign", `<form class="form" id="asf" data-nomic>
+    <label>What it is</label><input name="title" value="${esc(d.filename.replace(/\.[^.]+$/, ""))}" maxlength="150" required>
+    <label>A note for ${esc(firstName(m))} <span class="muted">(optional)</span></label>
+    <textarea name="message" rows="3" maxlength="1000" placeholder="For example: Please read and sign our client care letter so we can start work."></textarea>
+    ${/\.pdf$/i.test(d.filename) ? "" : `<p class="small muted">Vellum makes a PDF copy for signing, so nobody can change it afterwards.</p>`}
+    <div class="notebox small">For client care letters, terms of business, authorities and statements. Not for deeds, or anything that must be signed in front of a witness.</div>
+    <div class="modal-foot"><button>Send for signing</button></div></form>`);
+  b.querySelector("#asf").onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.target, btn = f.querySelector("button"); btn.disabled = true;
+    try {
+      const r = await api(`/api/documents/${d.id}/sign-request`, { method: "POST", body: { title: f.title.value, message: f.message.value } });
+      closeModal();
+      toast(r.portal ? `Ready for ${firstName(m)} to sign on the portal. Let them know.` : "Ready to sign. Set up the client portal so the client can sign it.");
+      route();
+    } catch (err) { toast(err.message, true); btn.disabled = false; }
+  };
+}
+
+async function signingRecord(sid) {
+  let r;
+  try { r = await api(`/api/signatures/${sid}`); } catch (e) { return toast(e.message, true); }
+  const words = { waiting: "Waiting to be signed", signed: "Signed", declined: "The client didn't sign", cancelled: "Cancelled" };
+  const b = openModal("Signing record", `<div class="sigrec">
+    ${kv("Document", r.title)}${kv("Reference", r.ref)}${kv("Status", words[r.status] + (r.declined_reason ? `: ${r.declined_reason}` : ""))}
+    ${r.status === "signed" ? kv("Signed by", r.signer_name) + kv("When", r.signed_when + " (UK time)") + kv("Signature", r.method === "typed" ? "Typed name" : "Typed name and drawn signature") +
+      kv("Identity", r.identified_by) + kv("Connection", r.ip || "") : ""}
+    <div class="kv"><span>Fingerprint</span><div><div class="mono">${esc(r.original_sha256)}</div><div class="muted small">of the document as sent</div>${r.signed_sha256 ? `<div class="mono" style="margin-top:6px">${esc(r.signed_sha256)}</div><div class="muted small">of the signed copy</div>` : ""}</div></div>
+    <h4 style="margin:14px 0 6px">History</h4>${r.events.map((e) => `<div class="kv"><span>${esc(e.when)}</span><div>${esc(e.detail || e.event)}${e.ip ? `<div class="muted small">${esc(e.ip)}</div>` : ""}</div></div>`).join("")}
+    <div class="modal-foot">${r.signed_document_id ? `<button id="sropen">Open the signed copy</button>` : ""}<button class="secondary" id="srcheck">Check a copy…</button></div></div>`, { wide: true });
+  const o = b.querySelector("#sropen"); if (o) o.onclick = () => openDoc({ id: r.signed_document_id, filename: r.title + ".pdf" });
+  b.querySelector("#srcheck").onclick = () => checkSignedCopy();
+}
+
+function checkSignedCopy() {
+  const b = openModal("Check a signed copy", `<p class="muted small">Choose a PDF someone sent you. Vellum checks whether it's exactly the copy that was signed, with nothing changed.</p>
+    <input type="file" id="ckf" accept=".pdf,application/pdf"><div id="ckout" style="margin-top:12px"></div>`);
+  b.querySelector("#ckf").onchange = async (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    const fd = new FormData(); fd.append("file", f);
+    const out = b.querySelector("#ckout"); out.innerHTML = `<p class="muted small">Checking…</p>`;
+    try {
+      const r = await api("/api/signatures/check", { method: "POST", body: fd });
+      out.innerHTML = r.match === "signed" ? `<div class="okbox">This is the signed copy of <b>${esc(r.title)}</b> (${esc(r.matter_ref || "")}), signed by ${esc(r.signer_name)} on ${esc(r.signed_when)}. Nothing has been changed.</div>`
+        : r.match === "original" ? `<div class="warnbox">This is the unsigned document that was sent for signing (${esc(r.title)}), not the signed copy.</div>`
+        : r.match === "hidden" ? `<div class="warnbox">This matches a document on a matter you can't see.</div>`
+        : `<div class="warnbox">No match. This isn't a copy signed through Vellum, or it has been changed since it was signed.</div>`;
+    } catch (err) { out.innerHTML = `<div class="warnbox">${esc(err.message)}</div>`; }
+  };
 }
 
 function needsSection(m) {

@@ -1181,3 +1181,15 @@ td.rag-red { box-shadow: inset 3px 0 0 var(--bad); background: rgba(163, 48, 42,
 .restricted-card .lockic svg { width: 34px; height: 34px; color: var(--muted); }
 .restricted-card h2 { font-family: var(--serif); margin: 10px 0 6px; }
 .card.payreq { border-left: 3px solid var(--warn); }
+/* client portal card */
+.pill.shared { background: var(--accent-soft); color: var(--accent-ink); }
+.pill.fromclient { background: var(--good-soft); color: var(--good); }
+.pinbox { border: 1px solid var(--gold); background: var(--warn-soft); border-radius: var(--r-sm); padding: 10px 12px; margin: 4px 0 10px; display: grid; gap: 6px; }
+.pinrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pinnum { font: 600 24px/1 var(--mono); letter-spacing: .08em; color: var(--ink); margin-right: 6px; }
+.pinbox button.small { height: 28px; padding: 0 10px; font-size: 12.5px; }
+.warn-t { color: var(--warn); }
+.sigrow { align-items: flex-start; }
+.sigrow .pill { margin-right: 2px; }
+.sigrec .kv > span { min-width: 175px; }
+.sigrec .mono { font-family: var(--mono); font-size: 11.5px; word-break: break-all; }

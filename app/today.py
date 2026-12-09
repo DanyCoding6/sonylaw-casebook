@@ -15,6 +15,18 @@ WORDS = {
     "matter_created": ("New matter", "opened a new matter"),
     "access_changed": ("Who can see it", "changed who can see the matter"),
     "restricted_opened": ("Restricted matter", "opened the restricted matter"),
+    "portal_set_up": ("Client portal", "set up the client portal"),
+    "portal_new_pin": ("Client portal", "gave the client a new portal PIN"),
+    "portal_turned_off": ("Client portal", "turned off the client portal"),
+    "portal_locked": ("Client portal locked", "locked the client portal"),
+    "portal_signed_in": ("Client portal", "opened the client portal"),
+    "portal_uploaded": ("From the client", "sent"),
+    "portal_message": ("Message from the client", "wrote:"),
+    "portal_signed": ("Signed by the client", "signed"),
+    "portal_declined": ("Client didn't sign", "declined to sign"),
+    "signature_requested": ("Sent for signing", "asked the client to sign"),
+    "signature_cancelled": ("Signing cancelled", "cancelled signing of"),
+    "document_shared": ("Shared with the client", "shared with the client:"),
     "deadline_worked_out": ("Deadline added", "worked out a deadline"),
     "matter_closed": ("File closed", "closed the file"),
     "matter_reopened": ("File reopened", "reopened the file"),
@@ -55,7 +67,7 @@ WORDS = {
     "meeting_note_saved": ("Meeting note filed", "filed"),
 }
 ALERT_ACTIONS = {k for k in WORDS if k not in ("login_failed", "login_failed_code", "settings_changed", "staff_added",
-                                               "staff_removed", "export_everything", "export_downloaded")}
+                                               "staff_removed", "export_everything", "export_downloaded", "portal_signed_in")}
 
 
 def _utcnow():
@@ -175,7 +187,7 @@ def priorities(u, check_count: int = 0) -> dict:
 
 def _row(a, names, matters):
     head, verb = WORDS.get(a["action"], (a["action"].replace("_", " ").capitalize(), a["action"].replace("_", " ")))
-    who = {"system": "Vellum", "assistant": "The AI"}.get(a["username"]) or names.get(a["username"], a["username"])
+    who = {"system": "Vellum", "assistant": "The AI", "client": "The client"}.get(a["username"]) or names.get(a["username"], a["username"])
     detail = "" if a["action"] in ("settings_changed", "staff_added", "staff_removed") else (a["detail"] or "").strip()
     if a["action"] in ("email_filed",) and detail:
         detail = detail.split(" (")[0].replace("in: ", "From the client or others: ").replace("out: ", "Sent: ")

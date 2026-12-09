@@ -15,7 +15,7 @@ from . import db, crypto, bundles, ai, commands, ocr, backup, search, emails, mi
 from . import ask as askv
 from . import export as exporter
 from . import currency as currency_mod
-from . import mcpserver, xero, compliance, address, calwatch, meetbot, agents, review, workflows, access
+from . import mcpserver, xero, compliance, address, calwatch, meetbot, agents, review, workflows, access, portal
 import urllib.parse
 
 app = FastAPI(title="Vellum", docs_url=None, redoc_url=None)
@@ -114,6 +114,7 @@ def _startup():
     agents.init()
     workflows.init()
     access.init()
+    portal.init()
     accounts.init_approvals()
     _sessions_init()
     meetings.init()
@@ -873,7 +874,7 @@ def make_invoice(mid: int, body: InvoiceIn, u=Depends(user)):
 
 # ---------- firm settings & letter templates ----------
 
-SETTING_KEYS = ("firm_name", "firm_address", "firm_sra", "firm_vat", "firm_bank", "hourly_rate", "invoice_start", "phone_url", "bookings_ics_url", "oanda_api_key", "retention_years", "address_api_key", "idle_minutes", "payment_approval_over")
+SETTING_KEYS = ("firm_name", "firm_address", "firm_sra", "firm_vat", "firm_bank", "hourly_rate", "invoice_start", "phone_url", "bookings_ics_url", "oanda_api_key", "retention_years", "address_api_key", "idle_minutes", "payment_approval_over", "firm_phone", "firm_email")
 
 
 @app.get("/api/admin/settings")
@@ -1468,7 +1469,8 @@ def get_matter(mid: int, u=Depends(user)):
     m = matter_or_404(mid)
     m["client"] = db.one("SELECT * FROM clients WHERE id=?", m["client_id"])
     m["documents"] = db.rows("SELECT id, filename, mime, size, category, sensitive, pages, uploaded_by, uploaded_at, summary, ocr_status, "
-                             "pinned, (SELECT COUNT(*) FROM document_versions v WHERE v.document_id=documents.id) AS versions "
+                             "pinned, (SELECT COUNT(*) FROM document_versions v WHERE v.document_id=documents.id) AS versions, "
+                             "EXISTS(SELECT 1 FROM portal_docs p WHERE p.document_id=documents.id) AS shared "
                              "FROM documents WHERE matter_id=? AND deleted_at IS NULL ORDER BY uploaded_at DESC, id DESC", mid)
     m["deleted_documents"] = db.rows("SELECT id, filename, category, deleted_at, deleted_by FROM documents "
                                      "WHERE matter_id=? AND deleted_at IS NOT NULL ORDER BY deleted_at DESC", mid)
@@ -1497,6 +1499,7 @@ def get_matter(mid: int, u=Depends(user)):
     for r in m["payment_requests"]:
         r["can_approve"], r["why_not"] = accounts.can_approve(r, u) if u else (False, "")
     m["access"] = {**{k: v for k, v in access.view(mid).items() if k != "staff"}, "can_change": access.can_change(mid, u)} if u else None
+    m["portal"] = portal.staff_view(mid)
     if u and m["access"]["restricted"]:
         access.log_opening(mid, u)
     m["banks_ready"] = bool(db.one("SELECT 1 FROM bank_accounts WHERE kind='client'")) and \
@@ -1558,7 +1561,8 @@ def guess_folder(filename: str, mime: str | None = None) -> str:
     return "Correspondence"
 
 
-def store_document(mid: int, filename: str, data: bytes, mime: str | None, who: str, username: str, folder: str | None = None) -> dict:
+def store_document(mid: int, filename: str, data: bytes, mime: str | None, who: str, username: str, folder: str | None = None,
+                   audit: bool = True) -> dict:
     mime = mime or mimetypes.guess_type(filename)[0]
     pages = None
     try:
@@ -1570,7 +1574,8 @@ def store_document(mid: int, filename: str, data: bytes, mime: str | None, who: 
     did = db.run("""INSERT INTO documents(matter_id, filename, mime, size, stored_name, sensitive, pages, uploaded_by, category)
                     VALUES (?,?,?,?,?,?,?,?,?)""", mid, filename, mime, len(data), stored, sensitive, pages, who,
                  folder or guess_folder(filename, mime))
-    db.audit(username, "document_uploaded", mid, filename)
+    if audit:
+        db.audit(username, "document_uploaded", mid, filename)
     return {"id": did, "filename": filename, "sensitive": sensitive}
 
 
@@ -3281,7 +3286,7 @@ def client_update_draft(mid: int, stage: str = "", u=Depends(user)):
 @app.post("/api/matters/{mid}/client-update/sent")
 def client_update_sent(mid: int, body: dict, u=Depends(user)):
     matter_or_404(mid)
-    kind = body.get("kind") if body.get("kind") in ("update", "chaser", "review") else "update"
+    kind = body.get("kind") if body.get("kind") in ("update", "chaser", "review", "portal") else "update"
     channel = body.get("channel") if body.get("channel") in ("email", "whatsapp", "phone", "letter") else "email"
     clientcare.record_sent(mid, kind, channel, u["name"], body.get("stage") or "", body.get("summary") or "", body.get("need_ids") or [])
     db.audit(u["username"], f"client_{kind}_sent", mid, channel)
@@ -4178,6 +4183,264 @@ def meeting_delete(mid: int, u=Depends(user)):
     db.audit(u["username"], "meeting_discarded", m["matter_id"], m["kind"])
     return {"ok": True}
 
+
+
+# ---------------- client portal and e-signature ----------------
+# Staff make a private link and a 6-digit PIN for a matter. The link goes to the client by email
+# (as a draft staff send themselves) and the PIN separately, by phone or text.
+
+PORTAL_COOKIE = "vp_session"
+
+
+def _portal_base(request: Request) -> str:
+    return f"https://{request.headers.get('host')}" if os.environ.get("CASEBOOK_CLOUD") else _base_url(request)
+
+
+def _pcall(fn, *a, **k):
+    try:
+        return fn(*a, **k)
+    except portal.PortalError as e:
+        raise HTTPException(e.status, str(e))
+
+
+def _ip(request: Request) -> str:
+    return request.client.host if request.client else "?"
+
+
+@app.get("/api/matters/{mid}/portal")
+def portal_info(mid: int, u=Depends(user)):
+    matter_or_404(mid)
+    return {**portal.staff_view(mid), "online": bool(os.environ.get("CASEBOOK_CLOUD"))}
+
+
+@app.post("/api/matters/{mid}/portal")
+def portal_create(mid: int, request: Request, u=Depends(user)):
+    m = matter_or_404(mid)
+    c = db.one("SELECT name, email, phone FROM clients WHERE id=?", m["client_id"]) or {}
+    r = portal.create_link(mid, u)
+    url = f"{_portal_base(request)}/p/{r['token']}"
+    firm = db.setting("firm_name", "") or "us"
+    until = portal.uk_time(r["expires_at"], False)
+    body = "\n\n".join([
+        f"Dear {(c.get('name') or '').split(' ')[0] or 'client'},",
+        f"You can now follow your case with {firm} online. Use this private link to see how things are going, "
+        "send us the documents we've asked for, and read and sign papers:",
+        url,
+        "To open it you need a 6-digit PIN. We will give you the PIN separately, by phone or text message. "
+        "For your security we never send the PIN by email, and we will never ask you for it.",
+        f"The link works until {until}. Please don't share it with anyone.",
+        "If you have any questions, just reply to this email or call us.",
+        clientcare._sign(m)])
+    return {"url": url, "pin": r["pin"], "expires": until, "online": bool(os.environ.get("CASEBOOK_CLOUD")),
+            "draft": {"subject": f"Your private link from {firm}", "body": body, "email": c.get("email"), "phone": c.get("phone")}}
+
+
+@app.post("/api/matters/{mid}/portal/pin")
+def portal_new_pin(mid: int, u=Depends(user)):
+    matter_or_404(mid)
+    return _pcall(portal.new_pin, mid, u)
+
+
+@app.delete("/api/matters/{mid}/portal")
+def portal_off(mid: int, u=Depends(user)):
+    matter_or_404(mid)
+    portal.turn_off(mid, u)
+    return {"ok": True}
+
+
+@app.post("/api/documents/{did}/share")
+def share_doc(did: int, body: dict, u=Depends(user)):
+    d = _doc(did)
+    if d.get("deleted_at"):
+        raise HTTPException(400, "That document has been deleted")
+    portal.share(d, bool(body.get("shared")), u)
+    return {"ok": True, "shared": bool(body.get("shared")), "portal": bool(portal.link_for(d["matter_id"]))}
+
+
+@app.post("/api/documents/{did}/sign-request")
+def sign_request(did: int, body: dict, u=Depends(user)):
+    d = _doc(did)
+    data = crypto.load(d["stored_name"])
+    if not d["filename"].lower().endswith(".pdf"):
+        try:
+            pdf = bundles.to_pdf(data, d["filename"], d["mime"])
+        except Exception as e:
+            raise HTTPException(400, f"Couldn't make a PDF of this file to sign ({str(e)[:120]})")
+        r = store_document(d["matter_id"], d["filename"].rsplit(".", 1)[0] + ".pdf", pdf, "application/pdf",
+                           u["name"], u["username"], d["category"], audit=False)
+        d, data = db.one("SELECT * FROM documents WHERE id=?", r["id"]), pdf
+    out = _pcall(portal.request_signature, d, data, body.get("title") or "", body.get("message") or "", u)
+    return {**out, "document_id": d["id"], "portal": bool(portal.link_for(d["matter_id"]))}
+
+
+def _sig(sid: int) -> dict:
+    r = db.one("SELECT * FROM signature_requests WHERE id=?", sid)
+    if not r:
+        raise HTTPException(404, "Not found")
+    matter_or_404(r["matter_id"])
+    return r
+
+
+@app.get("/api/signatures/{sid}")
+def signature_record(sid: int, u=Depends(user)):
+    _sig(sid)
+    return _pcall(portal.record, sid)
+
+
+@app.delete("/api/signatures/{sid}")
+def signature_cancel(sid: int, u=Depends(user)):
+    _sig(sid)
+    _pcall(portal.cancel, sid, u)
+    return {"ok": True}
+
+
+@app.post("/api/signatures/check")
+async def signature_check(file: UploadFile = File(...), u=Depends(user)):
+    data = await file.read()
+    r = portal.check_copy(data)
+    if r.get("matter_id") and not access.allowed(r["matter_id"], u):
+        return {"match": "hidden", "sha256": r["sha256"]}
+    if r.get("matter_id"):
+        r["matter_ref"] = (db.one("SELECT ref FROM matters WHERE id=?", r["matter_id"]) or {}).get("ref")
+    return r
+
+
+# --- the client's side: no staff sign-in, only the portal's own session ---
+
+def _psession(request: Request, token: str | None = None) -> dict:
+    return _pcall(portal.session, request.cookies.get(PORTAL_COOKIE), token)
+
+
+@app.get("/p/{token}")
+def portal_page(token: str):
+    return FileResponse(os.path.join(STATIC, "portal.html"), media_type="text/html",
+                        headers={"X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store"})
+
+
+@app.get("/api/portal/hello")
+def portal_hello():
+    """Only what's on the firm's own website: its name and phone number, for the PIN page."""
+    return {"firm": db.setting("firm_name", ""), "phone": db.setting("firm_phone", "")}
+
+
+@app.post("/api/portal/open")
+def portal_open(body: dict, request: Request):
+    from fastapi.responses import JSONResponse
+    tok = _pcall(portal.open_link, str(body.get("token") or ""), str(body.get("pin") or ""), _ip(request),
+                 request.headers.get("user-agent", ""))
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie(PORTAL_COOKIE, tok, httponly=True, samesite="strict", max_age=portal.SESSION_MAX,
+                    secure=os.environ.get("CASEBOOK_HTTPS") == "1" or bool(os.environ.get("CASEBOOK_CLOUD")))
+    return resp
+
+
+@app.get("/api/portal/me")
+def portal_me(t: str, request: Request):
+    return portal.client_view(_psession(request, t))
+
+
+@app.post("/api/portal/signout")
+def portal_signout(request: Request):
+    from fastapi.responses import JSONResponse
+    portal.sign_out(request.cookies.get(PORTAL_COOKIE))
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(PORTAL_COOKIE)
+    return resp
+
+
+@app.get("/api/portal/documents/{did}")
+def portal_document(did: int, request: Request, download: int = 0):
+    link = _psession(request)
+    d = _pcall(portal.can_see_document, link, did)
+    db.audit("client", "portal_document_viewed", d["matter_id"], d["filename"])
+    mime = (d["mime"] or "application/octet-stream").split(";")[0].strip().lower()
+    disp = "inline" if not download and mime in ("application/pdf", "image/png", "image/jpeg") else "attachment"
+    return Response(crypto.load(d["stored_name"]), media_type=mime, headers={"Content-Disposition": _disp(disp, d["filename"])})
+
+
+@app.post("/api/portal/upload")
+async def portal_upload(request: Request, files: list[UploadFile] = File(...), need_id: str = Form("")):
+    link = _psession(request)
+    if len(files) > 10:
+        raise HTTPException(400, "Please send up to 10 files at a time.")
+    if portal.uploads_today(link) + len(files) > 60:
+        raise HTTPException(429, "You've sent a lot of files today. Please try again tomorrow, or call us.")
+    m = db.one("SELECT m.id, c.name FROM matters m JOIN clients c ON c.id=m.client_id WHERE m.id=?", link["matter_id"])
+    need = None
+    if need_id.strip().isdigit():
+        need = db.one("SELECT * FROM client_needs WHERE id=? AND matter_id=?", int(need_id), m["id"])
+    checked = []
+    for f in files:
+        data = await f.read()
+        checked.append((_pcall(portal.check_upload, f.filename or "file", data), data, f.content_type))
+    out, ids = [], []
+    for name, data, mime in checked:
+        if need:
+            name = _safe_name(f"{need['item'][:60]} - {name}")
+        d = store_document(m["id"], name, data, mime if mime in ("application/pdf", "image/jpeg", "image/png") else None,
+                           (m["name"] or "Client") + portal.VIA, "client", "Client documents", audit=False)
+        portal.after_upload(link, d, need["id"] if need else None)
+        out.append(d["filename"])
+        ids.append(d["id"])
+    ocr.process_later(ids, scan=True)
+    return {"ok": True, "files": out}
+
+
+@app.post("/api/portal/message")
+def portal_message(body: dict, request: Request):
+    link = _psession(request)
+    _pcall(portal.add_message, link, str(body.get("text") or ""))
+    return {"ok": True}
+
+
+def _portal_sig(request: Request, sid: int):
+    link = _psession(request)
+    r = _pcall(portal.waiting_request, link, sid)
+    d = db.one("SELECT * FROM documents WHERE id=?", r["document_id"])
+    if not d:
+        raise HTTPException(404, "This document isn't available any more. Please contact us.")
+    return link, r, d
+
+
+@app.get("/api/portal/sign/{sid}")
+def portal_sign_info(sid: int, request: Request):
+    link, r, d = _portal_sig(request, sid)
+    portal.viewed(link, r, _ip(request))
+    return {"id": r["id"], "title": r["title"], "message": r["message"], "pages": r["pages"], "status": r["status"],
+            "agreement": portal.AGREEMENT, "signed_document_id": r["signed_document_id"]}
+
+
+@app.get("/api/portal/sign/{sid}/page/{n}.png")
+def portal_sign_page(sid: int, n: int, request: Request):
+    link, r, d = _portal_sig(request, sid)
+    return Response(_pcall(portal.render_page, crypto.load(d["stored_name"]), n), media_type="image/png")
+
+
+@app.get("/api/portal/sign/{sid}/file")
+def portal_sign_file(sid: int, request: Request):
+    link, r, d = _portal_sig(request, sid)
+    return Response(crypto.load(d["stored_name"]), media_type="application/pdf",
+                    headers={"Content-Disposition": _disp("inline", r["title"] + ".pdf")})
+
+
+@app.post("/api/portal/sign/{sid}")
+def portal_sign(sid: int, body: dict, request: Request):
+    link, r, d = _portal_sig(request, sid)
+    out = _pcall(portal.sign, link, sid, str(body.get("name") or ""), bool(body.get("agree")), body.get("drawn") or None,
+                 _ip(request), request.headers.get("user-agent", ""), crypto.load(d["stored_name"]))
+    rec = out["rec"]
+    who = (db.one("SELECT c.name FROM matters m JOIN clients c ON c.id=m.client_id WHERE m.id=?", r["matter_id"]) or {}).get("name") or "Client"
+    nd = store_document(r["matter_id"], out["filename"], out["data"], "application/pdf", who + portal.VIA, "client",
+                        d["category"] or "Client documents", audit=False)
+    portal.finish_signing(sid, rec, nd["id"], out["sha256"], r["matter_id"])
+    return {"ok": True, "signed_document_id": nd["id"]}
+
+
+@app.post("/api/portal/sign/{sid}/decline")
+def portal_decline(sid: int, body: dict, request: Request):
+    link, r, d = _portal_sig(request, sid)
+    _pcall(portal.decline, link, sid, str(body.get("reason") or ""), _ip(request))
+    return {"ok": True}
 
 app.include_router(mcpserver.router)
 
