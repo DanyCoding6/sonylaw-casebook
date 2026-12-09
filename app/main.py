@@ -15,12 +15,83 @@ from . import db, crypto, bundles, ai, commands, ocr, backup, search, emails, mi
 from . import ask as askv
 from . import export as exporter
 from . import currency as currency_mod
-from . import mcpserver, xero, compliance, address, calwatch, meetbot, agents, review, workflows
+from . import mcpserver, xero, compliance, address, calwatch, meetbot, agents, review, workflows, access
 import urllib.parse
 
 app = FastAPI(title="Vellum", docs_url=None, redoc_url=None)
 STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
-SESSIONS: dict[str, dict] = {}   # token -> user (in memory: restart logs everyone out)
+class _Sessions(dict):
+    """Who is signed in: token -> person. Kept in memory and also in the database (only a hash of each
+    token), so a restart, such as the nightly update, doesn't sign everyone out. The usual limits still
+    apply: signed out after the idle time and at least every 12 hours."""
+
+    @staticmethod
+    def _h(tok: str) -> str:
+        import hashlib
+        return hashlib.sha256((tok or "").encode()).hexdigest()
+
+    @staticmethod
+    def _data(v: dict) -> str:
+        return json.dumps({k: x for k, x in v.items() if k != "_saved"})
+
+    def __setitem__(self, tok, v):
+        super().__setitem__(tok, v)
+        try:
+            db.run("INSERT OR REPLACE INTO sessions(token_hash, user_id, data) VALUES (?,?,?)", self._h(tok), v.get("id"), self._data(v))
+        except Exception:
+            pass
+
+    def get(self, tok, default=None):
+        v = super().get(tok)
+        if v is None and tok:
+            try:
+                r = db.one("SELECT data FROM sessions WHERE token_hash=?", self._h(tok))
+            except Exception:
+                r = None
+            if r:
+                v = json.loads(r["data"])
+                super().__setitem__(tok, v)
+        return v if v is not None else default
+
+    def pop(self, tok, *default):
+        try:
+            db.run("DELETE FROM sessions WHERE token_hash=?", self._h(tok or ""))
+        except Exception:
+            pass
+        return super().pop(tok, *default)
+
+    def touch(self, tok, v, now):
+        """Save the last-used time now and then (not on every click)."""
+        if now - v.get("_saved", 0) > 60:
+            v["_saved"] = now
+            try:
+                db.run("UPDATE sessions SET data=? WHERE token_hash=?", self._data(v), self._h(tok))
+            except Exception:
+                pass
+
+    def drop_user(self, uid: int):
+        """Sign someone out everywhere."""
+        for tok in [k for k, v in self.items() if v["id"] == uid]:
+            super().pop(tok, None)
+        db.run("DELETE FROM sessions WHERE user_id=?", uid)
+
+
+SESSIONS = _Sessions()
+
+
+def _sessions_init():
+    import time
+    with db.tx() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER, data TEXT NOT NULL,
+                     created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    # forget sessions older than the 12-hour limit
+    for r in db.rows("SELECT token_hash, data FROM sessions"):
+        try:
+            at = json.loads(r["data"]).get("_at", 0)
+        except ValueError:
+            at = 0
+        if time.time() - at > SESSION_HOURS * 3600:
+            db.run("DELETE FROM sessions WHERE token_hash=?", r["token_hash"])
 
 SENSITIVE_WORDS = re.compile(r"passport|brp|biometric|evisa|e-visa|id card|identity|driving licen|birth cert|"
                              r"bank statement|payslip|p60|medical|gp record|psychiatric|nhs", re.I)
@@ -42,6 +113,9 @@ def _startup():
     review.init()
     agents.init()
     workflows.init()
+    access.init()
+    accounts.init_approvals()
+    _sessions_init()
     meetings.init()
     calwatch.init()
     if os.environ.get("CASEBOOK_NO_CALWATCH") != "1":
@@ -88,6 +162,7 @@ CHANGES = {"POST", "PUT", "PATCH", "DELETE"}
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
     path = request.url.path
+    access.REQUEST.set({})      # filled in by the sign-in check, read by matter_or_404
     if request.method in CHANGES and path.startswith("/api/"):
         # Belt and braces with the SameSite cookie: a change must come from a Vellum page.
         site = request.headers.get("sec-fetch-site", "")
@@ -139,6 +214,10 @@ def user(request: Request) -> dict:
         raise HTTPException(401, "You were signed out because Vellum wasn't used for a while. Please sign in again.")
     if request.headers.get("x-background") != "1":     # badge counts checking in the background don't count as use
         u["_seen"] = now
+        SESSIONS.touch(tok, u, now)
+    h = access.REQUEST.get()
+    if h is not None:
+        h["u"] = u
     return u
 
 
@@ -146,6 +225,8 @@ def matter_or_404(mid: int):
     m = db.one("SELECT * FROM matters WHERE id=?", mid)
     if not m:
         raise HTTPException(404, "Matter not found")
+    if not access.allowed(mid, access.current()):
+        raise HTTPException(403, access.MESSAGE)
     return m
 
 
@@ -369,8 +450,7 @@ def reset_staff(sid: int, body: dict, u=Depends(admin)):
     if not (body.get("password") or body.get("reset_2fa")):
         db.audit(u["username"], "staff_changed", None, t["username"])
         return {"ok": True}
-    for tok in [k for k, v in SESSIONS.items() if v["id"] == sid]:
-        SESSIONS.pop(tok)        # sign them out everywhere
+    SESSIONS.drop_user(sid)        # sign them out everywhere
     db.audit(u["username"], "staff_reset", None, t["username"])
     return {"ok": True}
 
@@ -381,8 +461,7 @@ def remove_staff(sid: int, u=Depends(admin)):
         raise HTTPException(400, "You can't remove yourself")
     t = db.one("SELECT * FROM users WHERE id=?", sid)
     db.run("DELETE FROM users WHERE id=?", sid)
-    for tok in [k for k, v in SESSIONS.items() if v["id"] == sid]:
-        SESSIONS.pop(tok)
+    SESSIONS.drop_user(sid)
     db.audit(u["username"], "staff_removed", None, t["username"] if t else str(sid))
     return {"ok": True}
 
@@ -485,7 +564,7 @@ def ca_cert():
 
 @app.get("/api/search")
 def do_search(q: str, u=Depends(user)):
-    res = search.search(q)
+    res = access.search_visible(search.search(q), u)
     db.audit(u["username"], "search", None, q[:200])
     return res
 
@@ -563,10 +642,11 @@ def people(u=Depends(user)):
 
 @app.get("/api/tasks")
 def my_tasks(u=Depends(user)):
-    return db.rows("""SELECT t.*, m.ref, m.title AS matter_title, c.name AS client FROM tasks t
+    rows = db.rows("""SELECT t.*, m.ref, m.title AS matter_title, c.name AS client FROM tasks t
                       LEFT JOIN matters m ON m.id=t.matter_id LEFT JOIN clients c ON c.id=m.client_id
                       WHERE t.done=0 AND (t.assigned_to=? OR t.assigned_to IS NULL OR t.assigned_to='')
                       ORDER BY t.due_date IS NULL, t.due_date LIMIT 50""", u["name"])
+    return access.visible(rows, u)
 
 
 @app.post("/api/matters/{mid}/tasks")
@@ -649,6 +729,25 @@ def deadline_add(mid: int, body: WorkOut, u=Depends(user)):
     return {**res, "task_id": tid}
 
 
+class AccessIn(BaseModel):
+    restricted: bool
+    user_ids: list[int] = []
+
+
+@app.get("/api/matters/{mid}/access")
+def matter_access(mid: int, u=Depends(user)):
+    matter_or_404(mid)
+    return {**access.view(mid), "can_change": access.can_change(mid, u), "me": u["id"]}
+
+
+@app.put("/api/matters/{mid}/access")
+def matter_access_set(mid: int, body: AccessIn, u=Depends(user)):
+    matter_or_404(mid)
+    if not access.can_change(mid, u):
+        raise HTTPException(403, "Only an admin or the person responsible for the matter can change who sees it")
+    return {**access.set_access(mid, body.restricted, body.user_ids, u), "can_change": True, "me": u["id"]}
+
+
 @app.post("/api/matters/{mid}/todos/standard")
 def standard_todos(mid: int, u=Depends(user)):
     matter_or_404(mid)
@@ -703,17 +802,24 @@ def add_time(mid: int, body: TimeIn, u=Depends(user)):
     if body.minutes <= 0:
         raise HTTPException(400, "How long did it take?")
     rate = round(body.rate * 100) if body.rate is not None else user_rate(u["name"])
+    mins = -(-body.minutes // 6) * 6        # always whole 6-minute units, rounded up
     db.run("INSERT INTO time_entries(matter_id, user_name, entry_date, minutes, description, rate_pence) VALUES (?,?,?,?,?,?)",
-           mid, u["name"], body.entry_date or date.today().isoformat(), body.minutes, body.description, rate)
-    return {"ok": True}
+           mid, u["name"], body.entry_date or date.today().isoformat(), mins, body.description, rate)
+    return {"ok": True, "minutes": mins, "units": mins // 6}
 
 
 @app.delete("/api/time/{tid}")
 def del_time(tid: int, u=Depends(user)):
     t = db.one("SELECT * FROM time_entries WHERE id=?", tid)
-    if t and t["invoice_id"]:
+    if not t:
+        raise HTTPException(404, "Not found")
+    matter_or_404(t["matter_id"])
+    if t["invoice_id"]:
         raise HTTPException(400, "This time has already been billed")
+    if t["user_name"] != u["name"] and u["role"] != "admin":
+        raise HTTPException(403, "Only the person who recorded this time, or an admin, can remove it")
     db.run("DELETE FROM time_entries WHERE id=?", tid)
+    db.audit(u["username"], "time_removed", t["matter_id"], f"{t['minutes']} min {t['user_name']}: {(t['description'] or '')[:120]}")
     return {"ok": True}
 
 
@@ -767,7 +873,7 @@ def make_invoice(mid: int, body: InvoiceIn, u=Depends(user)):
 
 # ---------- firm settings & letter templates ----------
 
-SETTING_KEYS = ("firm_name", "firm_address", "firm_sra", "firm_vat", "firm_bank", "hourly_rate", "invoice_start", "phone_url", "bookings_ics_url", "oanda_api_key", "retention_years", "address_api_key", "idle_minutes")
+SETTING_KEYS = ("firm_name", "firm_address", "firm_sra", "firm_vat", "firm_bank", "hourly_rate", "invoice_start", "phone_url", "bookings_ics_url", "oanda_api_key", "retention_years", "address_api_key", "idle_minutes", "payment_approval_over")
 
 
 @app.get("/api/admin/settings")
@@ -892,11 +998,12 @@ def list_matters(q: str = "", status: str = "", area: str = "", mine: int = 0, u
         conds.append("(m.person_responsible=? OR m.person_acting=? OR m.person_assisting=? OR m.fee_earner=?)")
         args += [u["name"]] * 4
     where = ("WHERE " + " AND ".join(conds)) if conds else ""
-    out = db.rows(f"""SELECT m.id, m.ref, m.title, m.area, m.matter_type, m.status, m.next_date, m.next_date_note, m.fee_earner,
+    out = db.rows(f"""SELECT m.id, m.ref, m.title, m.area, m.matter_type, m.status, m.next_date, m.next_date_note, m.fee_earner, m.restricted,
                       m.person_responsible, m.person_acting, m.created_at, c.name AS client,
                       (SELECT MAX(at) FROM audit a WHERE a.matter_id=m.id AND a.action != 'matter_opened') AS last_activity
                       FROM matters m JOIN clients c ON c.id=m.client_id {where}
                       ORDER BY m.next_date IS NULL, m.next_date""", *args)
+    out = access.visible(out, u, "id")
     for r in out:
         r.update(accounts.matter_summary(r["id"]))
     return out
@@ -1167,12 +1274,12 @@ def _tocheck_rows():
 
 @app.get("/api/tocheck")
 def tocheck(u=Depends(user)):
-    return sorted(_tocheck_rows(), key=lambda r: r["created_at"], reverse=True)
+    return sorted(access.visible(_tocheck_rows(), u), key=lambda r: r["created_at"], reverse=True)
 
 
 @app.get("/api/tocheck/count")
 def tocheck_count(u=Depends(user)):
-    return {"count": len(_tocheck_rows())}
+    return {"count": len(access.visible(_tocheck_rows(), u))}
 
 
 @app.post("/api/tocheck/{kind}/{iid}")
@@ -1266,59 +1373,6 @@ class AskIn(BaseModel):
     text: str
     matter_id: int | None = None
     chat_id: int | None = None
-
-
-def _chat_or_404(cid, u):
-    c = db.one("SELECT * FROM assistant_chats WHERE id=?", cid)
-    if not c or c["user_id"] != u["id"]:
-        raise HTTPException(404, "Not found")
-    return c
-
-
-@app.get("/api/assistant/chats")
-def assistant_chats(matter_id: int | None = None, u=Depends(user)):
-    q = "SELECT id, matter_id, title, status, cost_gbp, updated_at FROM assistant_chats WHERE user_id=?"
-    args = [u["id"]]
-    if matter_id:
-        q += " AND matter_id=?"
-        args.append(matter_id)
-    return db.rows(q + " ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 50", *args)
-
-
-@app.get("/api/assistant/chats/{cid}")
-def assistant_chat(cid: int, u=Depends(user)):
-    _chat_or_404(cid, u)
-    return assistant.view(cid)
-
-
-@app.post("/api/assistant/ask")
-def assistant_ask(body: AskIn, u=Depends(user)):
-    if not ai.available():
-        raise HTTPException(400, "AI is switched off: add the Anthropic key in Settings.")
-    if not body.text.strip():
-        raise HTTPException(400, "Type a question")
-    if body.chat_id:
-        cid = _chat_or_404(body.chat_id, u)["id"]
-    else:
-        if body.matter_id:
-            matter_or_404(body.matter_id)
-        cid = db.run("INSERT INTO assistant_chats(user_id, matter_id) VALUES (?,?)", u["id"], body.matter_id)
-    try:
-        assistant.ask(cid, body.text.strip()[:20000], u)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-    db.audit(u["username"], "assistant_asked", body.matter_id, body.text[:200])
-    return {"chat_id": cid}
-
-
-@app.delete("/api/assistant/chats/{cid}")
-def assistant_delete(cid: int, u=Depends(user)):
-    c = _chat_or_404(cid, u)
-    if c["status"] == "working":
-        raise HTTPException(400, "Wait until it has finished")
-    db.run("DELETE FROM assistant_msgs WHERE chat_id=?", cid)
-    db.run("DELETE FROM assistant_chats WHERE id=?", cid)
-    return {"ok": True}
 
 
 # ---------------- clients & matters ----------------
@@ -1439,6 +1493,12 @@ def get_matter(mid: int, u=Depends(user)):
     m["progress"] = clientcare.progress(m)
     m["following"] = today.following(u["id"], mid) if u else False
     m["wip"] = sum(round(t["minutes"] / 60 * (t["rate_pence"] or user_rate(t["user_name"]))) for t in m["time"] if not t["invoice_id"])
+    m["payment_requests"] = accounts.pending_requests(mid)
+    for r in m["payment_requests"]:
+        r["can_approve"], r["why_not"] = accounts.can_approve(r, u) if u else (False, "")
+    m["access"] = {**{k: v for k, v in access.view(mid).items() if k != "staff"}, "can_change": access.can_change(mid, u)} if u else None
+    if u and m["access"]["restricted"]:
+        access.log_opening(mid, u)
     m["banks_ready"] = bool(db.one("SELECT 1 FROM bank_accounts WHERE kind='client'")) and \
         bool(db.one("SELECT 1 FROM bank_accounts WHERE kind='office'"))
     if u:
@@ -1585,6 +1645,8 @@ def _doc(did: int):
     d = db.one("SELECT * FROM documents WHERE id=?", did)
     if not d:
         raise HTTPException(404, "Document not found")
+    if not access.allowed(d.get("matter_id"), access.current()):
+        raise HTTPException(403, access.MESSAGE)
     return d
 
 
@@ -1922,6 +1984,7 @@ def calendar(start: str, end: str, u=Depends(user)):
     for e in out:
         if e.get("meeting") and "mine" not in e["meeting"]:
             e["meeting"]["mine"] = True
+    out = access.visible(out, u)
     return sorted(out, key=lambda e: (e["date"], e.get("kind") != "key date", e.get("time") or ""))
 
 
@@ -2082,12 +2145,46 @@ class MoneyIn(BaseModel):
 @app.post("/api/matters/{mid}/money")
 def record_money(mid: int, body: MoneyIn, u=Depends(user)):
     matter_or_404(mid)
+    pence = round(body.amount * 100)
     try:
-        ids = accounts.record(body.kind, mid, round(body.amount * 100), body.tx_date, body.description, u["name"],
+        if accounts.needs_approval(body.kind, pence):
+            if body.to_matter_id:
+                matter_or_404(body.to_matter_id)
+            accounts.record(body.kind, mid, pence, body.tx_date, body.description, u["name"], body.payee, body.reference,
+                            body.invoice_id, body.method, body.bank_id, body.to_matter_id, dry_run=True)
+            rid = accounts.request_payment(body.kind, mid, pence, {k: getattr(body, k) for k in (
+                "tx_date", "description", "payee", "reference", "method", "bank_id", "to_matter_id")}, u)
+            return {"ids": [], "pending": True, "request_id": rid, "over": accounts.approval_over()}
+        ids = accounts.record(body.kind, mid, pence, body.tx_date, body.description, u["name"],
                               body.payee, body.reference, body.invoice_id, body.method, body.bank_id, body.to_matter_id)
     except accounts.RuleError as e:
         raise HTTPException(400, str(e))
     return {"ids": ids}
+
+
+@app.get("/api/payment-requests")
+def payment_requests(u=Depends(user)):
+    rows = access.visible(accounts.pending_requests(), u)
+    for r in rows:
+        r["can_approve"], r["why_not"] = accounts.can_approve(r, u)
+    return rows
+
+
+class Decision(BaseModel):
+    approve: bool
+    reason: str = ""
+
+
+@app.post("/api/payment-requests/{rid}")
+def payment_decide(rid: int, body: Decision, u=Depends(user)):
+    req = db.one("SELECT matter_id FROM payment_requests WHERE id=?", rid)
+    if not req:
+        raise HTTPException(404, "Not found")
+    matter_or_404(req["matter_id"])
+    try:
+        return accounts.decide(rid, body.approve, u, body.reason)
+    except accounts.RuleError as e:
+        raise HTTPException(400, str(e))
 
 
 class FundsReq(BaseModel):
@@ -2295,10 +2392,17 @@ def create_bundle(mid: int, body: BundleIn, u=Depends(user)):
     return {"id": bid}
 
 
+def _bundle_access(bid: int):
+    b = db.one("SELECT matter_id FROM bundles WHERE id=?", bid)
+    if b and not access.allowed(b["matter_id"], access.current()):
+        raise HTTPException(403, access.MESSAGE)
+
+
 def _bundle_state(bid: int):
     b = db.one("SELECT * FROM bundles WHERE id=?", bid)
     if not b:
         raise HTTPException(404, "Bundle not found")
+    _bundle_access(bid)
     secs = db.rows("SELECT * FROM bundle_sections WHERE bundle_id=? ORDER BY position", bid)
     for s in secs:
         s["items"] = db.rows("""SELECT bi.*, d.filename, d.pages, d.sensitive FROM bundle_items bi
@@ -2310,6 +2414,7 @@ def _bundle_state(bid: int):
 
 @app.get("/api/bundles/{bid}")
 def get_bundle(bid: int, u=Depends(user)):
+    _bundle_access(bid)
     return _bundle_state(bid)
 
 
@@ -2343,6 +2448,7 @@ class ItemIn(BaseModel):
 
 @app.post("/api/bundles/{bid}/items")
 def add_item(bid: int, body: ItemIn, u=Depends(user)):
+    _bundle_access(bid)
     _bundle_state(bid)
     return {"id": _add_item(body.section_id, _doc(body.document_id), body.where)}
 
@@ -2371,6 +2477,7 @@ class Reorder(BaseModel):
 
 @app.post("/api/bundles/{bid}/reorder")
 def reorder(bid: int, body: Reorder, u=Depends(user)):
+    _bundle_access(bid)
     _renumber(body.section_id, body.item_ids)
     return {"ok": True}
 
@@ -2388,6 +2495,7 @@ class Command(BaseModel):
 
 @app.post("/api/bundles/{bid}/command")
 def command(bid: int, body: Command, u=Depends(user)):
+    _bundle_access(bid)
     b = _bundle_state(bid)
     docs = db.rows("SELECT * FROM documents WHERE matter_id=?", b["matter_id"])
     items = [dict(i, section_id=s["id"]) for s in b["sections"] for i in s["items"]]
@@ -2435,6 +2543,7 @@ def _uk(iso):
 
 @app.get("/api/bundles/{bid}/pdf")
 def bundle_pdf(bid: int, u=Depends(user)):
+    _bundle_access(bid)
     b = _bundle_state(bid)
     m = matter_or_404(b["matter_id"])
     c = db.one("SELECT * FROM clients WHERE id=?", m["client_id"])
@@ -2696,6 +2805,7 @@ def todo(who: str = "", u=Depends(user)):
     done = db.rows("""SELECT t.*, m.ref, m.title AS matter_title, c.name AS client FROM tasks t LEFT JOIN matters m ON m.id=t.matter_id
                       LEFT JOIN clients c ON c.id=m.client_id WHERE t.done=1 AND t.assigned_to=? AND t.done_at>=?
                       ORDER BY t.done_at DESC, t.id DESC LIMIT 60""", name, (date.today() - timedelta(days=14)).isoformat())
+    rows, done = access.visible(rows, u), access.visible(done, u)
     return {"who": name, "tasks": rows, "done": done, "people": [r["name"] for r in db.rows("SELECT name FROM users ORDER BY name")]}
 
 
@@ -3229,7 +3339,9 @@ def chaser_draft(mid: int, u=Depends(user)):
 
 @app.get("/api/clientcare/due")
 def clientcare_due(u=Depends(user)):
-    return clientcare.due(u["name"])
+    r = clientcare.due(u["name"])
+    r["updates"], r["chasers"] = access.visible(r["updates"], u, "id"), access.visible(r["chasers"], u, "id")
+    return r
 
 
 @app.get("/api/clientcare/settings")
@@ -3478,7 +3590,13 @@ def export_matter(mid: int, u=Depends(user)):
 @app.get("/api/today")
 def today_view(u=Depends(user)):
     mine = [r for r in _tocheck_rows() if (r.get("created_by") or "").startswith(u["name"])]
-    return today.priorities(u, len(mine))
+    out = today.priorities(u, len(mine))
+    pay = [r for r in access.visible(accounts.pending_requests(), u) if accounts.can_approve(r, u)[0]]
+    if pay:
+        out["top"].insert(0, {"kind": "approve", "title": f"{len(pay)} payment{'s' if len(pay) != 1 else ''} out of client account waiting for you to approve",
+                              "detail": "Nothing is paid until a second person approves it.", "href": "#/accounts",
+                              "due": date.today().isoformat(), "urgent": True})
+    return out
 
 
 @app.get("/api/alerts")

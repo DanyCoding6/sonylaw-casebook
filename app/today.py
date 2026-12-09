@@ -13,6 +13,9 @@ CREATE TABLE IF NOT EXISTS alerts_seen (user_id INTEGER PRIMARY KEY, seen_at TEX
 # What appears in alerts and the firm feed, in plain words. Anything not listed is left out (views, searches, sign-ins).
 WORDS = {
     "matter_created": ("New matter", "opened a new matter"),
+    "access_changed": ("Who can see it", "changed who can see the matter"),
+    "restricted_opened": ("Restricted matter", "opened the restricted matter"),
+    "deadline_worked_out": ("Deadline added", "worked out a deadline"),
     "matter_closed": ("File closed", "closed the file"),
     "matter_reopened": ("File reopened", "reopened the file"),
     "matter_updated": ("Matter details changed", "changed the matter details"),
@@ -79,7 +82,8 @@ def my_matter_ids(u) -> set[int]:
     ids = {r["id"] for r in db.rows("""SELECT id FROM matters WHERE status='Open' AND (person_responsible=? OR person_acting=?
                                         OR person_assisting=? OR fee_earner=?)""", n, n, n, n)}
     ids |= {r["matter_id"] for r in db.rows("SELECT matter_id FROM matter_follows WHERE user_id=?", u["id"])}
-    return ids
+    from . import access
+    return ids - access.hidden(u)
 
 
 def following(uid: int, mid: int) -> bool:
@@ -163,7 +167,8 @@ def priorities(u, check_count: int = 0) -> dict:
                     "time": (mt["started_local"] or "")[11:16]})
     top.sort(key=lambda x: (-(x.get("late") or 0), x["kind"] != "keydate", x.get("due") or "9999", x.get("time") or "", not x["urgent"]))
     upcoming.sort(key=lambda x: (x.get("due") or "9999", x.get("time") or ""))
-    return {"top": top, "upcoming": upcoming}
+    from . import access
+    return {"top": access.visible(top, u), "upcoming": access.visible(upcoming, u)}
 
 
 # ---------- alerts and the firm feed ----------
@@ -222,6 +227,8 @@ def alerts(u, days: int = 14) -> dict:
     seen = (db.one("SELECT seen_at FROM alerts_seen WHERE user_id=?", u["id"]) or {}).get("seen_at") or ""
     for a in out:
         a["new"] = (a["at"] or "") > seen
+    from . import access
+    out = access.visible(out, u)
     return {"items": out[:60], "unread": sum(1 for a in out if a["new"])}
 
 

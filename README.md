@@ -22,7 +22,9 @@ Simple, private case management for Sony Law's work: family, immigration, asylum
 | **Ask AI** | Quick one-off jobs: summaries, client emails, translation, refusal letter review, country research, skeleton drafts, with anonymising and citation checks. Shows the cost of each request. |
 | **Moving from another system** | Matter list, client details and matter balances (CSV/Excel) with column matching, plus document folders matched to matters. |
 | **Phone** | Works as an app on phones (Add to Home Screen). Nothing is stored on the phone. |
-| **Security** | HTTPS inside the office, phone-code sign-in, lockout after 5 wrong tries, staff management, nightly encrypted backups. |
+| **Restricted matters** | Limit a matter to named people (for example a member of staff's own matter). Everyone else can't find it in lists, search, the calendar, to-do lists, Ask Vellum or the Claude connector. Admins can still open it, and each opening is logged. |
+| **Second approval for client payments** | Payments out of client account at or above an amount set in Settings (default £1,000) wait until a second person approves them. Staff payments need an admin. The balance is checked again at approval. |
+| **Security** | HTTPS inside the office, phone-code sign-in, lockout after 5 wrong tries, sign-ins kept through a restart (stored hashed, ended after 12 hours or the idle limit), staff management, nightly encrypted backups. When Ask Vellum reads the file, the client's passport, Home Office and phone numbers, date of birth, email and address are swapped for placeholders before the AI sees them, and put back in what staff see. |
 
 ## Installing in the office (Windows)
 

@@ -43,7 +43,7 @@ def _extra(model: str) -> dict:
     return {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
 
 GROUND_RULES = """You are a careful assistant to a solicitor at a small law firm in England
-(Sony Law, St Albans) practising family, immigration, asylum and human rights law.
+practising family, immigration, asylum and human rights law.
 
 Rules you must follow:
 - The law is the law of England and Wales and UK immigration law. Never rely on

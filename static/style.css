@@ -1164,3 +1164,20 @@ td.rag-red { box-shadow: inset 3px 0 0 var(--bad); background: rgba(163, 48, 42,
 .tl-meta .tick input { width: auto; }
 .tl-row .x { background: none; border: 0; color: var(--muted); font-size: 18px; cursor: pointer; padding: 2px 6px; }
 .tl-row .x:hover { color: var(--bad); }
+
+/* ---------- restricted matters ---------- */
+.lockpill { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; border: 1px solid var(--line); background: var(--sunk); color: var(--ink); font: inherit; font-size: 12px; }
+.lockpill svg, .lockmini svg { vertical-align: -2px; }
+.lockmini { color: var(--muted); margin-left: 4px; }
+.lockmini svg { width: 12px; height: 12px; }
+.radio-row, .modal .form label.radio-row { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-sm); margin-bottom: 8px; cursor: pointer; font-weight: 400; }
+.radio-row input { width: 16px; flex: none; margin: 2px 0 0; }
+.modal .form label.radio-row { margin-top: 0; color: var(--ink); font-size: 14px; }
+.acc-people { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 4px 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--field); margin: 4px 0 10px; }
+.acc-people.off { opacity: .45; pointer-events: none; }
+.acc-people .tick { margin: 0; font-weight: 400; }
+.acc-people input { width: auto; }
+.restricted-card { max-width: 560px; margin: 40px auto; text-align: center; padding: 36px; }
+.restricted-card .lockic svg { width: 34px; height: 34px; color: var(--muted); }
+.restricted-card h2 { font-family: var(--serif); margin: 10px 0 6px; }
+.card.payreq { border-left: 3px solid var(--warn); }

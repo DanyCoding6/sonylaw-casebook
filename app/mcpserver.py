@@ -366,7 +366,10 @@ def _blocks(out):
 
 
 def call(name: str, a: dict, u: dict):
-    chat = {"who": u["name"] + " via Claude", "made": []}
+    from . import access
+    access.guard(a, u)
+    hid = access.hidden(u)
+    chat = {"who": u["name"] + " via Claude", "made": [], "hidden": hid}
     if name == "search_vellum":
         return assistant.run_tool("find", {"query": a["query"], "matter_id": a.get("matter_id")}, chat)
     if name == "work_out_deadline":
@@ -385,10 +388,11 @@ def call(name: str, a: dict, u: dict):
         return _blocks(assistant.run_tool(name, a, chat))
     if name == "my_todo":
         who = a.get("person") or u["name"]
-        rows = db.rows("""SELECT t.id, t.title, t.due_date, t.urgent, m.ref, c.name AS client FROM tasks t
+        rows = db.rows("""SELECT t.id, t.title, t.due_date, t.urgent, m.ref, c.name AS client, m.id AS mid FROM tasks t
                           LEFT JOIN matters m ON m.id=t.matter_id LEFT JOIN clients c ON c.id=m.client_id
                           WHERE t.done=0 AND COALESCE(t.dismissed,0)=0 AND t.assigned_to=?
                           ORDER BY t.due_date IS NULL, t.due_date LIMIT 100""", who)
+        rows = [r for r in rows if r["mid"] not in hid]
         return "\n".join(f"task id={r['id']}: {r['title']}" + (f" (due {r['due_date']})" if r["due_date"] else "")
                          + (" URGENT" if r["urgent"] else "") + (f" [{r['ref']} {r['client']}]" if r["ref"] else "")
                          for r in rows) or f"{who} has nothing on their to-do list."
@@ -416,7 +420,7 @@ def call(name: str, a: dict, u: dict):
                a["matter_id"], u["name"], a.get("date") or datetime.date.today().isoformat(), mins, a["description"][:300], user_rate(u["name"]))
         return f"Recorded {mins} minutes ({mins // 6} units)."
     if name == "calendar":
-        evs = workspace.events(a["start"], a["end"])
+        evs = [e for e in workspace.events(a["start"], a["end"]) if e.get("matter_id") not in hid]
         return "\n".join(f"{e['date']}{' ' + e['time'] if e.get('time') else ''} {e['kind']}: {e['title']}"
                          + (f" [{e['ref']} {e['client']}]" if e.get("ref") else "") + (f" ({e['who']})" if e.get("who") else "")
                          for e in evs) or "Nothing in those dates."
@@ -569,8 +573,8 @@ async def mcp(request: Request):
         v = params.get("protocolVersion")
         return ok({"protocolVersion": v if v in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                    "capabilities": {"tools": {"listChanged": False}, "prompts": {"listChanged": False}},
-                   "serverInfo": {"name": "casebook", "title": "Vellum (Sony Law)", "version": "1.0"},
-                   "instructions": "Vellum is Sony Law's case management system (family, immigration, asylum and human rights). "
+                   "serverInfo": {"name": "casebook", "title": f"Vellum ({db.setting('firm_name') or 'the firm'})", "version": "1.0"},
+                   "instructions": f"Vellum is {db.setting('firm_name') or 'the firm'}'s case management system (family, immigration, asylum and human rights). "
                                    "Find things with search_vellum, then matter_overview and read_document (scans and photos come back as images). "
                                    "Before drafting or advising on a matter, read how_we_work and follow it. Save drafts on the matter with "
                                    "write_document or fill_form; they wait in 'To check' for a solicitor. Put deadlines in with add_todo "

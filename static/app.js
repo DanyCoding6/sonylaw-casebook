@@ -33,7 +33,7 @@ async function api(path, opts = {}) {
 
 // Buttons and rows in generated markup name their action in data attributes, never in inline
 // script, so the page can refuse to run any script that isn't Vellum's own (see the server's CSP).
-const CALLABLE = new Set(["closeModal", "print", "closeComplaint", "delTask", "delTime", "delTpl", "destroyFile", "discharge",
+const CALLABLE = new Set(["decidePay", "closeModal", "print", "closeComplaint", "delTask", "delTime", "delTpl", "destroyFile", "discharge",
   "dismissTask", "reverseTx", "reviewById", "rmItem", "signOff", "xeroRetry", "workOutTask"]);
 document.addEventListener("click", (e) => {
   const c = e.target.closest("[data-call]");
@@ -755,7 +755,7 @@ async function viewMatters(q) {
     </div>
     ${ms.length ? `<div class="ml"><table><thead><tr><th>Client</th><th>Matter</th><th>Responsible</th><th>Next key date</th><th>Last worked on</th><th class="num">Owed</th></tr></thead><tbody>
     ${ms.map((m) => `<tr class="click" data-href="#/matter/${m.id}">
-      <td><div class="ml-client"><span class="avatar sm">${esc(initials(m.client))}</span><span><b>${esc(m.client)}</b><small>${esc(m.ref)}</small></span></div></td>
+      <td><div class="ml-client"><span class="avatar sm">${esc(initials(m.client))}</span><span><b>${esc(m.client)}</b><small>${esc(m.ref)}${m.restricted ? ` <span class="lockmini" title="Restricted to named people">${LOCK_SVG}</span>` : ""}</small></span></div></td>
       <td><div class="ml-matter"><i class="adot ${esc(m.area || "")}"></i><span>${esc(m.matter_type || m.title)}<small>${m.area === "family" ? "Family" : m.area === "immigration" ? "Immigration" : "Other"}${m.matter_type && m.matter_type !== m.title ? " · " + esc(m.title) : ""}</small></span></div></td>
       <td class="muted">${esc(m.person_responsible || m.fee_earner || "")}</td>
       <td>${m.next_date ? `<div class="ml-date">${ukDate(m.next_date)} ${when(m.next_date)}</div><small class="muted">${esc(m.next_date_note || "")}</small>` : `<span class="muted">None set</span>`}</td>
@@ -1439,11 +1439,16 @@ async function viewNew() {
 const TABS = [["overview", "Matter and correspondence"], ["work", "Tasks & time"], ["accounts", "Money"], ["bundles", "Bundles"], ["ai", "AI agents"], ["activity", "Activity log"]];
 
 async function viewMatter(id, tab) {
-  const m = await api("/api/matters/" + id);
+  let m;
+  try { m = await api("/api/matters/" + id); } catch (e) {
+    if (/restricted/i.test(e.message)) { app.innerHTML = `<div class="crumb"><a href="#/matters">Matters</a></div><div class="card restricted-card"><div class="lockic">${LOCK_SVG}</div><h2>This matter is restricted</h2><p class="muted">${esc(e.message)}</p></div>`; return; }
+    throw e;
+  }
   app.innerHTML = `<div class="crumb"><a href="#/matters">Matters</a> › ${esc(m.ref)}</div>
   <div class="mhead"><div class="grow"><h1>${esc(m.client.name)} <span style="color:var(--faint);font-weight:400">·</span> ${esc(m.title)}</h1>
     <div class="meta">${areaPill(m.area)}${m.matter_type && m.matter_type !== m.title ? `<span>${esc(m.matter_type)}</span>` : ""}<span>${esc(m.ref)}</span>${m.forum ? `<span>${esc(m.forum)}${m.court_ref ? " · " + esc(m.court_ref) : ""}</span>` : ""}
       <span>${esc(m.fee_earner || "")}</span><span class="pill ${m.status === "Open" ? "good" : ""}">${esc(m.status)}</span>
+      ${m.access && m.access.restricted ? `<button class="pill lockpill" id="lockpill" title="Only ${esc(m.access.people.map((p) => p.name).join(", "))} can see this matter">${LOCK_SVG} Restricted</button>` : ""}
       ${m.owed > 0 ? `<span class="owed">${money(m.owed)} owed</span>` : ""}</div></div>
     <div class="mh-actions"><button class="secondary" id="timer">${timerLabel(id)}</button><button id="askclaude">Ask Claude</button><button class="icon" id="mmore" title="More"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg></button></div></div>
   ${m.status === "Closed" ? `<div class="notebox" style="margin:0 0 14px">This file was closed on ${ukDate(m.closed_at)}${m.closed_by ? " by " + esc(m.closed_by) : ""}. Keep it until <b>${ukDate(m.destroy_after)}</b>${m.destroyed_at ? `. Documents destroyed on ${ukDate(m.destroyed_at)}.` : ", then it can be destroyed from Risk and compliance."}</div>` : ""}
@@ -1460,11 +1465,13 @@ async function viewMatter(id, tab) {
     { label: "Print cover sheet", fn: () => (location.hash = "#/cover/" + id) },
     { label: m.following ? "Stop following this matter" : "Follow this matter (alerts on Today)", fn: async () => { const r = await api(`/api/matters/${m.id}/follow`, { method: "POST", body: { on: !m.following } }); m.following = r.following; toast(r.following ? "Following. What others do on this matter shows in your alerts." : "Stopped following"); } },
     { label: "Ask Vellum about this matter", fn: () => openAsk({ fresh: true }) },
+    { label: m.access && m.access.restricted ? "Who can see this matter…" : "Restrict who can see this matter…", fn: () => accessModal(m) },
     { label: "Download the whole file (zip)", fn: () => { location.href = `/api/matters/${id}/export.zip`; toast("Downloading every document and the matter details"); } },
     { label: "What's missing from the file?", fn: () => askAssistant(m.id, MISSING_PROMPT) },
     "-",
     m.status === "Closed" ? { label: "Reopen file", fn: async () => { if (!confirm("Reopen this file?")) return; await api(`/api/matters/${m.id}/reopen`, { method: "POST" }); toast("File reopened"); route(); } }
       : { label: "Close file…", fn: () => closeFile(m) }]); };
+  const lp = $("#lockpill"); if (lp) lp.onclick = () => accessModal(m);
   const el = $("#tab");
   (({ overview: tabOverview, documents: tabDocs, work: tabWork, accounts: tabAccounts, bundles: tabBundles, ai: tabAI, activity: tabActivity })[tab] || tabOverview)(el, m);
 }
@@ -2045,8 +2052,8 @@ async function toggleTimer(m) {
   const mins = Math.max(1, Math.round((Date.now() - t.start) / 60000));
   const what = prompt(`${mins} minutes. What did you do?`, "");
   if (what === null) return;
-  await api(`/api/matters/${m.id}/time`, { method: "POST", body: { minutes: mins, description: what || "Work on file" } });
-  localStorage.removeItem("cbTimer"); toast(`Recorded ${mins} minutes`); route();
+  const r = await api(`/api/matters/${m.id}/time`, { method: "POST", body: { minutes: mins, description: what || "Work on file" } });
+  localStorage.removeItem("cbTimer"); toast(`Recorded ${r.minutes} minutes (${r.units} unit${r.units === 1 ? "" : "s"})`); route();
 }
 setInterval(() => { const b = $("#timer"); if (b && location.hash.startsWith("#/matter/")) b.textContent = timerLabel(+location.hash.split("/")[2]); }, 30000);
 
@@ -2139,7 +2146,7 @@ function tabAccounts(el, m) {
   const actionCard = (actions, kind) => `<div class="card"><div class="subtabs" id="acts">${actions.map(([k, l]) => `<button type="button" data-k="${k}">${l}</button>`).join("")}</div><div id="actbody"><p class="muted" style="margin:0">Choose what happened.</p></div></div>`;
   let body = "";
   if (MONEY_SUB === "client") {
-    body = `${m.banks_ready ? actionCard(CLIENT_ACTIONS, "client") : `<div class="warn">The firm's bank accounts aren't set up yet, so money can't be recorded. The admin adds them on the <a href="#/accounts">Accounts</a> page.</div>`}
+    body = `${payRequests(m.payment_requests || [], false)}${m.banks_ready ? actionCard(CLIENT_ACTIONS, "client") : `<div class="warn">The firm's bank accounts aren't set up yet, so money can't be recorded. The admin adds them on the <a href="#/accounts">Accounts</a> page.</div>`}
       <h2>Client ledger</h2><div class="card flush">${ledgerTable(clientTx, m.banks.filter((b) => b.kind === "client").length > 1, "No client money yet.")}</div>
       ${(m.funds_requests || []).length ? `<h2>Requests for funds</h2><div class="card flush"><table><tr><th>Date</th><th>Request</th><th>For</th><th class="num">Amount</th></tr>${m.funds_requests.map((r) => `<tr><td>${ukDate(r.created_at.slice(0, 10))}</td><td><a href="#/doc/${r.document_id}">Letter</a></td><td>${esc(r.reason || "")}${r.due_date ? ` <span class="muted">by ${ukDate(r.due_date)}</span>` : ""}</td><td class="num">${money(r.amount_pence)}</td></tr>`).join("")}</table></div>` : ""}
       <p class="muted">Nothing is ever deleted. "correct" reverses a mistake, and both entries stay on record (SRA Accounts Rules).</p>`;
@@ -2190,7 +2197,8 @@ function tabAccounts(el, m) {
       e.preventDefault();
       const v = Object.fromEntries(new FormData(e.target)); v.kind = k; v.amount = +v.amount;
       ["invoice_id", "bank_id", "to_matter_id"].forEach((x) => (v[x] = v[x] ? +v[x] : null));
-      try { await api(`/api/matters/${m.id}/money`, { method: "POST", body: v }); toast("Saved"); route(); } catch (err) { toast(err.message, true); }
+      try { const r = await api(`/api/matters/${m.id}/money`, { method: "POST", body: v });
+        toast(r.pending ? `Payments of ${money(r.over)} or more need a second person to approve them. Nothing has been paid yet: it's waiting for approval.` : "Saved"); route(); } catch (err) { toast(err.message, true); }
     };
   }));
   const inf = $("#if");
@@ -2247,7 +2255,9 @@ window.xeroRetry = async (k, id) => { try { await api(`/api/xero/retry/${k}/${id
 async function viewAccounts() {
   const a = await api("/api/accounts");
   const admin = ME.role === "admin";
+  const preqs = await api("/api/payment-requests");
   app.innerHTML = `<h1>Accounts</h1><p class="sub">Client and office bank accounts, following the SRA Accounts Rules. Your accountant should check the set-up and the first reconciliations.</p>
+  ${payRequests(preqs, true)}
   ${a.due.length ? `<div class="warn"><b>Reconciliation due.</b> ${a.due.map((d) => `${esc(d.bank)}: ${d.last ? "last signed off " + ukDate(d.last) : "never reconciled"}`).join("; ")}. Client accounts must be reconciled at least every 5 weeks and signed off (rule 8.3).</div>` : ""}
   <div class="grid">${a.banks.map((b) => `<div class="card"><div class="muted">${b.kind === "client" ? "Client account" : "Office account"}${b.account_no ? " · ending " + esc(b.account_no) : ""}</div><h3>${esc(b.name)}</h3><div class="stat">${money(b.balance)}</div>
     <div class="muted">Cash book balance. ${b.last_rec ? `Last reconciled to ${ukDate(b.last_rec.statement_date)}${b.last_rec.signed_off_by ? ", signed off by " + esc(b.last_rec.signed_off_by) : " (not signed off)"}` : "Not reconciled yet."}</div></div>`).join("") || `<div class="card"><p>No bank accounts yet.</p></div>`}</div>
@@ -2839,6 +2849,8 @@ async function viewStaff(sec) {
         <div class="row"><div><label>Standard hourly rate £ (for anyone without their own)</label><input name="hourly_rate" type="number" step="0.01" value="${esc(fs.hourly_rate)}"></div><div><label>Invoice numbers start after</label><input name="invoice_start" type="number" value="${esc(fs.invoice_start || "1000")}"></div><div><label>Keep closed files for (years)</label><input name="retention_years" type="number" min="1" max="100" value="${esc(fs.retention_years || "6")}"></div></div></div>
       <div class="set-card"><h3>Signing in</h3><p class="set-sub">Everyone signs in with a password and a 6-digit code from their phone, and must sign in again at least every 12 hours.</p>
         <div class="row"><div><label>Sign out after this many minutes without use</label><input name="idle_minutes" type="number" min="5" max="480" value="${esc(fs.idle_minutes || "60")}"></div><div></div></div></div>
+      <div class="set-card"><h3>Client account payments</h3><p class="set-sub">Payments out of client account of this amount or more wait until a second person approves them. Staff payments need an admin; an admin's payment needs anyone else. Use 0 to switch this off.</p>
+        <div class="row"><div><label>Second approval for payments of £ or more</label><input name="payment_approval_over" type="number" min="0" step="1" value="${esc(fs.payment_approval_over || "1000")}"></div><div></div></div></div>
       ${save}</form>`,
     people: `<div class="set-card flush"><table><tr><th>Name</th><th>Job title</th><th>Username</th><th class="num">Hourly rate (+VAT)</th><th>Role</th><th>Phone code</th><th></th></tr>
       ${st.map((x) => `<tr><td><b>${esc(x.name)}</b></td><td>${esc(x.job_title || "")}${x.experience ? `<div class="muted small">${esc(x.experience)}</div>` : ""}</td><td class="muted">${esc(x.username)}</td><td class="num">${x.hourly_rate_pence ? money(x.hourly_rate_pence) : `<span class="muted">firm rate</span>`}</td><td>${x.role === "admin" ? "Admin" : "Staff"}</td><td>${x.has_2fa ? `<span class="pill good">Set up</span>` : `<span class="pill">Not yet</span>`}</td>
@@ -3272,6 +3284,50 @@ async function exportCard(box) {
   };
   const poll = async () => { const s = await api("/api/admin/export"); if (!box.isConnected) return; draw(s); if (s.state === "running") setTimeout(poll, 1500); };
   draw(await api("/api/admin/export")); poll();
+}
+
+// ---------- Large payments out of client account wait for a second person ----------
+function payRequests(rows, showMatter) {
+  const open = rows.filter((r) => r.status === "pending"), done = rows.filter((r) => r.status !== "pending").slice(0, 5);
+  if (!open.length && !done.length) return "";
+  const row = (r) => `<tr><td>${ukDate(r.requested_at.slice(0, 10))}</td>${showMatter ? `<td><a href="#/matter/${r.matter_id}/accounts">${esc(r.ref)} ${esc(r.client)}</a></td>` : ""}
+    <td>${esc(r.label)}${r.details.payee ? ` to <b>${esc(r.details.payee)}</b>` : ""}<div class="muted small">${esc(r.details.description || "")}${r.details.reference ? " · ref " + esc(r.details.reference) : ""} · asked for by ${esc(r.requested_by)}</div></td>
+    <td class="num"><b>${money(r.amount_pence)}</b></td>
+    <td class="right">${r.status === "pending" ? (r.can_approve ? `<button class="small" data-call="decidePay" data-a1="${r.id}" data-a2="1">Approve and record</button> <button class="secondary small" data-call="decidePay" data-a1="${r.id}" data-a2="0">Reject</button>` : `<span class="pill wait" title="${esc(r.why_not || "")}">Waiting for approval</span>`)
+      : r.status === "approved" ? `<span class="pill good">Approved by ${esc(r.decided_by)}</span>` : `<span class="pill bad" title="${esc(r.reason || "")}">Rejected by ${esc(r.decided_by)}</span>`}</td></tr>`;
+  return `<div class="card ${open.length ? "payreq" : ""}"><h3>${open.length ? "Payments waiting for a second person" : "Payments approved or rejected"}</h3>
+    <p class="muted" style="margin-top:0">Large payments out of client account are only recorded once someone other than the person who asked approves them. Check the payee and bank details against the file, by phone on a number you already know.</p>
+    <table>${[...open, ...done].map(row).join("")}</table></div>`;
+}
+window.decidePay = async (id, ok) => {
+  const approve = ok === "1"; let reason = "";
+  if (!approve) { reason = prompt("Why is it rejected? (kept on record)", ""); if (reason === null) return; }
+  else if (!confirm("Approve this payment? It is recorded in the client ledger straight away.")) return;
+  try { await api(`/api/payment-requests/${id}`, { method: "POST", body: { approve, reason } }); toast(approve ? "Approved and recorded" : "Rejected"); route(); } catch (e) { toast(e.message, true); }
+};
+
+// ---------- Restricted matters: only named people can open them ----------
+const LOCK_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
+async function accessModal(m) {
+  const a = await api(`/api/matters/${m.id}/access`);
+  const on = new Set(a.people.map((p) => p.id));
+  if (!a.restricted) { on.add(a.me); [m.person_responsible, m.person_acting, m.person_assisting].forEach((n) => { const s = a.staff.find((x) => x.name === n); if (s) on.add(s.id); }); }
+  const body = openModal("Who can see this matter", `<form id="acf" class="form" data-nomic>
+    <label class="radio-row"><input type="radio" name="mode" value="open" ${a.restricted ? "" : "checked"} ${a.can_change ? "" : "disabled"}><span><b>Everyone at the firm</b><br><span class="muted small">The usual setting.</span></span></label>
+    <label class="radio-row"><input type="radio" name="mode" value="restricted" ${a.restricted ? "checked" : ""} ${a.can_change ? "" : "disabled"}><span><b>Only these people</b><br><span class="muted small">For example a member of staff's own matter, or a client who knows someone here. Everyone else can't find it in lists, search, the calendar, to-do lists or the AI.</span></span></label>
+    <div class="acc-people" id="accp">${a.staff.map((p) => `<label class="tick"><input type="checkbox" name="u" value="${p.id}" ${on.has(p.id) ? "checked" : ""} ${a.can_change && p.id !== a.me ? "" : "disabled"}> ${esc(p.name)}${p.id === a.me ? ` <span class="muted small">(you)</span>` : ""}${p.role === "admin" ? ` <span class="muted small">(admin)</span>` : ""}</label>`).join("")}</div>
+    <p class="muted small">Admins can always open a restricted matter, for supervision. Every opening is recorded in the activity log.</p>
+    ${a.can_change ? `<div class="modal-foot"><button>Save</button></div>` : `<p class="muted">Only an admin or the person responsible for the matter can change this.</p>`}</form>`);
+  const f = $("#acf", body), pp = $("#accp", body);
+  const sync = () => { pp.classList.toggle("off", f.mode.value !== "restricted"); };
+  f.addEventListener("change", sync); sync();
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const ids = [...f.querySelectorAll("input[name=u]:checked")].map((x) => +x.value);
+    try { const r = await api(`/api/matters/${m.id}/access`, { method: "PUT", body: { restricted: f.mode.value === "restricted", user_ids: ids } });
+      toast(r.restricted ? `Only ${r.people.map((p) => p.name).join(", ")} can see this matter now` : "Everyone at the firm can see this matter"); closeModal(); route();
+    } catch (er) { toast(er.message, true); }
+  };
 }
 
 // ---------- Deadlines counted from the rules, and the usual to-dos for each type of matter ----------

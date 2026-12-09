@@ -113,7 +113,8 @@ def matter_summary(matter_id: int) -> dict:
 
 def record(kind: str, matter_id: int | None, amount_pence: int, tx_date: str, description: str, user_name: str,
            payee: str = "", reference: str = "", invoice_id: int | None = None, method: str = "",
-           bank_id: int | None = None, to_matter_id: int | None = None) -> list[int]:
+           bank_id: int | None = None, to_matter_id: int | None = None, dry_run: bool = False) -> list[int]:
+    """Record money in or out, after checking the SRA Accounts Rules. dry_run only checks."""
     if kind not in ("client_receipt", "client_payment", "transfer", "office_receipt", "office_payment", "client_to_client"):
         raise RuleError("Unknown kind of entry")
     if amount_pence <= 0:
@@ -145,6 +146,8 @@ def record(kind: str, matter_id: int | None, amount_pence: int, tx_date: str, de
     if kind == "transfer" and not invoice_id:
         raise RuleError("Choose the bill this transfer pays. Client money can only be taken for costs after a bill "
                         "has been given to the client (SRA Accounts Rules 4.3).")
+    if dry_run:
+        return []
 
     ids = []
     if kind == "client_to_client":
@@ -240,3 +243,83 @@ def reconciliation_due():
         if not last or last["statement_date"] < (date.today() - timedelta(days=35)).isoformat():
             due.append({"bank": b["name"], "last": last["statement_date"] if last else None})
     return due
+
+
+# ---------- a second person approves large payments out of client account ----------
+
+APPROVAL_KINDS = {"client_payment": "Payment out of client account", "client_to_client": "Transfer to another client matter"}
+
+
+def approval_over() -> int:
+    """Payments out of client account of this many pence or more need a second person (0 = never)."""
+    try:
+        return max(0, round(float(db.setting("payment_approval_over", "1000") or 0) * 100))
+    except ValueError:
+        return 100000
+
+
+def needs_approval(kind: str, amount_pence: int) -> bool:
+    lim = approval_over()
+    return kind in APPROVAL_KINDS and lim > 0 and amount_pence >= lim
+
+
+def init_approvals():
+    with db.tx() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS payment_requests (
+          id INTEGER PRIMARY KEY, matter_id INTEGER NOT NULL REFERENCES matters(id), kind TEXT NOT NULL,
+          amount_pence INTEGER NOT NULL, details TEXT NOT NULL, requested_by TEXT NOT NULL, requested_by_role TEXT,
+          requested_at TEXT DEFAULT CURRENT_TIMESTAMP, status TEXT NOT NULL DEFAULT 'pending',
+          decided_by TEXT, decided_at TEXT, reason TEXT, tx_ids TEXT)""")
+
+
+def request_payment(kind: str, matter_id: int, amount_pence: int, details: dict, u: dict) -> int:
+    import json
+    rid = db.run("INSERT INTO payment_requests(matter_id, kind, amount_pence, details, requested_by, requested_by_role) VALUES (?,?,?,?,?,?)",
+                 matter_id, kind, amount_pence, json.dumps(details), u["name"], u.get("role"))
+    db.audit(u["username"], "payment_approval_asked", matter_id, f"£{amount_pence / 100:,.2f} {details.get('description') or ''}"[:200])
+    return rid
+
+
+def can_approve(req: dict, u: dict) -> tuple[bool, str]:
+    if req["status"] != "pending":
+        return False, "This has already been dealt with."
+    if req["requested_by"] == u["name"]:
+        return False, "A second person must approve it: you asked for this payment."
+    if req.get("requested_by_role") != "admin" and u.get("role") != "admin":
+        return False, "An admin must approve payments asked for by other staff."
+    return True, ""
+
+
+def pending_requests(matter_id: int | None = None) -> list[dict]:
+    import json
+    q = """SELECT p.*, m.ref, c.name AS client FROM payment_requests p JOIN matters m ON m.id=p.matter_id
+           JOIN clients c ON c.id=m.client_id"""
+    rows = db.rows(q + (" WHERE p.matter_id=? ORDER BY p.id DESC LIMIT 30" if matter_id else " WHERE p.status='pending' ORDER BY p.id"),
+                   *([matter_id] if matter_id else []))
+    for r in rows:
+        r["details"] = json.loads(r["details"])
+        r["label"] = APPROVAL_KINDS.get(r["kind"], r["kind"])
+    return rows
+
+
+def decide(rid: int, approve: bool, u: dict, reason: str = "") -> dict:
+    import json
+    req = db.one("SELECT * FROM payment_requests WHERE id=?", rid)
+    if not req:
+        raise RuleError("That request doesn't exist.")
+    ok, why = can_approve(req, u)
+    if not ok:
+        raise RuleError(why)
+    d = json.loads(req["details"])
+    if approve:
+        ids = record(req["kind"], req["matter_id"], req["amount_pence"], d["tx_date"], d.get("description") or "",
+                     req["requested_by"], d.get("payee") or "", d.get("reference") or "", None, d.get("method") or "",
+                     d.get("bank_id"), d.get("to_matter_id"))
+        db.run("UPDATE payment_requests SET status='approved', decided_by=?, decided_at=CURRENT_TIMESTAMP, tx_ids=? WHERE id=?",
+               u["name"], json.dumps(ids), rid)
+        db.audit(u["username"], "payment_approved", req["matter_id"], f"£{req['amount_pence'] / 100:,.2f} asked for by {req['requested_by']}")
+    else:
+        db.run("UPDATE payment_requests SET status='rejected', decided_by=?, decided_at=CURRENT_TIMESTAMP, reason=? WHERE id=?",
+               u["name"], (reason or "")[:300], rid)
+        db.audit(u["username"], "payment_rejected", req["matter_id"], f"£{req['amount_pence'] / 100:,.2f}: {reason or ''}"[:200])
+    return dict(db.one("SELECT * FROM payment_requests WHERE id=?", rid))

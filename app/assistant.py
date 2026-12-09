@@ -256,8 +256,11 @@ def _store(mid, filename, data, mime, who, folder):
 
 def run_tool(name, inp, chat):
     who = chat["who"]
+    hid = chat.get("hidden") or set()
+    if hid and inp.get("matter_id") in hid:
+        raise PermissionError("This matter is restricted to named people.")
     if name == "find":
-        res = H["search"](inp["query"])
+        res = [r for r in H["search"](inp["query"]) if not (r["type"] == "matter" and r["id"] in hid) and r.get("matter_id") not in hid]
         if inp.get("matter_id"):
             res = [r for r in res if r.get("matter_id") == inp["matter_id"] or (r["type"] == "matter" and r["id"] == inp["matter_id"])]
         if not res:
@@ -268,6 +271,7 @@ def run_tool(name, inp, chat):
         t = f"%{inp.get('text', '')}%"
         rs = db.rows("""SELECT m.id, m.ref, m.title, m.status, m.area, c.name FROM matters m JOIN clients c ON c.id=m.client_id
                         WHERE c.name LIKE ? OR m.title LIKE ? OR m.ref LIKE ? ORDER BY m.id DESC LIMIT 60""", t, t, t)
+        rs = [r for r in rs if r["id"] not in hid]
         return "\n".join(f"matter id={r['id']} {r['ref']}: {r['name']} · {r['title']} ({r['area']}, {r['status']})" for r in rs) or "No matters match."
     if name == "matter_overview":
         m = _matter(inp["matter_id"])
@@ -285,6 +289,8 @@ def run_tool(name, inp, chat):
         return "\n".join(lines)
     if name == "read_document":
         d = _docrow(inp["document_id"])
+        if d.get("matter_id") in hid:
+            raise PermissionError("This matter is restricted to named people.")
         p = H["payload"](d)
         head = f"Document id={d['id']} '{d['filename']}' on matter {d['matter_id']}, added {d['uploaded_at'][:10]}."
         if p.get("pdf") is not None:

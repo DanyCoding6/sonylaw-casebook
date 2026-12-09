@@ -181,23 +181,99 @@ def _mlabel(mid):
 
 # ---------- reading ----------
 
+# ---------- client identifiers never go to the AI ----------
+# Dates of birth, Home Office and passport numbers, email addresses, phone numbers and addresses are swapped
+# for placeholders such as [PASSPORT_NO_M12] (12 is the matter) in everything Ask Vellum reads, and swapped
+# back in what it shows and in the changes it makes. Names stay, so it can still find people by name.
+
+ID_KEYS = (("dob", "CLIENT_DOB"), ("ho_ref", "HOME_OFFICE_REF"), ("passport_no", "PASSPORT_NO"),
+           ("email", "CLIENT_EMAIL"), ("phone", "CLIENT_PHONE"), ("address", "CLIENT_ADDRESS"))
+ID_TAG = re.compile(r"\[(" + "|".join(t for _, t in ID_KEYS) + r")_M(\d+)\]")
+
+
+def _client_of(mid):
+    return db.one("SELECT c.* FROM clients c JOIN matters m ON m.client_id=c.id WHERE m.id=?", mid) or {}
+
+
+def _id_pairs(mid):
+    """(pattern, placeholder) for each of the client's identifiers. Numbers match with or without spaces."""
+    c, out = _client_of(mid), []
+    for k, tag in ID_KEYS:
+        v = (c.get(k) or "").strip()
+        if len(v) < 4:
+            continue
+        ph = f"[{tag}_M{mid}]"
+        if k in ("phone", "passport_no", "ho_ref"):
+            chars = [ch for ch in v if ch.isalnum()]
+            pat = r"[\s-]?".join(re.escape(ch) for ch in chars)
+            if k == "phone" and v.startswith("0") and len(chars) > 6:   # +44 7700... as well as 07700...
+                pat = r"(?:" + pat + r"|\+44[\s-]?\(?0?\)?[\s-]?" + r"[\s-]?".join(re.escape(ch) for ch in chars[1:]) + ")"
+            out.append((pat, ph, len(v)))
+        else:
+            out.append((re.escape(v), ph, len(v)))
+            if k == "address":
+                out += [(re.escape(ln.strip(" ,")), ph, len(ln)) for ln in re.split(r"[\n,]", v) if len(ln.strip(" ,")) >= 8]
+    return [(p, t) for p, t, _ in sorted(out, key=lambda x: -x[2])]
+
+
+def hide_ids(out, a):
+    from . import access
+    try:
+        mid = access.matter_of(a or {})
+    except Exception:
+        mid = None
+    if not mid:
+        return out
+    pairs = _id_pairs(mid)
+    if not pairs:
+        return out
+
+    def h(t):
+        for pat, tag in pairs:
+            t = re.sub(pat, tag, t, flags=re.I)
+        return t
+    if isinstance(out, str):
+        return h(out)
+    if isinstance(out, list):
+        return [dict(b, text=h(b["text"])) if isinstance(b, dict) and b.get("type") == "text" else b for b in out]
+    return out
+
+
+def show_ids(x):
+    """Put the real details back, in text or in a tool's input."""
+    if isinstance(x, str):
+        def put(m):
+            k = next(k for k, t in ID_KEYS if t == m.group(1))
+            return (_client_of(int(m.group(2))).get(k) or m.group(0)).strip()
+        return ID_TAG.sub(put, x)
+    if isinstance(x, dict):
+        return {k: show_ids(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [show_ids(v) for v in x]
+    return x
+
+
 def _read(name, a, u, chat):
+    from . import access
     who = u["name"]
+    access.guard(a, u)
+    hid = access.hidden(u)
     if name in ("find", "list_matters", "matter_overview", "read_document"):
-        return assistant.run_tool(name, a, {"who": who, "made": chat["made"]})
+        return assistant.run_tool(name, a, {"who": who, "made": chat["made"], "hidden": hid})
     if name == "todo_list":
         p = _person(a.get("person"), who)
         rows = db.rows("""SELECT t.id, t.title, t.due_date, t.urgent, t.kind, m.id AS mid, m.ref, c.name AS client FROM tasks t
                           LEFT JOIN matters m ON m.id=t.matter_id LEFT JOIN clients c ON c.id=m.client_id
                           WHERE t.done=0 AND COALESCE(t.dismissed,0)=0 AND t.assigned_to=?
                           ORDER BY t.due_date IS NULL, t.due_date LIMIT 120""", p)
+        rows = [r for r in rows if r["mid"] not in hid]
         today = datetime.date.today().isoformat()
         return f"{p}'s open to-dos:\n" + ("\n".join(
             f"- task id={r['id']}: {r['title']}" + (f" (due {r['due_date']}{' OVERDUE' if r['due_date'] < today else ''})" if r["due_date"] else "")
             + (" URGENT" if r["urgent"] else "") + (f" [{r['kind']}]" if r["kind"] else "") + (f" on matter id={r['mid']} {r['ref']} {r['client']}" if r["ref"] else "")
             for r in rows) or "nothing")
     if name == "calendar":
-        evs = workspace.events(_date(a["start"], "start"), _date(a["end"], "end"))
+        evs = [e for e in workspace.events(_date(a["start"], "start"), _date(a["end"], "end")) if e.get("matter_id") not in hid]
         if a.get("person"):
             p = _person(a["person"], who)
             evs = [e for e in evs if (e.get("who") or p) == p]
@@ -214,6 +290,8 @@ def _read(name, a, u, chat):
                           "Still needed from the client:" + ("".join(f"\n- need id={x['id']}: {x['item']} (asked {x['requested_at']}, chased {x['chase_count'] or 0}x)" for x in owed) if owed else " nothing")])
     if name == "clients_to_update":
         d = clientcare.due(who, all_matters=bool(a.get("whole_firm")))
+        d["updates"] = [r for r in d["updates"] if r["id"] not in hid]
+        d["chasers"] = [r for r in d["chasers"] if r["id"] not in hid]
         lines = [f"No news for {d['update_every_days']}+ days:"] + [f"- matter id={r['id']} {r['ref']} {r['client']}: {r['days']} days" + (f", stage {r['stage']}" if r.get("stage") else "") for r in d["updates"]]
         lines += ["Clients who still owe documents (last asked over a week ago):"] + [f"- matter id={r['id']} {r['ref']} {r['client']}: {r['items']} item(s), last asked {r['days']} days ago" for r in d["chasers"]]
         return "\n".join(lines)
@@ -224,12 +302,12 @@ def _read(name, a, u, chat):
         return f"Unpaid bills in total: £{d['total_owed'] / 100:,.2f}\n" + "\n".join(
             f"- matter id={m['id']} {m['ref']} {m['client']}: owes £{m['owed'] / 100:,.2f}" for m in d["unpaid"][:40]) or "Nobody owes anything."
     if name == "time_recorded":
-        q = "SELECT t.user_name, t.entry_date, t.minutes, t.description, m.ref, c.name AS client FROM time_entries t JOIN matters m ON m.id=t.matter_id JOIN clients c ON c.id=m.client_id WHERE t.entry_date BETWEEN ? AND ?"
+        q = "SELECT t.user_name, t.entry_date, t.minutes, t.description, m.ref, c.name AS client, m.id AS mid FROM time_entries t JOIN matters m ON m.id=t.matter_id JOIN clients c ON c.id=m.client_id WHERE t.entry_date BETWEEN ? AND ?"
         args = [_date(a["start"], "start"), _date(a["end"], "end")]
         if a.get("person"):
             q += " AND t.user_name=?"
             args.append(_person(a["person"], who))
-        rows = db.rows(q + " ORDER BY t.entry_date, t.user_name LIMIT 300", *args)
+        rows = [r for r in db.rows(q + " ORDER BY t.entry_date, t.user_name LIMIT 300", *args) if r["mid"] not in hid]
         total = sum(r["minutes"] for r in rows)
         return f"{total} minutes ({total // 6} units) in all.\n" + "\n".join(
             f"- {r['entry_date']} {r['user_name']}: {r['minutes']} min on {r['ref']} {r['client']}: {r['description']}" for r in rows)
@@ -272,6 +350,8 @@ def _read(name, a, u, chat):
 
 def describe(name, a, u) -> str:
     """Check a change and say in plain words what it will do. Raises ValueError if it can't be done."""
+    from . import access
+    access.guard(a, u)
     who = u["name"]
     if name == "add_todo":
         p = _person(a.get("person"), who)
@@ -336,6 +416,8 @@ def describe(name, a, u) -> str:
 
 def do(name, a, u, via: str | None = None, rec: list | None = None) -> str:
     """Make the change. rec, if given, collects what is needed to undo it."""
+    from . import access
+    access.guard(a, u)
     who = u["name"]
     via = via or f"{who} (Ask Vellum)"
     rec = rec if rec is not None else []
@@ -455,7 +537,7 @@ def decide(cid, decision, u):
                     db.audit(u["username"], "ask_action", _matter_of(p["input"]), p["summary"][:300])
             else:
                 out = _read(p["name"], p["input"], u, pend.setdefault("chat", {"made": [], "ui": []}))
-            results.append({"type": "tool_result", "tool_use_id": p["id"], "content": out})
+            results.append({"type": "tool_result", "tool_use_id": p["id"], "content": hide_ids(out, p["input"])})
         except Exception as e:
             results.append({"type": "tool_result", "tool_use_id": p["id"], "is_error": True, "content": f"{str(e)[:300]}"})
     db.run("INSERT INTO ask_msgs(chat_id, role, content, shown, extra) VALUES (?,?,?,?,?)", cid, "user", json.dumps(results),
@@ -511,13 +593,14 @@ def _work(cid, u):
                 # check every change first; anything that can't be done goes straight back as an error
                 calls, bad = [], {}
                 for b in uses:
+                    inp = show_ids(b.input or {})
                     if b.name in ACTIONS:
                         try:
-                            calls.append({"id": b.id, "name": b.name, "input": b.input or {}, "summary": describe(b.name, b.input or {}, u)})
+                            calls.append({"id": b.id, "name": b.name, "input": inp, "summary": describe(b.name, inp, u)})
                         except Exception as e:
                             bad[b.id] = str(e)[:300]
                     else:
-                        calls.append({"id": b.id, "name": b.name, "input": b.input or {}, "summary": ""})
+                        calls.append({"id": b.id, "name": b.name, "input": inp, "summary": ""})
                 if any(c["name"] in ACTIONS for c in calls) and not auto and not bad:
                     # wait for the person: Approve, Approve all, or Cancel
                     db.run("UPDATE ask_chats SET status='waiting', pending=?, cost_gbp=cost_gbp+?, updated_at=? WHERE id=?",
@@ -541,7 +624,7 @@ def _work(cid, u):
                                 db.audit(u["username"], "ask_action", _matter_of(c["input"]), c["summary"][:300])
                         else:
                             out = _read(c["name"], c["input"], u, chat)
-                        results.append({"type": "tool_result", "tool_use_id": c["id"], "content": out})
+                        results.append({"type": "tool_result", "tool_use_id": c["id"], "content": hide_ids(out, c["input"])})
                     except Exception as e:
                         results.append({"type": "tool_result", "tool_use_id": c["id"], "is_error": True, "content": str(e)[:300]})
                 results += [{"type": "tool_result", "tool_use_id": i, "is_error": True, "content": err} for i, err in bad.items()]
@@ -557,7 +640,7 @@ def _work(cid, u):
             ui = x.get("ui", []) + ui
             made = x.get("made", []) + made
         db.run("UPDATE ask_msgs SET shown=?, extra=? WHERE id=(SELECT MAX(id) FROM ask_msgs WHERE chat_id=? AND role='assistant')",
-               final or "", json.dumps({"steps": steps, "ui": ui, "made": made}), cid)
+               show_ids(final or ""), json.dumps({"steps": steps, "ui": ui, "made": made}), cid)
         db.run("UPDATE ask_chats SET status='idle', cost_gbp=cost_gbp+?, updated_at=? WHERE id=?", round(cost, 4),
                datetime.datetime.now().isoformat(timespec="seconds"), cid)
     except Exception as e:

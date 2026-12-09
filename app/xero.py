@@ -184,7 +184,7 @@ def _bank_ref(code):
 
 def _contact(matter_id):
     m = db.one("SELECT m.ref, c.name, c.email FROM matters m JOIN clients c ON c.id=m.client_id WHERE m.id=?", matter_id)
-    return ({"Name": f"{m['name']} ({m['ref']})", **({"EmailAddress": m["email"]} if m.get("email") else {})}, m["ref"]) if m else ({"Name": "Sony Law"}, "")
+    return ({"Name": f"{m['name']} ({m['ref']})", **({"EmailAddress": m["email"]} if m.get("email") else {})}, m["ref"]) if m else ({"Name": db.setting("firm_name") or "Office"}, "")
 
 
 def _mark(kind, local_id, status, xero_id=None, error=None):
@@ -235,7 +235,7 @@ def send_tx(t):
     """Returns (status, xero_id, note)."""
     cb, ob = db.setting("xero_code_client_bank"), db.setting("xero_code_office_bank")
     liab, spend = db.setting("xero_code_client_liability"), db.setting("xero_code_office_spend")
-    contact = _contact(t["matter_id"])[0] if t.get("matter_id") else {"Name": t.get("payee") or "Sony Law"}
+    contact = _contact(t["matter_id"])[0] if t.get("matter_id") else {"Name": t.get("payee") or db.setting("firm_name") or "Office"}
     k = t["kind"]
     if k in ("client_to_client", "client_from_client"):
         return "skip", None, "No money left the bank"
