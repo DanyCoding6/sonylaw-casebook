@@ -125,6 +125,21 @@ jobs:
           if (-not (Test-Path "dist\CasebookServer\tesseract\tesseract.exe")) { throw "Tesseract missing" }
           Write-Host "Server started and answered over HTTPS"
 
+      - name: Test newer code without a new installer
+        shell: pwsh
+        run: |
+          $code = "$env:RUNNER_TEMP\code\test"
+          New-Item -ItemType Directory -Force $code | Out-Null
+          Copy-Item -Recurse app, static $code
+          $env:CASEBOOK_HOME = "$env:RUNNER_TEMP\cbhome2"
+          $p = Start-Process -FilePath "dist\CasebookServer\CasebookServer.exe" -ArgumentList "--check-code", "`"$code`"" -Wait -PassThru
+          if (Test-Path "$env:CASEBOOK_HOME\server.log") { Get-Content "$env:CASEBOOK_HOME\server.log" -Tail 30 }
+          if ($p.ExitCode -ne 0) { throw "the fetched code failed its check (exit $($p.ExitCode))" }
+          Add-Content "$code\app\main.py" "raise ImportError('needs a package this PC lacks')"
+          $p = Start-Process -FilePath "dist\CasebookServer\CasebookServer.exe" -ArgumentList "--check-code", "`"$code`"" -Wait -PassThru
+          if ($p.ExitCode -ne 3) { throw "broken code wasn't refused (exit $($p.ExitCode))" }
+          Write-Host "Newer code is checked on this PC's packages before it's used"
+
       - name: Test voice notes in the packaged app
         shell: pwsh
         timeout-minutes: 15

@@ -2,6 +2,8 @@
 ; Internal names (CasebookServer.exe, C:\ProgramData\Casebook, the "Casebook Server"/"Casebook Update" tasks,
 ; the firewall rule and the installer file name) stay as they are so existing installs keep updating.
 #define AppVer GetEnv("CASEBOOK_VERSION")
+; the commit this installer was built from, so the nightly update knows which code is built in
+#define Commit GetEnv("GITHUB_SHA")
 #if AppVer == ""
   #define AppVer "0.1.0"
 #endif
@@ -32,6 +34,8 @@ Source: "casebook.ico"; DestDir: "{app}"
 Source: "phone-access.ps1"; DestDir: "{app}"
 Source: "update.ps1"; DestDir: "{app}"
 Source: "server-task.ps1"; DestDir: "{app}"
+; the Python packages built in: newer code fetched at night is only used if it needs the same ones
+Source: "..\requirements.txt"; DestDir: "{app}"
 ; The Vellum app for Windows (built from desktop/). The server also offers it to the other office PCs from Settings.
 Source: "..\dist-desktop\Vellum-Setup.exe"; DestDir: "{app}\desktop"; Flags: ignoreversion
 ; what the app's quiet updates read from this server
@@ -39,6 +43,8 @@ Source: "..\dist-desktop\latest.yml"; DestDir: "{app}\desktop"; Flags: ignorever
 Source: "..\dist-desktop\Vellum-Setup.exe.blockmap"; DestDir: "{app}\desktop"; Flags: ignoreversion skipifsourcedoesntexist
 
 [InstallDelete]
+; a new installer always brings newer code than anything the nightly update fetched before it
+Type: files; Name: "{commonappdata}\Casebook\code\current.txt"
 ; shortcuts from before the app was called Vellum
 Type: files; Name: "{autodesktop}\Casebook.lnk"
 Type: files; Name: "{autoprograms}\Casebook.lnk"
@@ -97,7 +103,10 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
+  begin
     SaveStringToFile(ExpandConstant('{app}\version.txt'), '{#AppVer}', False);
+    SaveStringToFile(ExpandConstant('{app}\commit.txt'), Copy('{#Commit}', 1, 12), False);
+  end;
 end;
 
 // The app reads this on first start, so it opens this PC's Vellum without asking.

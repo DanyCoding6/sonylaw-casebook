@@ -591,8 +591,17 @@ def _update_info() -> dict:
             last = open("/data/update.log").read().strip().splitlines()[-1]
         except (OSError, IndexError):
             pass
+    code_when = ""                       # newer code the nightly update fetched without a new installer
+    if cfg_path and getattr(sys, "frozen", False):
+        code = os.path.join(os.path.dirname(cfg_path), "code")
+        try:
+            name = open(os.path.join(code, "current.txt")).read().strip()
+            if name and os.path.abspath(__file__).startswith(os.path.abspath(os.path.join(code, name))):
+                code_when = open(os.path.join(code, name, "when.txt")).read().strip()
+        except OSError:
+            pass
     return {"version": version, "cloud": bool(os.environ.get("CASEBOOK_CLOUD")), "update_last": last, "auto_update": cfg.get("auto_update", True),
-            "update_token": bool(cfg.get("update_token"))}
+            "update_token": bool(cfg.get("update_token")), "code_when": code_when}
 
 
 class UpdateSettings(BaseModel):
@@ -1678,9 +1687,12 @@ def finder_installer(request: Request):
 
 @app.get("/finder/VellumFinder.exe")
 def finder_exe():
-    f = os.path.join(STATIC, "finder", "VellumFinder.exe")
-    if os.path.isfile(f):
-        return FileResponse(f, media_type="application/octet-stream", filename="VellumFinder.exe")
+    import sys
+    # built by the installer's build, so it's in the program's own copy of static even when newer code is running
+    for base in (STATIC, os.path.join(getattr(sys, "_MEIPASS", STATIC), "static")):
+        f = os.path.join(base, "finder", "VellumFinder.exe")
+        if os.path.isfile(f):
+            return FileResponse(f, media_type="application/octet-stream", filename="VellumFinder.exe")
     return RedirectResponse(finder.RELEASE_URL)
 
 
