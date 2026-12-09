@@ -15,7 +15,7 @@ from . import db, crypto, bundles, ai, commands, ocr, backup, search, emails, mi
 from . import ask as askv
 from . import export as exporter
 from . import currency as currency_mod
-from . import mcpserver, xero, compliance, address, calwatch, meetbot
+from . import mcpserver, xero, compliance, address, calwatch, meetbot, agents, review
 import urllib.parse
 
 app = FastAPI(title="Vellum", docs_url=None, redoc_url=None)
@@ -39,6 +39,8 @@ def _startup():
     enquiries.init()
     today.init()
     askv.init()
+    review.init()
+    agents.init()
     meetings.init()
     calwatch.init()
     if os.environ.get("CASEBOOK_NO_CALWATCH") != "1":
@@ -55,6 +57,8 @@ def _startup():
                        cards=workspace.card_rows)
     askv.H.update(dashboard=lambda u: dashboard(u), rate=user_rate, enquiry_add=lambda body, u: add_enquiry(body, u),
                   matter_money=_ask_money)
+    review.H.update(payload=lambda d: _doc_payload(d))
+    agents.H.update(store_document=_agent_store)
     for d in db.rows("SELECT id, filename, mime FROM documents WHERE category IS NULL OR category=''"):
         db.run("UPDATE documents SET category=? WHERE id=?", guess_folder(d["filename"], d["mime"]), d["id"])
     import threading
@@ -865,6 +869,12 @@ def _file_email(mid: int, raw: bytes, direction: str, who: str):
     return out
 
 
+def _agent_store(mid, filename, data, mime, who, username, folder):
+    r = store_document(mid, filename, data, mime, who, username, folder)
+    ocr.process_later([r["id"]])
+    return r
+
+
 def _assistant_store(mid, filename, data, mime, who, username, folder):
     r = store_document(mid, filename, data, mime, who + " (Assistant)", username, folder)
     ocr.process_later([r["id"]])
@@ -1074,7 +1084,7 @@ def _tocheck_rows():
                        WHERE n.kind='ai_draft' AND n.checked_at IS NULL ORDER BY n.id DESC LIMIT 200""")
     docs = db.rows("""SELECT d.id, d.matter_id, d.filename AS title, d.uploaded_by AS created_by, d.uploaded_at AS created_at,
                       m.ref, c.name AS client FROM documents d JOIN matters m ON m.id=d.matter_id JOIN clients c ON c.id=m.client_id
-                      WHERE d.uploaded_by LIKE '%(Assistant)%' AND d.checked_at IS NULL ORDER BY d.id DESC LIMIT 200""")
+                      WHERE (d.uploaded_by LIKE '%(Assistant)%' OR d.uploaded_by LIKE '%(Agent)%') AND d.checked_at IS NULL AND d.deleted_at IS NULL ORDER BY d.id DESC LIMIT 200""")
     return [{**n, "kind": "note"} for n in notes] + [{**d, "kind": "document"} for d in docs]
 
 
@@ -1148,7 +1158,7 @@ async def new_version(did: int, file: UploadFile = File(...), u=Depends(user)):
         crypto.delete(d["ocr_name"])
     db.run("UPDATE documents SET stored_name=?, size=?, pages=COALESCE(?, pages), checked_at=NULL, checked_by=NULL, "
            "ocr_name=NULL, ocr_status=NULL, "
-           "uploaded_by=CASE WHEN uploaded_by LIKE '%(Assistant)%' THEN ? ELSE uploaded_by END WHERE id=?",
+           "uploaded_by=CASE WHEN uploaded_by LIKE '%(Assistant)%' OR uploaded_by LIKE '%(Agent)%' THEN ? ELSE uploaded_by END WHERE id=?",
            crypto.save(data), len(data), pages, u["name"], did)
     db.audit(u["username"], "document_new_version", d["matter_id"], d["filename"])
     ocr.process_later([did])
@@ -2700,7 +2710,7 @@ def time_estimate(mid: int, body: TimeEstimateIn, u=Depends(user)):
         docs = [d for d in docs if d["id"] in body.document_ids]
     if body.since:
         docs = [d for d in docs if d["uploaded_at"][:10] >= body.since]
-    docs = [d for d in docs if "(Assistant)" not in (d["uploaded_by"] or "") and not (d["uploaded_by"] or "").startswith(("Vellum", "Casebook"))]
+    docs = [d for d in docs if "(Assistant)" not in (d["uploaded_by"] or "") and "(Agent)" not in (d["uploaded_by"] or "") and not (d["uploaded_by"] or "").startswith(("Vellum", "Casebook"))]
     notes = [n for n in db.rows("SELECT * FROM notes WHERE matter_id=? AND kind != 'ai_draft' ORDER BY created_at", mid)
              if not body.document_ids and (not body.since or n["created_at"][:10] >= body.since)]
     done = {r["source"] for r in db.rows("SELECT source FROM time_entries WHERE matter_id=? AND source IS NOT NULL", mid)}
@@ -3484,6 +3494,341 @@ def ask_delete(cid: int, u=Depends(user)):
         raise HTTPException(400, "Wait until it has finished")
     db.run("DELETE FROM ask_msgs WHERE chat_id=?", cid)
     db.run("DELETE FROM ask_chats WHERE id=?", cid)
+    return {"ok": True}
+
+
+# ---------------- Agents: hand a whole job on a matter to Vellum ----------------
+
+class AgentJobIn(BaseModel):
+    agent: str | None = None
+    brief: str = ""
+
+
+class AgentApproveIn(BaseModel):
+    steps: list[dict]
+    extra: str = ""
+    mode: str = "plan"
+
+
+class AgentDefIn(BaseModel):
+    name: str
+    description: str = ""
+    instructions: str
+    area: str = ""
+    careful: bool = True
+    shared: bool = False
+
+
+def _job(jid: int, u, act: bool = False) -> dict:
+    j = db.one("SELECT * FROM agent_jobs WHERE id=?", jid)
+    if not j:
+        raise HTTPException(404, "No such job")
+    matter_or_404(j["matter_id"])
+    if act and j["user_id"] != u["id"] and u["role"] != "admin":
+        raise HTTPException(403, f"Only {j['user_name']} (who started this job) or an administrator can do that")
+    return j
+
+
+@app.get("/api/agents")
+def agent_catalogue(matter_id: int | None = None, u=Depends(user)):
+    area = matter_or_404(matter_id)["area"] if matter_id else None
+    return {"agents": agents.catalogue(area, u), "cap_gbp": agents.cap_default(), "ai": ai.available()}
+
+
+@app.post("/api/matters/{mid}/agent-jobs")
+def agent_start(mid: int, body: AgentJobIn, u=Depends(user)):
+    matter_or_404(mid)
+    if not ai.available():
+        raise HTTPException(400, "AI is switched off: an administrator adds the AI key in Settings › AI and connections.")
+    try:
+        jid = agents.create(mid, u, body.agent, body.brief)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    db.audit(u["username"], "agent_started", mid, (body.agent or body.brief)[:200])
+    return {"id": jid}
+
+
+@app.get("/api/agent-jobs/mine")
+def agent_jobs_mine(u=Depends(user)):
+    """Jobs this person started that need them, are still going, or finished in the last day."""
+    return db.rows("""SELECT j.id, j.title, j.status, j.matter_id, m.ref, c.name AS client FROM agent_jobs j
+                      JOIN matters m ON m.id=j.matter_id JOIN clients c ON c.id=m.client_id
+                      WHERE j.user_id=? AND (j.status IN ('planning','plan_ready','running','asking','approving')
+                            OR (j.status IN ('done','stopped') AND j.updated_at >= datetime('now','localtime','-1 day')))
+                      ORDER BY CASE WHEN j.status IN ('plan_ready','asking','approving') THEN 0 ELSE 1 END, j.id DESC LIMIT 8""", u["id"])
+
+
+@app.get("/api/matters/{mid}/agent-jobs")
+def agent_jobs(mid: int, u=Depends(user)):
+    matter_or_404(mid)
+    return agents.jobs_for(mid)
+
+
+@app.get("/api/agent-jobs/{jid}")
+def agent_job(jid: int, u=Depends(user)):
+    j = _job(jid, u)
+    v = agents.view(jid)
+    v["can_act"] = j["user_id"] == u["id"] or u["role"] == "admin"
+    return v
+
+
+@app.post("/api/agent-jobs/{jid}/approve")
+def agent_approve(jid: int, body: AgentApproveIn, u=Depends(user)):
+    _job(jid, u, act=True)
+    try:
+        agents.approve(jid, body.steps, body.extra, body.mode, u)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+@app.post("/api/agent-jobs/{jid}/answer")
+def agent_answer(jid: int, body: dict, u=Depends(user)):
+    _job(jid, u, act=True)
+    text = str(body.get("answer") or "").strip()
+    if not text:
+        raise HTTPException(400, "Type or pick an answer")
+    try:
+        agents.answer(jid, text, u)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+@app.post("/api/agent-jobs/{jid}/decide")
+def agent_decide(jid: int, body: dict, u=Depends(user)):
+    _job(jid, u, act=True)
+    if body.get("decision") not in ("once", "all", "no"):
+        raise HTTPException(400, "Choose approve, approve the rest or skip")
+    try:
+        agents.decide(jid, body["decision"], u)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+@app.post("/api/agent-jobs/{jid}/budget")
+def agent_budget(jid: int, body: dict, u=Depends(user)):
+    _job(jid, u, act=True)
+    try:
+        agents.budget(jid, bool(body.get("go")), u)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+@app.post("/api/agent-jobs/{jid}/stop")
+def agent_stop(jid: int, u=Depends(user)):
+    _job(jid, u, act=True)
+    agents.stop(jid, u)
+    return {"ok": True}
+
+
+@app.post("/api/agent-jobs/{jid}/resume")
+def agent_resume(jid: int, u=Depends(user)):
+    _job(jid, u, act=True)
+    if not ai.available():
+        raise HTTPException(400, "AI is switched off")
+    try:
+        agents.resume(jid, u)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+@app.post("/api/agent-jobs/{jid}/undo/{idx}")
+def agent_undo(jid: int, idx: int, u=Depends(user)):
+    _job(jid, u, act=True)
+    try:
+        return {"undone": agents.undo(jid, idx, u)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/agent-defs")
+def agent_defs(u=Depends(user)):
+    return db.rows("SELECT * FROM agent_defs WHERE archived=0 AND (shared=1 OR created_by_id=? OR ?) ORDER BY name", u["id"], u["role"] == "admin")
+
+
+@app.post("/api/agent-defs")
+def agent_def_add(body: AgentDefIn, u=Depends(user)):
+    if not body.name.strip() or len(body.instructions.strip()) < 20:
+        raise HTTPException(400, "Give the agent a name and say in a few sentences what it should do")
+    did = db.run("""INSERT INTO agent_defs(name, area, description, instructions, careful, shared, created_by, created_by_id, approved_by)
+                    VALUES (?,?,?,?,?,?,?,?,?)""", body.name.strip()[:80], body.area or "", body.description.strip()[:300],
+                 body.instructions.strip()[:8000], 1 if body.careful else 0, 1 if (body.shared and u["role"] == "admin") else 0,
+                 u["name"], u["id"], u["name"] if (body.shared and u["role"] == "admin") else None)
+    db.audit(u["username"], "agent_defined", None, body.name[:100])
+    return {"id": did}
+
+
+@app.patch("/api/agent-defs/{did}")
+def agent_def_edit(did: int, body: AgentDefIn, u=Depends(user)):
+    d = db.one("SELECT * FROM agent_defs WHERE id=?", did)
+    if not d or (d["created_by_id"] != u["id"] and u["role"] != "admin"):
+        raise HTTPException(404, "Not found")
+    share = 1 if (body.shared and u["role"] == "admin") else (d["shared"] if u["role"] != "admin" else 0)
+    db.run("UPDATE agent_defs SET name=?, area=?, description=?, instructions=?, careful=?, shared=?, approved_by=? WHERE id=?",
+           body.name.strip()[:80], body.area or "", body.description.strip()[:300], body.instructions.strip()[:8000],
+           1 if body.careful else 0, share, u["name"] if share and u["role"] == "admin" else d["approved_by"], did)
+    db.audit(u["username"], "agent_def_changed", None, body.name[:100] + (" (shared with everyone)" if share else ""))
+    return {"ok": True}
+
+
+@app.delete("/api/agent-defs/{did}")
+def agent_def_del(did: int, u=Depends(user)):
+    d = db.one("SELECT * FROM agent_defs WHERE id=?", did)
+    if not d or (d["created_by_id"] != u["id"] and u["role"] != "admin"):
+        raise HTTPException(404, "Not found")
+    db.run("UPDATE agent_defs SET archived=1 WHERE id=?", did)
+    return {"ok": True}
+
+
+# ---------------- Review tables: the same questions across many documents ----------------
+
+class ReviewIn(BaseModel):
+    title: str = "Review table"
+    columns: list[str]
+    document_ids: list[int]
+
+
+class CellIn(BaseModel):
+    checked: bool | None = None
+    rag: str | None = None
+    comment: str | None = None
+    answer: str | None = None
+
+
+def _review(tid: int) -> dict:
+    t = db.one("SELECT * FROM review_tables WHERE id=?", tid)
+    if not t:
+        raise HTTPException(404, "No such table")
+    matter_or_404(t["matter_id"])
+    return t
+
+
+@app.get("/api/review-presets")
+def review_presets(matter_id: int | None = None, u=Depends(user)):
+    area = matter_or_404(matter_id)["area"] if matter_id else None
+    return review.presets_for(area)
+
+
+@app.post("/api/matters/{mid}/reviews")
+def review_add(mid: int, body: ReviewIn, u=Depends(user)):
+    matter_or_404(mid)
+    if not ai.available():
+        raise HTTPException(400, "AI is switched off: an administrator adds the AI key in Settings › AI and connections.")
+    try:
+        tid = review.create(mid, body.title, body.columns, body.document_ids, u["name"])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    db.audit(u["username"], "review_table", mid, f"{body.title[:100]} ({len(body.document_ids)} documents)")
+    review.start(tid)
+    return {"id": tid}
+
+
+@app.get("/api/matters/{mid}/reviews")
+def review_list(mid: int, u=Depends(user)):
+    matter_or_404(mid)
+    return db.rows("""SELECT t.id, t.title, t.status, t.created_by, t.created_at, t.cost_gbp,
+                      (SELECT COUNT(*) FROM review_rows r WHERE r.table_id=t.id) AS documents
+                      FROM review_tables t WHERE t.matter_id=? ORDER BY t.id DESC""", mid)
+
+
+@app.get("/api/reviews/{tid}")
+def review_get(tid: int, u=Depends(user)):
+    t = _review(tid)
+    v = review.view(tid)
+    m = db.one("SELECT m.ref, m.title, c.name AS client FROM matters m JOIN clients c ON c.id=m.client_id WHERE m.id=?", t["matter_id"])
+    return {**v, "matter": m}
+
+
+@app.post("/api/reviews/{tid}/fill")
+def review_fill(tid: int, u=Depends(user)):
+    _review(tid)
+    review.start(tid)
+    return {"ok": True}
+
+
+@app.post("/api/reviews/{tid}/columns")
+def review_col(tid: int, body: dict, u=Depends(user)):
+    _review(tid)
+    q = str(body.get("question") or "").strip()
+    if not q:
+        raise HTTPException(400, "Type the question")
+    try:
+        review.add_column(tid, q)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    review.start(tid)
+    return {"ok": True}
+
+
+@app.delete("/api/reviews/{tid}/columns/{col}")
+def review_col_del(tid: int, col: int, u=Depends(user)):
+    _review(tid)
+    try:
+        review.remove_column(tid, col)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+@app.post("/api/reviews/{tid}/documents")
+def review_docs(tid: int, body: dict, u=Depends(user)):
+    _review(tid)
+    review.add_documents(tid, [int(x) for x in body.get("document_ids") or []])
+    review.start(tid)
+    return {"ok": True}
+
+
+@app.patch("/api/review-cells/{cid}")
+def review_cell(cid: int, body: CellIn, u=Depends(user)):
+    c = db.one("SELECT table_id FROM review_cells WHERE id=?", cid)
+    if not c:
+        raise HTTPException(404, "Not found")
+    _review(c["table_id"])
+    try:
+        return review.mark(cid, u["name"], body.checked, body.rag, body.comment, body.answer)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/reviews/{tid}/ask")
+def review_ask(tid: int, body: dict, u=Depends(user)):
+    t = _review(tid)
+    q = str(body.get("question") or "").strip()
+    if not q:
+        raise HTTPException(400, "Type a question")
+    db.audit(u["username"], "review_question", t["matter_id"], q[:200])
+    return review.ask(tid, q[:2000])
+
+
+@app.get("/api/reviews/{tid}/export.csv")
+def review_csv(tid: int, u=Depends(user)):
+    t = _review(tid)
+    db.audit(u["username"], "review_exported", t["matter_id"], t["title"])
+    return Response(review.csv_bytes(tid), media_type="text/csv", headers={"Content-Disposition": _disp("attachment", t["title"] + ".csv")})
+
+
+@app.post("/api/reviews/{tid}/save")
+def review_save(tid: int, u=Depends(user)):
+    t = _review(tid)
+    fn = re.sub(r'[\\/:*?"<>|\r\n]+', " ", t["title"]).strip()[:100] + ".xlsx"
+    r = store_document(t["matter_id"], fn, review.xlsx_bytes(tid), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       u["name"], u["username"], "Drafts")
+    return {"id": r["id"], "filename": fn}
+
+
+@app.delete("/api/reviews/{tid}")
+def review_del(tid: int, u=Depends(user)):
+    t = _review(tid)
+    if t["status"] == "working":
+        raise HTTPException(400, "Wait until it has finished")
+    db.run("DELETE FROM review_cells WHERE table_id=?", tid)
+    db.run("DELETE FROM review_rows WHERE table_id=?", tid)
+    db.run("DELETE FROM review_tables WHERE id=?", tid)
+    db.audit(u["username"], "review_deleted", t["matter_id"], t["title"])
     return {"ok": True}
 
 

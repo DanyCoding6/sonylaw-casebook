@@ -1,6 +1,6 @@
 # Vellum: Sony Law case management (prototype)
 
-Simple, private case management for high-street law firms, starting with Sony Law (family, immigration, asylum and human rights).
+Simple, private case management for Sony Law's work: family, immigration, asylum and human rights.
 **Prototype.** Demo data only. Do not put real client data in it until the "Before real use" list below is done.
 
 ## What it does
@@ -15,7 +15,9 @@ Simple, private case management for high-street law firms, starting with Sony La
 | **Tasks and time** | Tasks with due dates and owners, court deadlines from a hearing date (PD27A), a one-click timer, time records. |
 | **Money** | PDF invoices (time, fixed fee, VAT, disbursements), client and office bank accounts following the SRA Accounts Rules: no client ledger can go overdrawn, transfers only against a bill, corrections instead of deletions, three-way reconciliation with sign-off and a 5-week reminder, central bills record, CSV for the accountant. |
 | **Bundles** | Family (PD27A) and tribunal bundles: hyperlinked index, bookmarks, page numbers, typed/spoken commands. |
-| **Ask AI** | Summaries, client emails, translation, refusal letter review, country research, skeleton drafts, with anonymising and citation checks. Shows the cost of each request. |
+| **Agents** | Hand a whole job on a matter to Vellum ("Answer a Home Office refusal", "Get ready for a hearing", "Build the human rights case", or the firm's own). It reads the file and writes a step plan; a person edits and approves it; then it works through the plan, stops to ask when it needs a judgment call, and lists every change with an Undo button. Drafts wait in To check, client details are swapped for placeholders before anything goes to the AI, every case it cites is looked up on the official case law sites, and it never sends anything. |
+| **Review tables** | The same questions asked of many documents at once: one row per document, one column per question. Each answer shows the words it came from, and Vellum checks those words are in the document. Tick, flag red/amber/green, comment, ask questions of the table, save it as a spreadsheet. |
+| **Ask AI** | Quick one-off jobs: summaries, client emails, translation, refusal letter review, country research, skeleton drafts, with anonymising and citation checks. Shows the cost of each request. |
 | **Moving from another system** | Matter list, client details and matter balances (CSV/Excel) with column matching, plus document folders matched to matters. |
 | **Phone** | Works as an app on phones (Add to Home Screen). Nothing is stored on the phone. |
 | **Security** | HTTPS inside the office, phone-code sign-in, lockout after 5 wrong tries, staff management, nightly encrypted backups. |
@@ -95,14 +97,11 @@ To run like the office server (HTTPS, data in ./home): `python casebook_server.p
 - [ ] Try the installers on the office PCs (built and smoke-tested on GitHub's Windows machines, not yet on real office PCs).
 - [ ] Update the firm's privacy notice and data protection records; data protection impact assessment (special category data).
 - [ ] Bring Sony Law's files across from the old system.
-- [ ] Proper billing: invoice PDFs, VAT. Client money must stay in an SRA Accounts Rules compliant system; this app only tracks it.
 - [ ] Test the AI with the firm's API key and check costs.
 - [ ] Try the meeting notetaker in a real Google Meet call (tested against a stand-in call page; Meet's page can change).
 - [ ] If clients' Google Workspace calls refuse guests, give the notetaker its own Google account.
 
 ## Ideas for next versions
-- Time recording and invoice generation.
-- Email: file emails from Outlook into a matter; send AI-drafted emails to Outlook as drafts.
 - Key-date calculator from directions (e.g. bundle due 5 working days before hearing).
 - Gov.uk form prefill from matter data (FLR(M) etc.), with the solicitor checking and submitting.
 - Precedents library for letters and statements in Word.

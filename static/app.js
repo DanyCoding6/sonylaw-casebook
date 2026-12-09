@@ -196,7 +196,7 @@ $("#menu").onclick = () => document.body.classList.toggle("menu-open");
 $("#scrim").onclick = () => document.body.classList.remove("menu-open");
 function markNav() {
   const first = (location.hash.slice(2).split(/[/?]/)[0]) || "";
-  const sect = first === "matter" || first === "bundle" || first === "doc" || first === "new" ? "matters" : first === "import" ? "staff" : first;
+  const sect = ["matter", "bundle", "doc", "new", "agent", "review"].includes(first) ? "matters" : first === "import" ? "staff" : first;
   document.querySelectorAll("#side nav a").forEach((a) => a.classList.toggle("on", a.dataset.nav === sect));
 }
 
@@ -231,12 +231,15 @@ function route() {
   if (parts[0] === "mail") return viewMail();
   if (parts[0] === "check") return viewCheck();
   if (parts[0] === "meeting") return viewMeeting(+parts[1]);
+  if (parts[0] === "agent") return viewAgentJob(+parts[1]);
+  if (parts[0] === "review") return viewReview(+parts[1]);
   if (parts[0] === "howwework") return viewHowWeWork();
   if (parts[0] === "assistant" || parts[0] === "claude") { if (q.get("matter")) { askAssistant(+q.get("matter"), "Help me with this matter."); history.back(); return; } return viewClaude(); }
   app.innerHTML = "<p>Page not found.</p>";
 }
 
-const areaPill = (a) => `<span class="pill ${a === "family" ? "fam" : a === "immigration" ? "imm" : ""}">${a === "family" ? "Family" : a === "immigration" ? "Immigration" : "Other"}</span>`;
+const AREA_LABELS = { immigration: "Immigration", family: "Family", other: "Other" };
+const areaPill = (a) => `<span class="pill area-${esc(a || "other")} ${a === "family" ? "fam" : a === "immigration" ? "imm" : ""}">${esc(AREA_LABELS[a] || "Other")}</span>`;
 
 function matterTable(ms, cols = "full") {
   if (!ms.length) return `<p class="muted" style="padding:16px 20px;margin:0">Nothing here.</p>`;
@@ -1427,7 +1430,7 @@ async function viewNew() {
 }
 
 // ---------- matter ----------
-const TABS = [["overview", "Matter and correspondence"], ["work", "Tasks & time"], ["accounts", "Money"], ["bundles", "Bundles"], ["ai", "Ask AI"], ["activity", "Activity log"]];
+const TABS = [["overview", "Matter and correspondence"], ["work", "Tasks & time"], ["accounts", "Money"], ["bundles", "Bundles"], ["ai", "AI agents"], ["activity", "Activity log"]];
 
 async function viewMatter(id, tab) {
   const m = await api("/api/matters/" + id);
@@ -2298,28 +2301,26 @@ const AI_TASKS = [
   ["ask", "Ask about this matter", "Answers only from the documents you choose."],
 ];
 
-function tabAI(el, m) {
-  const preset = JSON.parse(sessionStorage.getItem("aiPreset") || "null"); sessionStorage.removeItem("aiPreset");
-  el.innerHTML = `${ME.ai ? "" : `<div class="warn">AI isn't switched on yet. The admin can add the AI key in Settings.</div>`}
-  <div class="warn"><b>Every AI answer is a draft.</b> Check every fact, date and authority before it leaves the office. The client's name, date of birth, Home Office ref and passport number are replaced with placeholders before anything is sent, and each request is logged. Scanned PDFs and photos are sent as images, so their contents are not anonymised.</div>
+function oneOffAI(el, m, preset) {
+  el.innerHTML = `<div class="warn"><b>Every AI answer is a draft.</b> Check every fact, date and authority before it leaves the office. The client's name, date of birth, Home Office ref and passport number are replaced with placeholders before anything is sent, and each request is logged. Scanned PDFs and photos are sent as images, so their contents are not anonymised.</div>
   <div class="grid"><div class="card"><h3>1. What do you need?</h3>
-    <select id="task">${AI_TASKS.map(([k, l]) => `<option value="${k}" ${(preset?.task || "summarise") === k ? "selected" : ""}>${l}</option>`).join("")}</select>
+    <select id="aitask">${AI_TASKS.map(([k, l]) => `<option value="${k}" ${(preset?.task || "summarise") === k ? "selected" : ""}>${l}</option>`).join("")}</select>
     <p class="muted" id="taskhelp"></p></div>
   <div class="card"><h3>2. Which documents?</h3><div style="max-height:320px;overflow:auto">${m.documents.map((d) => `<label style="display:flex;gap:8px;color:var(--ink);font-size:14px"><input type="checkbox" value="${d.id}" class="aidoc" style="width:auto" ${preset?.did === d.id ? "checked" : ""}>${esc(d.filename)} ${d.sensitive ? `<span class="pill lock">Confidential</span>` : ""}</label>`).join("") || `<p class="muted">Upload documents first.</p>`}</div>
-  <label>Anything else? (question, instructions, research questions)</label><textarea id="extra" placeholder="e.g. Keep the email short; client reads English but prefers simple words."></textarea>
-  <p><button id="go">Run</button> <span id="busy" class="muted"></span></p></div></div>
-  <div id="out"></div>`;
-  const help = () => ($("#taskhelp").textContent = AI_TASKS.find((t) => t[0] === $("#task").value)[2]);
-  $("#task").onchange = help; help();
-  $("#go").onclick = async () => {
-    const task = $("#task").value;
+  <label>Anything else? (question, instructions, research questions)</label><textarea id="aiextra" placeholder="e.g. Keep the email short; client reads English but prefers simple words."></textarea>
+  <p><button id="aigo">Run</button> <span id="aibusy" class="muted"></span></p></div></div>
+  <div id="aiout"></div>`;
+  const help = () => ($("#taskhelp").textContent = AI_TASKS.find((t) => t[0] === $("#aitask").value)[2]);
+  $("#aitask").onchange = help; help();
+  $("#aigo").onclick = async () => {
+    const task = $("#aitask").value;
     const ids = [...el.querySelectorAll(".aidoc:checked")].map((i) => +i.value);
     if (!ids.length && !["research", "ask", "matter_summary", "cover_letter", "complaint_response", "chronology", "evidence_table"].includes(task)) return toast("Tick at least one document", true);
-    $("#go").disabled = true; $("#busy").textContent = "Working… this can take a minute for long documents.";
+    $("#aigo").disabled = true; $("#aibusy").textContent = "Working… this can take a minute for long documents.";
     try {
-      const r = await api(`/api/matters/${m.id}/ai`, { method: "POST", body: { task, document_ids: ids, extra: $("#extra").value } });
+      const r = await api(`/api/matters/${m.id}/ai`, { method: "POST", body: { task, document_ids: ids, extra: $("#aiextra").value } });
       const bad = r.citations.filter((c) => c.status !== "uk_format");
-      $("#out").innerHTML = `<div class="card"><h3>Draft (saved to the matter's notes${r.word_id ? " and as a Word document in Drafts" : ""})</h3><p class="muted">Cost of this request: about ${r.cost_gbp < 0.01 ? "under 1p" : Math.round(r.cost_gbp * 100) + "p"}${r.word_id ? ` · <a href="/api/documents/${r.word_id}/file?download=1">Open the Word document</a>` : ""}</p>
+      $("#aiout").innerHTML = `<div class="card"><h3>Draft (saved to the matter's notes${r.word_id ? " and as a Word document in Drafts" : ""})</h3><p class="muted">Cost of this request: about ${r.cost_gbp < 0.01 ? "under 1p" : Math.round(r.cost_gbp * 100) + "p"}${r.word_id ? ` · <a href="/api/documents/${r.word_id}/file?download=1">Open the Word document</a>` : ""}</p>
         ${(r.verified || []).length ? `<div class="${r.verified.every((v) => v.status === "verified") ? "note-ok" : "warn"}"><b>Second check of every case cited</b> (searched the official case law sites). A solicitor must still read each judgment before relying on it.
           <table style="margin-top:8px">${r.verified.map((v) => `<tr><td><span class="pill ${v.status === "verified" ? "good" : "bad"}">${{ verified: "Found and supports it", not_found: "NOT FOUND", wrong_details: "Wrong details", doesnt_support: "Doesn't support the point", unsure: "Unsure", unchecked: "Not checked" }[v.status] || esc(v.status)}</span></td>
             <td>${esc(v.citation)}${v.case_name ? `<div class="muted">${esc(v.case_name)}</div>` : ""}</td><td class="muted">${esc(v.note || "")}</td><td>${/^https:\/\//.test(v.url || "") ? `<a href="${esc(v.url)}" target="_blank" rel="noopener">judgment</a>` : ""}</td></tr>`).join("")}</table></div>` : ""}
@@ -2329,9 +2330,232 @@ function tabAI(el, m) {
         ${r.sources.length ? `<h3 style="margin-top:12px">Sources searched</h3>${r.sources.map((s) => `<div class="cite"><a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.title)}</a></div>`).join("")}` : ""}
         <p><button class="secondary" data-copy-from=".ai-out">Copy</button></p></div>`;
     } catch (e) { toast(e.message, true); }
-    $("#go").disabled = false; $("#busy").textContent = "";
+    $("#aigo").disabled = false; $("#aibusy").textContent = "";
   };
-  if ((preset?.autorun || preset?.auto) && ME.ai) $("#go").click();
+  if ((preset?.autorun || preset?.auto) && ME.ai) $("#aigo").click();
+}
+
+// ---------- Agents: hand a whole job on a matter to Vellum ----------
+const JOB_STATUS = { planning: ["Planning", ""], plan_ready: ["Plan ready for you", "wait"], running: ["Working", ""], asking: ["Has a question for you", "wait"],
+  approving: ["Waiting for your OK", "wait"], done: ["Done", "good"], stopped: ["Stopped", "bad"], failed: ["Couldn't start", "bad"], cancelled: ["Cancelled", ""] };
+const jobPill = (s) => { const [l, c] = JOB_STATUS[s] || [s, ""]; return `<span class="pill ${c}">${esc(l)}</span>`; };
+const pence = (g) => (g < 0.01 ? "under 1p" : g < 1 ? Math.round(g * 100) + "p" : "£" + g.toFixed(2));
+let AGENT_POLL = null, REVIEW_POLL = null;
+
+async function tabAI(el, m) {
+  const preset = JSON.parse(sessionStorage.getItem("aiPreset") || "null"); sessionStorage.removeItem("aiPreset");
+  const [cat, jobs, reviews] = await Promise.all([api(`/api/agents?matter_id=${m.id}`), api(`/api/matters/${m.id}/agent-jobs`), api(`/api/matters/${m.id}/reviews`)]);
+  const sug = cat.agents.filter((a) => a.suggested), more = cat.agents.filter((a) => !a.suggested);
+  const tile = (a) => `<button type="button" class="agent-tile" data-agent="${esc(a.key)}"><span class="at-name">${esc(a.name)}${a.own ? ` <span class="pill">${a.shared ? "Ours" : "Mine"}</span>` : ""}</span><span class="at-desc">${esc(a.description)}</span></button>`;
+  el.innerHTML = `${cat.ai ? "" : `<div class="warn">AI isn't switched on yet. An administrator adds the AI key in Settings.</div>`}
+  <div class="card"><div class="cardhead"><div class="grow"><h3>Hand a job to Vellum</h3><p class="muted">Pick a job. Vellum reads the file and shows you its plan first. Nothing happens until you approve it, you can undo anything it changes, and it never sends anything to anyone.</p></div>
+    <button class="secondary small" id="ouragents">Our agents</button></div>
+    <div class="agent-grid">${sug.map(tile).join("")}</div>
+    ${more.length ? `<details class="more-agents"><summary>More agents (${more.length})</summary><div class="agent-grid">${more.map(tile).join("")}</div></details>` : ""}
+    <label for="agentbrief">Or describe the job in your own words</label>
+    <div class="briefrow"><textarea id="agentbrief" rows="2" placeholder="e.g. Go through the letter from the other side dated 3 March, work out what they want and by when, and draft our reply"></textarea><button id="agentgo">Plan it</button></div>
+    <p class="muted small">A job usually costs between 10p and £2. Vellum stops and asks before it spends more than £${cat.cap_gbp.toFixed(2)} on one job.</p></div>
+  ${jobs.length ? `<div class="card flush"><table><tr><th>Job</th><th>Started by</th><th>When</th><th>Status</th><th class="num">Cost</th></tr>
+    ${jobs.map((j) => `<tr class="click" data-href="#/agent/${j.id}"><td>${esc(j.title)}</td><td>${esc(j.user_name)}</td><td class="muted">${ukDate(j.created_at.slice(0, 10))}</td><td>${jobPill(j.status)}</td><td class="num">${pence(j.cost_gbp || 0)}</td></tr>`).join("")}</table></div>` : ""}
+  <div class="card"><div class="cardhead"><div class="grow"><h3>Review tables</h3><p class="muted">Ask the same questions of many documents at once: one row per document, one column per question. Every answer shows the words it came from, and Vellum checks those words really are in the document.</p></div>
+    <button class="secondary small" id="newreview">New review table</button></div>
+    ${reviews.length ? `<table><tr><th>Table</th><th>Documents</th><th>Made by</th><th>Status</th></tr>${reviews.map((r) => `<tr class="click" data-href="#/review/${r.id}"><td>${esc(r.title)}</td><td>${r.documents}</td><td>${esc(r.created_by || "")}</td><td>${r.status === "working" ? `<span class="pill">Filling in</span>` : r.status === "done" ? `<span class="pill good">Ready</span>` : `<span class="pill bad">Stopped</span>`}</td></tr>`).join("")}</table>` : `<p class="muted small">None yet.</p>`}</div>
+  <details class="card" id="quickai" ${preset ? "open" : ""}><summary><b>Quick one-off jobs</b> <span class="muted">Summaries, translations, client emails, refusal reviews, skeleton arguments</span></summary><div id="quickbody" style="margin-top:14px"></div></details>`;
+  oneOffAI($("#quickbody"), m, preset);
+  const start = async (agent, brief) => {
+    if (!cat.ai) return toast("AI isn't switched on yet", true);
+    try { const r = await api(`/api/matters/${m.id}/agent-jobs`, { method: "POST", body: { agent, brief } }); location.hash = "#/agent/" + r.id; }
+    catch (e) { toast(e.message, true); }
+  };
+  el.querySelectorAll("[data-agent]").forEach((b) => (b.onclick = () => start(b.dataset.agent, "")));
+  $("#agentgo").onclick = () => { const t = $("#agentbrief").value.trim(); if (!t) return toast("Say what the job is", true); start(null, t); };
+  $("#newreview").onclick = () => newReview(m);
+  $("#ouragents").onclick = () => ourAgents(() => tabAI(el, m));
+}
+
+function stepIcon(st) {
+  return st === "done" ? `<span class="si done" title="Done">✓</span>` : st === "started" ? `<span class="si on" title="Working on it"></span>` : st === "skipped" ? `<span class="si skip" title="Skipped">–</span>` : `<span class="si"></span>`;
+}
+
+async function viewAgentJob(id) {
+  clearTimeout(AGENT_POLL);
+  const here = () => location.hash === "#/agent/" + id;
+  const j = await api("/api/agent-jobs/" + id);
+  if (!here()) return;
+  const first = (ME.name || "").split(" ")[0];
+  const live = ["planning", "running"].includes(j.status);
+  const w = j.waiting;
+  const events = j.events.filter((e) => !["started", "done", "skipped"].includes(e.kind) || e.text);
+  const when = (t) => new Date(t.replace(" ", "T") + "Z").toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  let body = "";
+  if (j.status === "planning") body = `<div class="card agent-wait"><span class="spin"></span><div><b>Reading the file and writing a plan…</b><div class="muted">This usually takes under a minute. You can leave this page; the plan will be here when you come back.</div></div></div>`;
+  else if (j.status === "plan_ready") {
+    body = `<div class="card"><h3>The plan</h3><p class="muted">Untick anything you don't want, change the wording, or add a step. Nothing happens until you approve.</p>
+      <ol class="planedit">${j.plan.map((s, i) => `<li><label class="pe-on"><input type="checkbox" checked ${j.can_act ? "" : "disabled"}></label><div class="grow"><input class="pe-title" value="${esc(s.title)}" ${j.can_act ? "" : "readonly"}><textarea class="pe-detail" rows="2" ${j.can_act ? "" : "readonly"}>${esc(s.detail)}</textarea></div></li>`).join("")}</ol>
+      ${j.can_act ? `<p><button class="secondary small" id="addstep">Add a step</button></p>
+      <label for="extra">Anything else it should know?</label><textarea id="extra" rows="2" placeholder="e.g. The client's English is basic, so keep the client letter very simple. Don't contact the other side."></textarea>
+      <div class="modepick"><label><input type="radio" name="mode" value="plan" checked> Make the changes in this plan without asking me each time <span class="muted">(you can undo each one afterwards)</span></label>
+      <label><input type="radio" name="mode" value="ask"> Ask me before each change</label></div>
+      <p class="btnrow"><button id="approve">Approve and start</button><button class="secondary" id="cancel">Cancel</button></p>` : `<p class="muted">Waiting for ${esc(j.user_name)} to approve it.</p>`}</div>`;
+  } else {
+    let ask = "";
+    if (w && w.kind === "question") ask = `<div class="card needsyou"><h3>${esc(first)}, Vellum needs you</h3><p>${esc(w.question)}</p>
+      ${j.can_act ? `<div class="btnrow">${(w.options || []).map((o) => `<button class="secondary" data-ans="${esc(o)}">${esc(o)}</button>`).join("")}</div>
+      <div class="briefrow" style="margin-top:10px"><input id="ans" placeholder="Or type your answer"><button id="sendans">Send</button></div>` : `<p class="muted">Waiting for ${esc(j.user_name)}.</p>`}</div>`;
+    if (w && w.kind === "approve") ask = `<div class="card needsyou"><h3>OK to make ${w.changes.length > 1 ? "these changes" : "this change"}?</h3><ul>${w.changes.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>
+      ${j.can_act ? `<p class="btnrow"><button data-dec="once">Approve</button><button class="secondary" data-dec="all">Approve this and the rest</button><button class="secondary" data-dec="no">Skip</button></p>` : ""}</div>`;
+    if (w && w.kind === "budget") ask = `<div class="card needsyou"><h3>This job has cost ${pence(w.spent)} so far</h3><p>That's over the limit for one job. Keep going?</p>
+      ${j.can_act ? `<p class="btnrow"><button data-bud="1">Keep going</button><button class="secondary" data-bud="0">Stop here</button></p>` : ""}</div>`;
+    const res = j.status === "done" ? `<div class="card"><h3>What Vellum found</h3><div class="md">${renderMd(j.summary || "")}</div>
+        ${j.next_steps.length ? `<h3 style="margin-top:14px">For you to do</h3><ul class="todo-mini">${j.next_steps.map((s) => `<li>${esc(s)}</li>`).join("")}</ul>` : ""}
+        ${j.ui.length ? `<p class="btnrow">${j.ui.map((b, i) => `<button class="secondary small" data-ui="${i}">${esc(b.label)}</button>`).join("")}</p>` : ""}</div>` : "";
+    const checks = j.checks ? `<div class="${j.checks.every((v) => v.status === "verified") ? "note-ok" : "warn"}"><b>Every case cited was looked up on the official case law sites.</b> A solicitor must still read each judgment before relying on it.
+      <table style="margin-top:8px">${j.checks.map((v) => `<tr><td><span class="pill ${v.status === "verified" ? "good" : "bad"}">${{ verified: "Found and supports it", not_found: "NOT FOUND", wrong_details: "Wrong details", doesnt_support: "Doesn't support the point", unsure: "Unsure", unchecked: "Not checked" }[v.status] || esc(v.status)}</span></td><td>${esc(v.citation)}</td><td class="muted">${esc(v.note || "")}</td><td>${/^https:\/\//.test(v.url || "") ? `<a href="${esc(v.url)}" target="_blank" rel="noopener">judgment</a>` : ""}</td></tr>`).join("")}</table></div>` : "";
+    const made = j.made.length ? `<div class="card"><h3>Drafts and tables</h3><p class="muted small">Drafts wait in To check until someone has read them.</p><ul class="madelist">${j.made.map((d) => `<li><a href="${d.kind === "review" ? "#/review/" : "#/doc/"}${d.id}">${esc(d.filename)}</a> <span class="muted small">${d.kind === "review" ? "review table" : "draft"}</span></li>`).join("")}</ul></div>` : "";
+    const changes = j.changes.length ? `<div class="card"><h3>What it changed</h3><table class="changes">${j.changes.map((c, i) => `<tr><td class="${c.undone ? "undone" : ""}">${esc(c.summary)}${c.undone ? `<div class="muted small">Undone by ${esc(c.undone)}</div>` : ""}</td><td class="muted small" style="white-space:nowrap">${when(c.at.replace("T", " ").slice(0, 19))}</td>
+      <td style="width:1%">${!c.undone && j.can_act ? `<button class="link" data-undo="${i}">Undo</button>` : ""}</td></tr>`).join("")}</table></div>` : "";
+    body = `${ask}${j.status === "stopped" || j.status === "failed" ? `<div class="warn"><b>${j.status === "failed" ? "It couldn't start." : "It stopped."}</b> ${esc(j.error || "")} ${j.status === "stopped" && j.can_act ? `<button class="small" id="resume" style="margin-left:8px">Carry on</button>` : ""}</div>` : ""}
+      ${res}${checks}
+      <div class="jobgrid"><div class="card"><h3>Plan</h3><ol class="plansteps">${j.plan.map((s) => `<li class="${s.status || ""}">${stepIcon(s.status)}<div><b>${esc(s.title)}</b><div class="muted small">${esc(s.note || s.detail)}</div></div></li>`).join("")}</ol></div>
+      <div class="card"><h3>What it did</h3><div class="eventlog">${events.slice().reverse().map((e) => `<div class="ev ev-${esc(e.kind)}"><span class="muted small">${when(e.at)}</span><span>${esc(e.text)}</span></div>`).join("") || `<p class="muted">Nothing yet.</p>`}</div></div></div>
+      ${made}${changes}`;
+  }
+  app.innerHTML = `<div class="crumb"><a href="#/matters">Matters</a> › <a href="#/matter/${j.matter_id}/ai">${esc(j.matter.ref)} ${esc(j.matter.client)}</a> › Agent</div>
+    <div class="mhead jobhead"><div class="grow"><h1>${esc(j.title)}</h1><div class="meta">${jobPill(j.status)}<span>Started by ${esc(j.user_name)}</span><span>${j.model === "careful" ? "Careful legal model" : "Everyday model"}</span><span>Cost so far ${pence(j.cost_gbp || 0)}</span></div></div>
+    ${j.can_act && ["running", "asking", "approving"].includes(j.status) ? `<div class="mh-actions"><button class="secondary" id="stopjob">Stop</button></div>` : ""}</div>
+    ${live && j.status === "running" ? `<div class="agent-live"><span class="spin"></span><span>${esc((events[events.length - 1] || {}).text || "Working…")}</span></div>` : ""}
+    ${body}`;
+  const act = async (path, b, msg) => { try { await api(`/api/agent-jobs/${id}/${path}`, { method: "POST", body: b }); if (msg) toast(msg); viewAgentJob(id); } catch (e) { toast(e.message, true); } };
+  if ($("#approve")) {
+    const ol = $(".planedit");
+    $("#addstep").onclick = () => { const li = document.createElement("li"); li.innerHTML = `<label class="pe-on"><input type="checkbox" checked></label><div class="grow"><input class="pe-title" placeholder="What to do"><textarea class="pe-detail" rows="2" placeholder="Details"></textarea></div>`; ol.append(li); li.querySelector(".pe-title").focus(); };
+    $("#approve").onclick = () => act("approve", { steps: [...ol.children].map((li) => ({ on: li.querySelector("input[type=checkbox]").checked, title: li.querySelector(".pe-title").value, detail: li.querySelector(".pe-detail").value })),
+      extra: $("#extra").value, mode: app.querySelector("input[name=mode]:checked").value }, "Started. You can leave this page; Vellum carries on.");
+    $("#cancel").onclick = () => act("stop", {}, "Cancelled");
+  }
+  app.querySelectorAll("[data-ans]").forEach((b) => (b.onclick = () => act("answer", { answer: b.dataset.ans })));
+  if ($("#sendans")) { $("#sendans").onclick = () => act("answer", { answer: $("#ans").value }); $("#ans").onkeydown = (e) => e.key === "Enter" && $("#sendans").click(); }
+  app.querySelectorAll("[data-dec]").forEach((b) => (b.onclick = () => act("decide", { decision: b.dataset.dec })));
+  app.querySelectorAll("[data-bud]").forEach((b) => (b.onclick = () => act("budget", { go: b.dataset.bud === "1" })));
+  app.querySelectorAll("[data-undo]").forEach((b) => (b.onclick = async () => { try { const r = await api(`/api/agent-jobs/${id}/undo/${b.dataset.undo}`, { method: "POST" }); toast("Undone: " + r.undone); viewAgentJob(id); } catch (e) { toast(e.message, true); } }));
+  app.querySelectorAll("[data-ui]").forEach((b) => (b.onclick = () => { const x = j.ui[+b.dataset.ui]; const mm = { id: x.matter_id, client: { name: j.matter.client } }; x.do === "chase" ? chaseClient(mm) : updateClient(mm); }));
+  if ($("#stopjob")) $("#stopjob").onclick = () => act("stop", {}, "Stopping after the current step");
+  if ($("#resume")) $("#resume").onclick = () => act("resume", {}, "Carrying on");
+  if (live) AGENT_POLL = setTimeout(() => here() && viewAgentJob(id), 2500);
+}
+
+async function ourAgents(after) {
+  const defs = await api("/api/agent-defs");
+  const body = openModal("Our agents", `<p class="muted">Write down a job your firm does often, the way you'd brief a trainee. It then appears as an agent on every matter of that kind. ${ME.role === "admin" ? "Tick “Everyone can use it” to share it with the whole firm." : "It's yours until an administrator shares it with the firm."}</p>
+    ${defs.length ? `<table>${defs.map((d) => `<tr><td><b>${esc(d.name)}</b>${d.shared ? ` <span class="pill">Everyone</span>` : ""}<div class="muted small">${esc(d.description || "")}</div></td><td class="muted small">${esc(d.created_by || "")}</td><td style="white-space:nowrap"><button class="link" data-edit="${d.id}">Edit</button> <button class="link danger" data-del="${d.id}">Remove</button></td></tr>`).join("")}</table>` : ""}
+    <form id="adf" data-nomic><h3 style="margin-top:14px" id="adfh">New agent</h3>
+    <label>Name</label><input name="name" required maxlength="80" placeholder="e.g. Spouse visa: check the financial requirement">
+    <label>What it does (one line, shown on its tile)</label><input name="description" maxlength="300" placeholder="e.g. Checks payslips, bank statements and the employer letter against Appendix FM-SE">
+    <label>Instructions</label><textarea name="instructions" rows="7" required placeholder="Step by step, what should it read, check, draft and add? What does a good result look like?"></textarea>
+    <div class="row"><div><label>Offer it on</label><select name="area"><option value="">Every matter</option>${Object.entries(AREA_LABELS).map(([k, v]) => `<option value="${k}">${esc(v)} matters</option>`).join("")}</select></div>
+    <div><label class="check"><input type="checkbox" name="careful" checked> Careful legal work (stronger model, costs more)</label>${ME.role === "admin" ? `<label class="check"><input type="checkbox" name="shared"> Everyone can use it</label>` : ""}</div></div>
+    <p class="btnrow"><button>Save</button></p></form>`, { wide: true });
+  let editing = null;
+  const f = body.querySelector("#adf");
+  body.querySelectorAll("[data-edit]").forEach((b) => (b.onclick = () => { const d = defs.find((x) => x.id === +b.dataset.edit); editing = d.id;
+    f.name.value = d.name; f.description.value = d.description || ""; f.instructions.value = d.instructions; f.area.value = d.area || ""; f.careful.checked = !!d.careful; if (f.shared) f.shared.checked = !!d.shared;
+    body.querySelector("#adfh").textContent = "Change " + d.name; f.name.focus(); }));
+  body.querySelectorAll("[data-del]").forEach((b) => (b.onclick = async () => { if (!confirm("Remove this agent? Jobs it already did stay on their matters.")) return; await api("/api/agent-defs/" + b.dataset.del, { method: "DELETE" }); closeModal(); after(); }));
+  f.onsubmit = async (e) => { e.preventDefault();
+    const v = { name: f.name.value, description: f.description.value, instructions: f.instructions.value, area: f.area.value, careful: f.careful.checked, shared: !!(f.shared && f.shared.checked) };
+    try { await api("/api/agent-defs" + (editing ? "/" + editing : ""), { method: editing ? "PATCH" : "POST", body: v }); toast("Saved"); closeModal(); after(); } catch (err) { toast(err.message, true); } };
+}
+
+// ---------- review tables ----------
+async function newReview(m) {
+  const presets = await api(`/api/review-presets?matter_id=${m.id}`);
+  const folders = [...new Set(m.documents.map((d) => d.category || "Other"))];
+  const body = openModal("New review table", `<form id="rvf" data-nomic>
+    <label>Start from</label><div class="chiprow">${presets.map((p, i) => `<button type="button" class="chip-btn ${p.suggested ? "" : "dim"}" data-p="${i}">${esc(p.label)}</button>`).join("")}</div>
+    <div class="row"><div style="flex:2"><label>Name</label><input name="title" value="Review table" required></div></div>
+    <label>Questions: one per line (each becomes a column)</label><textarea name="cols" rows="6" placeholder="Date of the letter&#10;Who sent it&#10;What it asks for&#10;Deadline"></textarea>
+    <label>Documents <span class="muted small">(<button type="button" class="link" id="rvall">tick all</button>${folders.length > 1 ? ` · or a folder: ${folders.map((f) => `<button type="button" class="link" data-fold="${esc(f)}">${esc(f)}</button>`).join(", ")}` : ""})</span></label>
+    <div class="doctick">${m.documents.map((d) => `<label><input type="checkbox" value="${d.id}" data-cat="${esc(d.category || "Other")}">${esc(d.filename)} ${d.sensitive ? `<span class="pill lock">Confidential</span>` : ""}</label>`).join("") || `<p class="muted">Upload documents first.</p>`}</div>
+    <p class="muted small">Each document is read once for all the questions. Client details are swapped for placeholders before anything is sent. Scans that haven't been typed out yet are sent as pictures.</p>
+    <p class="btnrow"><button>Make the table</button></p></form>`, { wide: true });
+  const f = body.querySelector("#rvf");
+  body.querySelectorAll("[data-p]").forEach((b) => (b.onclick = () => { const p = presets[+b.dataset.p]; f.cols.value = p.columns.join("\n"); f.title.value = p.label; body.querySelectorAll("[data-p]").forEach((x) => x.classList.toggle("on", x === b)); }));
+  body.querySelector("#rvall").onclick = () => body.querySelectorAll(".doctick input").forEach((i) => (i.checked = true));
+  body.querySelectorAll("[data-fold]").forEach((b) => (b.onclick = () => body.querySelectorAll(".doctick input").forEach((i) => (i.checked = i.dataset.cat === b.dataset.fold))));
+  f.onsubmit = async (e) => { e.preventDefault();
+    const ids = [...body.querySelectorAll(".doctick input:checked")].map((i) => +i.value);
+    const cols = f.cols.value.split("\n").map((x) => x.trim()).filter(Boolean);
+    if (!cols.length) return toast("Add at least one question", true);
+    if (!ids.length) return toast("Tick at least one document", true);
+    try { const r = await api(`/api/matters/${m.id}/reviews`, { method: "POST", body: { title: f.title.value, columns: cols, document_ids: ids } }); closeModal(); location.hash = "#/review/" + r.id; }
+    catch (err) { toast(err.message, true); } };
+}
+
+async function viewReview(id) {
+  clearTimeout(REVIEW_POLL);
+  const here = () => location.hash === "#/review/" + id;
+  const t = await api("/api/reviews/" + id);
+  if (!here()) return;
+  const c = t.counts;
+  const cellHtml = (x) => {
+    if (!x) return `<td class="rv-empty"><span class="muted small">…</span></td>`;
+    const marks = (x.checked_at ? `<span class="rv-ok" title="Checked by ${esc(x.checked_by)}">✓</span>` : "") + (x.found === "no" ? `<span class="rv-nf" title="These words weren't found in the document">!</span>` : "") + (x.comment ? `<span class="rv-cm" title="${esc(x.comment)}">✎</span>` : "");
+    return `<td class="rv-cell ${x.rag ? "rag-" + x.rag : ""} ${x.answer === "-" ? "rv-dash" : ""}" data-cell="${x.id}"><div class="rv-ans">${esc(x.answer)}</div>${marks ? `<div class="rv-marks">${marks}</div>` : ""}</td>`;
+  };
+  app.innerHTML = `<div class="full"><div class="crumb"><a href="#/matters">Matters</a> › <a href="#/matter/${t.matter_id}/ai">${esc(t.matter.ref)} ${esc(t.matter.client)}</a> › Review table</div>
+  <div class="mhead jobhead"><div class="grow"><h1>${esc(t.title)}</h1><div class="meta"><span>${c.rows} documents</span><span>${t.columns.length} questions</span><span>${c.checked} of ${c.cells} answers checked</span>
+    ${c.not_found ? `<span class="owed">${c.not_found} quote${c.not_found > 1 ? "s" : ""} not found: check first</span>` : ""}${c.red ? `<span class="pill bad">${c.red} red</span>` : ""}${c.amber ? `<span class="pill wait">${c.amber} amber</span>` : ""}<span>Cost ${pence(t.cost_gbp || 0)}</span></div></div>
+    <div class="mh-actions"><button class="secondary" id="rvask">Ask about this table</button><button class="icon" id="rvmore" title="More"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg></button></div></div>
+  ${t.status === "working" ? `<div class="agent-live"><span class="spin"></span><span>Reading the documents: ${c.rows_done} of ${c.rows} done</span></div>` : ""}
+  ${t.error ? `<div class="warn">${esc(t.error)} <button class="small secondary" id="rvfill">Fill the gaps</button></div>` : ""}
+  <div id="rvanswer"></div>
+  <div class="rv-wrap"><table class="rv"><thead><tr><th class="rv-doc">Document</th>${t.columns.map((q, i) => `<th><div class="rv-q"><span>${esc(q.q)}</span><button class="link" data-rmcol="${i}" title="Remove this question">×</button></div></th>`).join("")}
+    <th class="rv-add"><form id="addcol" data-nomic><input name="q" placeholder="Add a question"></form></th></tr></thead>
+  <tbody>${t.rows.map((r) => `<tr><td class="rv-doc"><a href="#/doc/${r.document_id}">${esc(r.filename)}</a>${r.status === "failed" ? `<div class="owed small">${esc(r.error || "Couldn't read it")}</div>` : r.status !== "done" ? `<div class="muted small">${r.status === "working" ? "Reading…" : "Waiting"}</div>` : ""}</td>${r.cells.map(cellHtml).join("")}<td></td></tr>`).join("")}</tbody></table></div>
+  <p class="muted small">Click an answer to see the words it came from, tick it as checked, or flag it. <span class="rv-nf">!</span> means the quoted words weren't found in the document, so check that answer first.</p></div>`;
+  const cells = Object.fromEntries(t.rows.flatMap((r) => r.cells.filter(Boolean).map((x, i) => [x.id, { ...x, row: r }])));
+  app.querySelectorAll("[data-cell]").forEach((td) => (td.onclick = () => openCell(t, cells[+td.dataset.cell], () => viewReview(id))));
+  app.querySelectorAll("[data-rmcol]").forEach((b) => (b.onclick = async () => { if (!confirm("Remove this question and its answers?")) return; await api(`/api/reviews/${id}/columns/${b.dataset.rmcol}`, { method: "DELETE" }); viewReview(id); }));
+  $("#addcol").onsubmit = async (e) => { e.preventDefault(); const q = e.target.q.value.trim(); if (!q) return; try { await api(`/api/reviews/${id}/columns`, { method: "POST", body: { question: q } }); toast("Added. Vellum is answering it for every document."); viewReview(id); } catch (err) { toast(err.message, true); } };
+  if ($("#rvfill")) $("#rvfill").onclick = async () => { await api(`/api/reviews/${id}/fill`, { method: "POST" }); viewReview(id); };
+  $("#rvask").onclick = () => { $("#rvanswer").innerHTML = `<div class="card"><div class="briefrow"><input id="rvq" placeholder="e.g. Which months are missing? Do the names match on every document?"><button id="rvqgo">Ask</button></div><div id="rvqout"></div></div>`; $("#rvq").focus();
+    const go = async () => { const q = $("#rvq").value.trim(); if (!q) return; $("#rvqout").innerHTML = `<p class="muted">Thinking…</p>`;
+      try { const r = await api(`/api/reviews/${id}/ask`, { method: "POST", body: { question: q } }); $("#rvqout").innerHTML = `<div class="md" style="margin-top:10px">${renderMd(r.text)}</div><p class="muted small">Cost ${pence(r.cost_gbp)}. From the table only: check the documents before relying on it.</p>`; }
+      catch (err) { $("#rvqout").innerHTML = `<p class="owed">${esc(err.message)}</p>`; } };
+    $("#rvqgo").onclick = go; $("#rvq").onkeydown = (e) => e.key === "Enter" && go(); };
+  $("#rvmore").onclick = (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); showMenu(r.right - 250, r.bottom + 6, [
+    { label: "Add more documents…", fn: async () => { const m = await api("/api/matters/" + t.matter_id); const have = new Set(t.rows.map((x) => x.document_id));
+      const b = openModal("Add documents", `<div class="doctick">${m.documents.filter((d) => !have.has(d.id)).map((d) => `<label><input type="checkbox" value="${d.id}">${esc(d.filename)}</label>`).join("") || `<p class="muted">Every document is already in the table.</p>`}</div><p><button id="adddocs">Add</button></p>`);
+      b.querySelector("#adddocs").onclick = async () => { const ids = [...b.querySelectorAll("input:checked")].map((i) => +i.value); if (!ids.length) return; await api(`/api/reviews/${id}/documents`, { method: "POST", body: { document_ids: ids } }); closeModal(); viewReview(id); }; } },
+    { label: "Save to the file as a spreadsheet", fn: async () => { try { const r = await api(`/api/reviews/${id}/save`, { method: "POST" }); toast(`Saved ${r.filename} in Drafts`); } catch (err) { toast(err.message, true); } } },
+    { label: "Download as CSV", fn: () => (location.href = `/api/reviews/${id}/export.csv`) },
+    "-",
+    { label: "Delete this table", fn: async () => { if (!confirm("Delete this review table? The documents stay on the matter.")) return; try { await api("/api/reviews/" + id, { method: "DELETE" }); location.hash = `#/matter/${t.matter_id}/ai`; } catch (err) { toast(err.message, true); } } }]); };
+  if (t.status === "working") REVIEW_POLL = setTimeout(() => here() && viewReview(id), 3000);
+}
+
+function openCell(t, x, after) {
+  const q = t.columns[x.col].q;
+  const found = { yes: ["good", "Found word for word in the document"], close: ["good", "Found in the document (nearly word for word)"], no: ["bad", "These words weren't found in the document. Check this answer against the document."],
+    scan: ["warn", "From a scan without typed-out text, so Vellum couldn't check the words"], edited: ["", "Typed in by a person"] }[x.found] || null;
+  const body = openModal(q, `<div class="muted small"><a href="#/doc/${x.row.document_id}">${esc(x.row.filename)}</a>${x.page ? ` · page ${esc(x.page)}` : ""}</div>
+    <label>Answer</label><textarea id="cans" rows="2">${esc(x.answer)}</textarea>
+    ${x.quote ? `<blockquote class="rv-quote">“${esc(x.quote)}”</blockquote>` : ""}
+    ${found ? `<div class="${found[0] === "bad" ? "warn" : found[0] === "good" ? "note-ok" : "notebox"} small">${found[1]}</div>` : ""}
+    <label>Flag</label><div class="ragpick">${["", "green", "amber", "red"].map((r) => `<button type="button" class="chip-btn rag-${r || "none"} ${(x.rag || "") === r ? "on" : ""}" data-rag="${r}">${r ? r[0].toUpperCase() + r.slice(1) : "No flag"}</button>`).join("")}</div>
+    <label>Note</label><textarea id="ccom" rows="2" placeholder="e.g. Ask the client about this payment">${esc(x.comment || "")}</textarea>
+    <p class="btnrow"><button id="cok">${x.checked_at ? "Save" : "Save and mark as checked"}</button>${x.checked_at ? `<button class="secondary" id="cunok">Mark as not checked</button>` : ""}<a class="btn secondary" href="#/doc/${x.row.document_id}">Open the document</a></p>
+    ${x.checked_at ? `<p class="muted small">Checked by ${esc(x.checked_by)}</p>` : ""}`);
+  let rag = x.rag || "";
+  body.querySelectorAll("[data-rag]").forEach((b) => (b.onclick = () => { rag = b.dataset.rag; body.querySelectorAll("[data-rag]").forEach((y) => y.classList.toggle("on", y === b)); }));
+  const save = async (checked) => {
+    const v = { rag, comment: body.querySelector("#ccom").value, checked };
+    const a = body.querySelector("#cans").value.trim();
+    if (a !== x.answer) v.answer = a;
+    try { await api("/api/review-cells/" + x.id, { method: "PATCH", body: v }); closeModal(); after(); } catch (e) { toast(e.message, true); }
+  };
+  body.querySelector("#cok").onclick = () => save(true);
+  if (body.querySelector("#cunok")) body.querySelector("#cunok").onclick = () => save(false);
 }
 
 async function tabActivity(el, m) {
@@ -3233,8 +3457,9 @@ function prCard(x) {
 }
 async function viewToday() {
   const t0 = today();
-  const [pr, d, todo, cc, enq, al] = await Promise.all([api("/api/today"), api("/api/dashboard"), api("/api/todo"),
-    api("/api/clientcare/due").catch(() => ({ updates: [], chasers: [] })), api("/api/enquiries?status=open").catch(() => ({ items: [] })), api("/api/alerts").catch(() => ({ items: [], unread: 0 }))]);
+  const [pr, d, todo, cc, enq, al, jobs] = await Promise.all([api("/api/today"), api("/api/dashboard"), api("/api/todo"),
+    api("/api/clientcare/due").catch(() => ({ updates: [], chasers: [] })), api("/api/enquiries?status=open").catch(() => ({ items: [] })), api("/api/alerts").catch(() => ({ items: [], unread: 0 })),
+    api("/api/agent-jobs/mine").catch(() => [])]);
   TODAY.at = Date.now();
   const h = new Date().getHours();
   const enqDue = enq.items.filter((e) => e.follow_up && e.follow_up <= t0 && (!e.assigned_to || e.assigned_to === ME.name));
@@ -3255,6 +3480,8 @@ async function viewToday() {
       <aside class="td-side">
         <section class="tdcard side-tabs"><header><div class="seg mini">${[["alerts", `Alerts${al.unread ? ` <b class="navcount">${al.unread}</b>` : ""}`], ...(ME.role === "admin" ? [["feed", "Firm feed"]] : [])].map(([k, l]) => `<button data-st="${k}" class="${TODAY.side === k ? "on" : ""}">${l}</button>`).join("")}</div></header>
           <div id="tdside" class="alert-list"></div></section>
+        ${jobs.length ? `<section class="tdcard"><header><h2>Jobs Vellum is doing for you</h2></header>
+          ${jobs.map((j) => `<a class="loop-row" href="#/agent/${j.id}"><div class="grow"><div>${esc(j.title)}</div><div class="muted">${esc(j.ref)} · ${esc(j.client)}</div></div>${jobPill(j.status)}</a>`).join("")}</section>` : ""}
         <section class="tdcard"><header><h2>Keep clients in the loop</h2>${loop.length > 6 ? `<span class="muted small">${loop.length} matters</span>` : ""}</header>
           ${loop.length ? loop.slice(0, 6).map((x) => `<div class="loop-row"><a href="#/matter/${x.id}" class="grow"><div>${esc(x.client)}</div>
               <div class="muted">${x.kind === "chase" ? `Still waiting for ${x.items} document${x.items === 1 ? "" : "s"} · asked ${daysAgo(x.days)}` : `No news for ${x.days} days${x.stage ? " · " + esc(x.stage) : ""}`}</div></a>

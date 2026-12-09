@@ -327,20 +327,26 @@ def describe(name, a, u) -> str:
     raise ValueError(f"Unknown change {name}")
 
 
-def do(name, a, u, via: str | None = None) -> str:
+def do(name, a, u, via: str | None = None, rec: list | None = None) -> str:
+    """Make the change. rec, if given, collects what is needed to undo it."""
     who = u["name"]
     via = via or f"{who} (Ask Vellum)"
+    rec = rec if rec is not None else []
     if name == "add_todo":
         p = _person(a.get("person"), who)
         mid = _matter(a["matter_id"])["id"] if a.get("matter_id") else None
         kind = a.get("kind") if a.get("kind") in ("deadline", "hearing", "appointment") else None
         tid = db.run("INSERT INTO tasks(matter_id, title, due_date, assigned_to, created_by, kind, urgent) VALUES (?,?,?,?,?,?,?)",
                      mid, a["title"][:200], _date(a.get("due_date")), p, via, kind, 1 if (a.get("urgent") or kind in ("deadline", "hearing")) else 0)
+        rec.append({"t": "task", "id": tid})
         return f"Added (task id={tid})."
     if name == "complete_todo":
         db.run("UPDATE tasks SET done=1, done_at=? WHERE id=?", datetime.date.today().isoformat(), a["task_id"])
+        rec.append({"t": "untick", "id": a["task_id"]})
         return "Ticked off."
     if name == "move_todo":
+        prev = db.one("SELECT due_date, assigned_to FROM tasks WHERE id=?", a["task_id"]) or {}
+        rec.append({"t": "task_prev", "id": a["task_id"], "due_date": prev.get("due_date"), "assigned_to": prev.get("assigned_to")})
         if a.get("due_date"):
             db.run("UPDATE tasks SET due_date=? WHERE id=?", _date(a["due_date"]), a["task_id"])
         if a.get("person"):
@@ -349,25 +355,30 @@ def do(name, a, u, via: str | None = None) -> str:
     if name == "record_time":
         m = _matter(a["matter_id"])
         mins = max(1, -(-int(a["minutes"]) // 6)) * 6
-        db.run("INSERT INTO time_entries(matter_id, user_name, entry_date, minutes, description, rate_pence, source) VALUES (?,?,?,?,?,?,?)",
-               m["id"], who, _date(a.get("date")) or datetime.date.today().isoformat(), mins, a["description"][:300], H["rate"](who), "ask")
+        teid = db.run("INSERT INTO time_entries(matter_id, user_name, entry_date, minutes, description, rate_pence, source) VALUES (?,?,?,?,?,?,?)",
+                      m["id"], who, _date(a.get("date")) or datetime.date.today().isoformat(), mins, a["description"][:300], H["rate"](who), "ask")
+        rec.append({"t": "time", "id": teid})
         return f"Recorded {mins} minutes."
     if name == "add_note":
         m = _matter(a["matter_id"])
         nid = db.run("INSERT INTO notes(matter_id, kind, title, body, created_by) VALUES (?,?,?,?,?)", m["id"], "note", a["title"][:200], a["text"], via)
+        rec.append({"t": "note", "id": nid})
         return f"Note added (id={nid})."
     if name == "set_stage":
+        prev = db.one("SELECT stage, stage_at FROM matters WHERE id=?", a["matter_id"]) or {}
+        rec.append({"t": "stage", "id": a["matter_id"], "stage": prev.get("stage"), "stage_at": prev.get("stage_at")})
         clientcare.set_stage(a["matter_id"], a["stage"], via)
         return "Stage changed. Nothing was sent to the client."
     if name == "ask_client_for":
         have = {n["item"].lower() for n in clientcare.needs(a["matter_id"], open_only=True)}
         items = [str(x).strip()[:200] for x in a["items"] if str(x).strip() and str(x).strip().lower() not in have]
-        for it in items:
-            db.run("INSERT INTO client_needs(matter_id, item, created_by) VALUES (?,?,?)", a["matter_id"], it, via)
+        ids = [db.run("INSERT INTO client_needs(matter_id, item, created_by) VALUES (?,?,?)", a["matter_id"], it, via) for it in items]
+        rec.append({"t": "needs", "ids": ids})
         return f"Added {len(items)} item(s)."
     if name == "mark_received":
         for i in a["need_ids"]:
             db.run("UPDATE client_needs SET received_at=? WHERE id=?", datetime.date.today().isoformat(), i)
+        rec.append({"t": "unreceive", "ids": list(a["need_ids"])})
         return "Marked as received."
     if name == "update_matter":
         sets = {}
@@ -377,6 +388,8 @@ def do(name, a, u, via: str | None = None) -> str:
         for k in ("person_acting", "person_assisting"):
             if a.get(k):
                 sets[k] = _person(a[k], who)
+        prev = db.one(f"SELECT {', '.join(sets)} FROM matters WHERE id=?", a["matter_id"]) or {}
+        rec.append({"t": "matter_prev", "id": a["matter_id"], "fields": dict(prev)})
         db.run(f"UPDATE matters SET {', '.join(k + '=?' for k in sets)} WHERE id=?", *sets.values(), a["matter_id"])
         return "Matter updated."
     if name == "log_enquiry":
