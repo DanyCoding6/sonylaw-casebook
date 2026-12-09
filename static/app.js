@@ -258,7 +258,7 @@ function route() {
   if (parts[0] === "agent") return viewAgentJob(+parts[1]);
   if (parts[0] === "review") return viewReview(+parts[1]);
   if (parts[0] === "howwework") return viewHowWeWork();
-  if (parts[0] === "assistant" || parts[0] === "claude") { if (q.get("matter")) { askAssistant(+q.get("matter"), "Help me with this matter."); history.back(); return; } return viewClaude(); }
+  if (parts[0] === "assistant" || parts[0] === "claude") { if (q.get("matter")) { askAssistant(+q.get("matter"), ""); location.replace("#/matter/" + +q.get("matter")); return; } return viewClaude(); }
   app.innerHTML = "<p>Page not found.</p>";
 }
 
@@ -518,33 +518,30 @@ function renderMd(t) {
   return out;
 }
 const SPARK = `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5c.4 0 .7.3.8.7l1.1 5 4.4-2.6c.4-.2.8-.1 1 .3.2.3.2.7-.1 1l-3.5 3.7 5 1c.4.1.7.4.7.8s-.3.7-.7.8l-5 1 3.5 3.7c.3.3.3.7.1 1-.2.4-.7.5-1 .3l-4.4-2.6-1.1 5c-.1.4-.4.7-.8.7s-.7-.3-.8-.7l-1.1-5-4.4 2.6c-.4.2-.8.1-1-.3-.2-.3-.2-.7.1-1l3.5-3.7-5-1c-.4-.1-.7-.4-.7-.8s.3-.7.7-.8l5-1L4.4 6.9c-.3-.3-.3-.7-.1-1 .2-.4.7-.5 1-.3l4.4 2.6 1.1-5c.1-.4.4-.7.8-.7z"/></svg>`;
-// ---------- Claude does the work, straight inside Vellum (through the Vellum connector) ----------
-// The old built-in Assistant is gone: every "ask" opens Claude (the firm's Claude Team account) with the job written
-// out. Claude then finds the matter, reads the file, saves drafts here and adds deadlines, all as the signed-in person.
-const MREF = {};   // matter id -> reference, so Claude is told which matter
+// ---------- ready-made jobs: each runs in the Ask Vellum panel on the matter ----------
+// Ask Vellum finds the matter, reads the file, saves drafts here for checking and adds deadlines, all as the
+// signed-in person. Staff can also reach Vellum from Claude through the connector (Settings › AI and connections).
+const MREF = {};   // matter id -> reference, shown on the Ask Vellum panel
 const CLAUDE_JOBS = [
   ["summary", "Summarise a matter", "Where it stands, what's outstanding, the next deadline.", true,
     "Read the whole file (documents, emails, WhatsApp chats, notes) and tell me where this matter stands: what has happened, what is outstanding and from whom, the next deadline and anything urgent. Keep it short."],
   ["missing", "What's missing from the file?", "Checks every requirement of the route and names each missing document.", true, null],
   ["options", "Options and next steps", "Every possible outcome, and what to gather now.", true, null],
   ["letter", "Deal with a letter or direction", "Says what it requires and by when, does the work, adds the deadlines.", true,
-    "Read the latest letter, order or direction on this matter. It is an order, direction or letter: tell me exactly what it requires, from whom and by when. Then do the work: if it requires a form, find the form (on file or on GOV.UK), complete it using everything on this matter, and save the completed draft. Add each deadline with add_todo (kind 'deadline'). Finish with what is still needed from the client or from me."],
+    "Read the latest letter, order or direction on this matter. It is an order, direction or letter: tell me exactly what it requires, from whom and by when. Then do the work: if it requires a form, find the form (on file or on GOV.UK), complete it using everything on this matter, and save the completed draft. Add each deadline as a task with its due date. Finish with what is still needed from the client or from me."],
   ["chronology", "Make a chronology", "Every dated event in a table, with its source and any conflicts.", true,
     "Read every document, email, WhatsApp chat and note on the matter and make a chronology: one table with the columns Date | What happened | Source, oldest first. Include applications, decisions, letters, hearings and directions, and the life events that matter (entry to the UK, marriage, births, separation, incidents). Where documents disagree, add a row starting [CONFLICT]. After the table list Gaps: events mentioned but not evidenced. Save it on the matter with write_document as \"Chronology\"."],
   ["evidence", "Make an evidence table", "Payslips and bank statements side by side, and what doesn't match.", true,
     "Make an evidence table from the payslips, bank statements and employer letters on the matter: one row per document or pay period, with the columns Document | Date or period | Employer or bank | Gross pay | Net pay | Paid into the bank (date and amount) | Closing balance. Copy figures exactly and write - where a document doesn't show it. Then list what doesn't match (e.g. a payslip with no matching deposit) and any missing months. Save it on the matter with write_document as \"Evidence table\"."],
   ["update", "Update the client", "A short plain-English email, saved as a draft.", true,
     "Draft a short, plain-English email to the client saying where their matter is, what we are waiting for, what they need to do (with dates) and what happens next. Save it on the matter with write_document as \"Client update\". Don't send it."],
-  ["day", "My day", "Your to-do list, today's hearings and the next two weeks' deadlines.", false,
-    "Show my to-do list (my_todo) and the Vellum calendar from today for 14 days. Put overdue items and deadlines first, then today, then the rest of the week. Keep it short."],
 ];
 const jobText = (k) => { const j = CLAUDE_JOBS.find((x) => x[0] === k); return k === "missing" ? MISSING_PROMPT : k === "options" ? OPTIONS_PROMPT(0, "") : j[4]; };
-function claudeUrl(text) { return "https://claude.ai/new?q=" + encodeURIComponent(text); }
-function openClaude(text) { window.open(claudeUrl(text), "_blank", "noopener"); toast("Opened in Claude. It works on Vellum directly; drafts it saves wait in To check."); }
+// Run a job (or open an empty question) in the Ask Vellum panel, on a matter or on none.
 function askAssistant(mid, text) {
-  const head = mid ? `Use the Vellum connector. The matter is ${MREF[mid] ? MREF[mid] + " " : ""}(matter_id=${mid}): open it with matter_overview and read how_we_work for it first.\n\n`
-    : "Use the Vellum connector.\n\n";
-  openClaude(head + text);
+  ASK.id = null; ASK.matter = mid ? { id: mid, ref: MREF[mid] || "this matter" } : null;
+  const p = askPanel(); p.hidden = false; document.body.classList.add("ask-open"); renderAsk(null);
+  if (text) askSend(text); else setTimeout(() => $("#askq").focus(), 50);
 }
 function pickMatterThen(fn) {
   const b = openModal("Which matter?", `<input id="clm" placeholder="Type a client or reference" autocomplete="off"><div class="pick" id="clml"></div>`);
@@ -552,20 +549,18 @@ function pickMatterThen(fn) {
   b.querySelector("#clml").addEventListener("click", () => setTimeout(() => { const id = get(); if (id) { closeModal(); fn(id); } }, 0));
 }
 async function viewClaude() {
-  const [con, firmJobs] = await Promise.all([api("/api/claude-connector").catch(() => ({ url: "" })), api("/api/claude-jobs").catch(() => [])]);
-  const live = /^https:\/\//.test(con.url || "") && !/localhost|127\.0\.0\.1/.test(con.url);
+  const firmJobs = await api("/api/claude-jobs").catch(() => []);
   const h = new Date().getHours();
   app.innerHTML = `<div class="cw">
     <h1 class="cw-hello"><span class="cw-spark">${SPARK}</span>${h < 12 ? "Morning" : h < 18 ? "Afternoon" : "Evening"}, ${esc(ME.name.split(" ")[0])}</h1>
-    <p class="cw-sub">Ask Claude about any matter. It finds the file in Vellum, reads it, saves drafts here for you to check and puts deadlines in the calendar.</p>
+    <p class="cw-sub">Ask Vellum about any matter. It reads the file, saves drafts for you to check and puts deadlines in the calendar.</p>
     <form id="cwf" class="cw-box" data-nomic><textarea name="q" rows="3" placeholder="e.g. Summarise the Hussain appeal and tell me what's due next"></textarea>
-      <div class="cw-bar"><span class="muted small">Opens in Claude</span><div style="flex:1"></div><span id="cwmic"></span><button class="cw-go" title="Ask Claude"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button></div></form>
+      <div class="cw-bar"><div style="flex:1"></div><span id="cwmic"></span><button class="cw-go" title="Ask Vellum"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button></div></form>
     <h3 class="cw-h">Ready-made jobs</h3>
     <div class="cw-jobs">${CLAUDE_JOBS.map(([k, t, d]) => `<button class="cw-job" data-job="${k}"><b>${t}</b><span>${d}</span></button>`).join("")}</div>
     ${firmJobs.length ? `<h3 class="cw-h">Our own jobs</h3><div class="cw-jobs">${firmJobs.map((j) => `<button class="cw-job" data-fjob="${j.id}"><b>${esc(j.title)}</b><span>${esc(j.text.slice(0, 90))}${j.text.length > 90 ? "…" : ""}</span></button>`).join("")}</div>` : ""}
     <p class="cw-add">${ME.role === "admin" ? `Add the firm's own jobs in <a href="#/howwework">How we work</a>.` : ""}</p>
-    ${live ? "" : `<div class="notebox cw-note"><b>Not connected yet.</b> Claude can only reach Vellum once Vellum is on its web address (the cloud set-up). Then the Claude Team owner adds the connector once: see <a href="#/staff/connections">Settings › AI and connections</a>.</div>`}
-    <p class="cw-foot">Claude never sends anything to clients or the other side. Everything it does in Vellum is done as you and written in the activity log.</p></div>`;
+    <p class="cw-foot">Ask Vellum never sends anything to clients or the other side. Everything it does is done as you and written in the activity log.</p></div>`;
   const f = $("#cwf"), ta = f.q;
   $("#cwmic").append(dictateButton(ta));
   f.onsubmit = (e) => { e.preventDefault(); const t = ta.value.trim(); if (!t) return ta.focus(); askAssistant(0, t); };
@@ -578,7 +573,7 @@ async function viewClaude() {
   }));
   app.querySelectorAll("[data-fjob]").forEach((b) => (b.onclick = () => {
     const j = firmJobs.find((x) => x.id === +b.dataset.fjob);
-    if (!j.matter) return askAssistant(0, "Read how_we_work first.\n\n" + j.text);
+    if (!j.matter) return askAssistant(0, j.text);
     pickMatterThen((id) => askAssistant(id, j.text));
   }));
 }
@@ -598,7 +593,7 @@ async function viewCheck() {
   const items = await api("/api/tocheck");
   app.innerHTML = `<h1>To check</h1>
   <p class="sub">Everything the AI has written waits here until someone has read it. Open it, correct it if needed, then mark it checked.
-  Want changes? Tell Claude what to change and it will save a new version here.</p>
+  Want changes? Tell Ask Vellum what to change and it will save a new version here.</p>
   <div class="card flush">${items.length ? items.map((i) => `<div class="mailrow" data-kind="${i.kind}" data-id="${i.id}" data-mid="${i.matter_id}">
      <div><b>${esc(i.title)}</b> <span class="pill">${i.kind === "note" ? "AI draft" : "Document"}</span></div>
      <div class="muted small"><a href="#/matter/${i.matter_id}">${esc(i.ref)} · ${esc(i.client)}</a> · ${esc(i.created_by || "")} · ${ukDate((i.created_at || "").slice(0, 10))}</div>
@@ -614,7 +609,7 @@ async function viewCheck() {
     if (ch) ch.onclick = () => {
       const box = row.querySelector("[data-box]");
       box.innerHTML = `<form class="form" style="margin-top:10px"><textarea name="t" rows="3" placeholder="e.g. Make paragraph 4 stronger and add the date of the refusal"></textarea>
-        <div style="display:flex;gap:8px;margin-top:8px"><span data-mic></span><button>Ask Claude to change it</button></div></form>`;
+        <div style="display:flex;gap:8px;margin-top:8px"><span data-mic></span><button>Ask Vellum to change it</button></div></form>`;
       const f = box.querySelector("form"); box.querySelector("[data-mic]").append(speakButton(f, "Speak"));
       f.onsubmit = async (e) => { e.preventDefault(); if (!f.t.value.trim()) return;
         await api(`/api/tocheck/${kind}/${id}`, { method: "POST" });
@@ -638,13 +633,13 @@ async function viewHowWeWork() {
   <div class="card"><p class="muted" style="margin-top:0">Anything particular about one type of matter: the steps you always take, the documents you always ask for, your usual arguments.</p>
     <div class="row"><div><label>Type of matter</label><select id="mt">${Object.entries(h.matter_types).map(([a, ts]) => `<optgroup label="${esc(a)}">${ts.map((t) => `<option>${esc(t)}</option>`).join("")}</optgroup>`).join("")}</select></div></div>
     <textarea id="mttext" rows="6" ${ro}></textarea>${h.can_edit ? `<div class="right"><button class="secondary small" id="mtsave">Save</button></div>` : ""}</div>
-  <h2>Our own jobs for Claude</h2>
-  <div class="card"><p class="muted" style="margin-top:0">Jobs the firm does again and again, written once so everyone gets the same result. They appear on <b>Ask Claude</b>, on every matter's <b>Ask Claude</b> button, and in Claude under <b>+</b> › Vellum.</p>
+  <h2>Our own jobs</h2>
+  <div class="card"><p class="muted" style="margin-top:0">Jobs the firm does again and again, written once so everyone gets the same result. They appear on every matter's <b>Ask Vellum</b> button, and in Claude under <b>+</b> › Vellum.</p>
     ${h.jobs.length ? `<div class="jobs">${h.jobs.map((j) => `<div class="jobrow"><div><b>${esc(j.title)}</b><span class="muted">${j.matter ? "On a matter" : "Not about one matter"} · ${esc(j.text.slice(0, 140))}${j.text.length > 140 ? "…" : ""}</span></div>
       ${h.can_edit ? `<button class="secondary small" data-editjob="${j.id}">Edit</button><button class="link" data-deljob="${j.id}">Remove</button>` : ""}</div>`).join("")}</div>` : `<p class="muted">None yet. For example: <i>"Client care letter for a fixed-fee spouse visa: use our template wording, fee £X plus VAT, list the documents we need."</i></p>`}
     ${h.can_edit ? `<form id="jobf" class="form" data-nomic style="margin-top:14px"><input type="hidden" name="jobid"><div class="row"><div><label>Name of the job</label><input name="title" required placeholder="e.g. Client care letter: spouse visa"></div>
       <div style="flex:0 0 auto"><label class="check" style="margin-top:30px"><input type="checkbox" name="matter" checked> Works on one matter</label></div></div>
-      <label>What should Claude do?</label><textarea name="text" rows="4" required placeholder="Write it as you'd brief a trainee: what to read, what to produce, what to save on the matter."></textarea>
+      <label>What should it do?</label><textarea name="text" rows="4" required placeholder="Write it as you'd brief a trainee: what to read, what to produce, what to save on the matter."></textarea>
       <button>Save the job</button></form>` : ""}</div>
   <h2>Examples of our best work</h2>
   <div class="card flush">${h.examples.length ? `<table><tr><th>Example</th><th>Kind</th><th>Added</th><th></th></tr>${h.examples.map((e) => `<tr><td>${esc(e.title)}</td><td>${esc(e.kind)}</td><td class="muted">${esc(e.added_by || "")} ${ukDate((e.created_at || "").slice(0, 10))}</td>
@@ -661,7 +656,7 @@ async function viewHowWeWork() {
   }));
   if ($("#jobf")) {
     $("#jobf").onsubmit = async (e) => { e.preventDefault(); const f = e.target.elements;
-      try { await api("/api/claude-jobs", { method: "POST", body: { id: f.jobid.value ? +f.jobid.value : null, title: f.title.value, text: f.text.value, matter: f.matter.checked } }); toast("Saved. It's on Ask Claude now."); viewHowWeWork(); }
+      try { await api("/api/claude-jobs", { method: "POST", body: { id: f.jobid.value ? +f.jobid.value : null, title: f.title.value, text: f.text.value, matter: f.matter.checked } }); toast("Saved. It's on the Ask Vellum button now."); viewHowWeWork(); }
       catch (err) { toast(err.message, true); } };
     app.querySelectorAll("[data-editjob]").forEach((b) => (b.onclick = () => { const j = h.jobs.find((x) => x.id === +b.dataset.editjob), f = $("#jobf").elements;
       f.jobid.value = j.id; f.title.value = j.title; f.text.value = j.text; f.matter.checked = !!j.matter; f.title.focus(); $("#jobf").scrollIntoView({ block: "center" }); }));
@@ -1348,7 +1343,7 @@ function speakButton(form, label = "Speak the details") {
   return b;
 }
 
-// A plain microphone that types what you say into a box (used on the Ask Claude page).
+// A plain microphone that types what you say into a box (used on the Ask Vellum jobs page).
 function dictateButton(ta, after) {
   const b = document.createElement("button");
   b.type = "button"; b.className = "cl-mic"; b.title = "Speak instead of typing";
@@ -1588,7 +1583,7 @@ async function viewMatter(id, tab) {
       <span>${esc(m.fee_earner || "")}</span><span class="pill ${m.status === "Open" ? "good" : ""}">${esc(m.status)}</span>
       ${m.access && m.access.restricted ? `<button class="pill lockpill" id="lockpill" title="Only ${esc(m.access.people.map((p) => p.name).join(", "))} can see this matter">${LOCK_SVG} Restricted</button>` : ""}
       ${m.owed > 0 ? `<span class="owed">${money(m.owed)} owed</span>` : ""}</div></div>
-    <div class="mh-actions"><button class="secondary" id="dictate" title="Speak a file note: Vellum types it up for you to check">Dictate</button><button class="secondary" id="timer">${timerLabel(id)}</button><button id="askclaude">Ask Claude</button><button class="icon" id="mmore" title="More"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg></button></div></div>
+    <div class="mh-actions"><button class="secondary" id="dictate" title="Speak a file note: Vellum types it up for you to check">Dictate</button><button class="secondary" id="timer">${timerLabel(id)}</button><button id="askclaude">Ask Vellum</button><button class="icon" id="mmore" title="More"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg></button></div></div>
   ${m.status === "Closed" ? `<div class="notebox" style="margin:0 0 14px">This file was closed on ${ukDate(m.closed_at)}${m.closed_by ? " by " + esc(m.closed_by) : ""}. Keep it until <b>${ukDate(m.destroy_after)}</b>${m.destroyed_at ? `. Documents destroyed on ${ukDate(m.destroyed_at)}.` : ", then it can be destroyed from Risk and compliance."}</div>` : ""}
   <div class="tabs">${TABS.map(([k, l]) => `<a href="#/matter/${id}/${k}" class="${k === tab ? "on" : ""}">${l}${k === "overview" && m.documents.length + m.notes.length ? ` (${m.documents.length + m.notes.length})` : ""}</a>`).join("")}</div>
   <div id="tab"></div>`;
@@ -1597,13 +1592,12 @@ async function viewMatter(id, tab) {
   MREF[m.id] = m.ref;
   $("#askclaude").onclick = async (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect();
     const firm = (await api("/api/claude-jobs").catch(() => [])).filter((j) => j.matter);
-    showMenu(r.right - 280, r.bottom + 6, ["Ask Claude to…", ...CLAUDE_JOBS.filter((j) => j[3]).map(([k, t]) => ({ label: t.replace("a matter", "this matter"), fn: () => askAssistant(m.id, jobText(k)) })),
+    showMenu(r.right - 280, r.bottom + 6, ["Ask Vellum to…", ...CLAUDE_JOBS.filter((j) => j[3]).map(([k, t]) => ({ label: t.replace("a matter", "this matter"), fn: () => askAssistant(m.id, jobText(k)) })),
       ...(firm.length ? ["-", "Our own jobs", ...firm.map((j) => ({ label: j.title, fn: () => askAssistant(m.id, j.text) }))] : []), "-",
       { label: "Ask something else…", fn: () => askAssistant(m.id, "") }]); };
   $("#mmore").onclick = (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); showMenu(r.right - 230, r.bottom + 6, [
     { label: "Print cover sheet", fn: () => (location.hash = "#/cover/" + id) },
     { label: m.following ? "Stop following this matter" : "Follow this matter (alerts on Today)", fn: async () => { const r = await api(`/api/matters/${m.id}/follow`, { method: "POST", body: { on: !m.following } }); m.following = r.following; toast(r.following ? "Following. What others do on this matter shows in your alerts." : "Stopped following"); } },
-    { label: "Ask Vellum about this matter", fn: () => openAsk({ fresh: true }) },
     { label: m.access && m.access.restricted ? "Who can see this matter…" : "Restrict who can see this matter…", fn: () => accessModal(m) },
     { label: "Download the whole file (zip)", fn: () => { location.href = `/api/matters/${id}/export.zip`; toast("Downloading every document and the matter details"); } },
     { label: "What's missing from the file?", fn: () => askAssistant(m.id, MISSING_PROMPT) },
@@ -2022,7 +2016,7 @@ async function tabOverview(el, m) {
       <button class="wide secondary" id="askmiss">What's missing from the file?</button>
       <button class="wide secondary" id="askopt">What are the client's options?</button>
       <button class="wide secondary" id="asktime">Work out time from the file</button>
-      <button class="wide secondary" id="askm">Ask Claude about this matter</button></section>
+      <button class="wide secondary" id="askm">Ask Vellum about this matter</button></section>
   </aside>
   <section class="lp-corr" id="corr"></section></div>`;
   $("#editm").onclick = () => editMatter(m);
@@ -2264,7 +2258,7 @@ function docMenu(m, d, folders) {
     { label: "Translate into English", fn: ai("translate") },
     { label: "Check a refusal letter", fn: ai("refusal_review") },
     { label: "Explain a bank statement", fn: ai("bank_statements") },
-    { label: "Ask Claude about it", fn: () => askAssistant(m.id, `Read document id=${d.id} and tell me what it is, what matters in it, and anything we need to do.`) },
+    { label: "Ask Vellum about it", fn: () => askAssistant(m.id, `Read document id=${d.id} and tell me what it is, what matters in it, and anything we need to do.`) },
     "-", { label: "Delete", danger: true, fn: () => delDoc(d.id) }];
 }
 // ---- page tools ----
@@ -2461,11 +2455,11 @@ function askForMissing(m, items, { who = "client", why = "" } = {}) {
 }
 function newAIDocument(m, { kind = "", to = "" } = {}) {
   const b = openModal("New document with AI", `<form class="form" id="af">
-    <p class="muted" style="margin-top:0">Claude reads the file, writes it in the firm's style (from How we work) and saves it here in Drafts for you to check in Word.</p>
+    <p class="muted" style="margin-top:0">Vellum reads the file, writes it in the firm's style (from How we work) and saves it here in Drafts for you to check in Word.</p>
     <div class="row"><div><label>What is it?</label><select name="kind">${DOC_KINDS.map((k) => `<option ${k === kind ? "selected" : ""}>${esc(k)}</option>`).join("")}</select></div>
       <div><label>Who is it to?</label><select name="to"><option>${esc(to || "the client")}</option>${["the client", ...m.cards.map((k) => `${k.name}${k.organisation ? " (" + k.organisation + ")" : ""}, ${k.role.toLowerCase()}`)].filter((x) => x !== to).map((x) => `<option>${esc(x)}</option>`).join("")}<option>Nobody in particular</option></select></div></div>
     <label>What should it say or cover?</label><textarea name="what" rows="4" placeholder="e.g. Tell her the appeal is listed for 12 January, what to bring, and that we need her payslips"></textarea>
-    <div class="modal-foot"><span id="aspk"></span><button>Write it in Claude</button></div></form>`, { wide: true });
+    <div class="modal-foot"><span id="aspk"></span><button>Write it</button></div></form>`, { wide: true });
   const f = b.querySelector("#af"); b.querySelector("#aspk").append(speakButton(f, "Speak"));
   f.onsubmit = (e) => {
     e.preventDefault(); const v = Object.fromEntries(new FormData(f)); closeModal();
@@ -3553,7 +3547,7 @@ async function viewDoc(id) {
   app.innerHTML = `<div class="muted"><a href="#/matter/${d.matter_id}/documents">${esc(d.client)} · ${esc(d.matter_title)}</a> › Document</div>
   <div class="row" style="align-items:center"><h1 style="flex:3">${esc(d.filename)} ${d.sensitive ? `<span class="pill lock">Confidential</span>` : ""}</h1>
    <div style="flex:1" class="right"><select id="dact" style="width:auto"><option value="">Do something with it…</option><option value="download">Download</option>
-   <option value="comply">Do what this order or letter asks (Claude)</option>
+   <option value="comply">Do what this order or letter asks</option>
    <option value="summarise">Summarise it</option><option value="email">Write an email to the client about it</option><option value="translate">Translate into English</option>
    <option value="refusal_review">Check a refusal letter</option></select></div></div>
   ${d.summary ? `<div class="card"><b>Summary</b><div class="ai-out" style="max-height:200px">${esc(d.summary)}</div></div>` : ""}

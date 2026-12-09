@@ -116,8 +116,8 @@ def example_excerpts(kind_words: str, limit_chars: int = 12000) -> str:
 
 
 # ---------- the firm's own saved jobs for Claude ----------
-# Stored as JSON in settings: [{"id", "title", "text", "matter": bool}]. Shown on Ask Claude, on every matter's
-# Ask Claude menu, and in Claude under + > Vellum.
+# Stored as JSON in settings: [{"id", "title", "text", "matter": bool}]. Shown on every matter's
+# Ask Vellum menu, and in Claude under + > Vellum.
 
 def jobs() -> list[dict]:
     import json

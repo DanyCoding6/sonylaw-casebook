@@ -505,7 +505,7 @@ table.mdt th { background: var(--sunk); text-transform: none; letter-spacing: 0;
 .ml-date { display: flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; }
 #mbf { max-width: 880px; }
 
-/* ---------- Ask Claude page ---------- */
+/* ---------- Ask Vellum jobs page ---------- */
 .cw { max-width: 760px; margin: 6vh auto 0; --cl-ink2: var(--ink-2); }
 .cw-hello { display: flex; align-items: center; justify-content: center; gap: 12px; font: 500 38px/1.2 var(--serif); color: var(--ink); margin: 0 0 10px; letter-spacing: -.01em; }
 .cw-spark { color: var(--gold-ink); display: inline-grid; } .cw-spark svg { width: 30px; height: 30px; }

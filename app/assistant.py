@@ -519,7 +519,7 @@ def _work(chat_id, user):
     except Exception as e:
         traceback.print_exc()
         db.run("UPDATE assistant_chats SET status='idle', error=?, cost_gbp=cost_gbp+? WHERE id=?",
-               problems.background("Ask Claude", e), round(cost, 3), chat_id)
+               problems.background("Ask Vellum", e), round(cost, 3), chat_id)
         # keep the conversation valid: drop a trailing assistant turn that asked for tools we never answered
         last = db.one("SELECT id, role, content FROM assistant_msgs WHERE chat_id=? ORDER BY id DESC LIMIT 1", chat_id)
         if last and last["role"] == "assistant" and '"tool_use"' in last["content"]:
