@@ -94,7 +94,7 @@ def scan(doc_id: int, text: str | None = None, earlier: bool = False) -> bool:
     if not d or d.get("deleted_at") or db.one("SELECT 1 FROM evidence_docs WHERE document_id=?", doc_id):
         return False
     by = d.get("uploaded_by") or ""
-    if "(AI draft)" in by or "(Assistant)" in by:
+    if ai.ai_made(by):
         return False
     m = db.one("SELECT * FROM matters WHERE id=?", d["matter_id"])
     if not m or (m["status"] == "Closed" and not earlier) or m["area"] not in ("immigration", "family"):
@@ -130,7 +130,7 @@ def backfill(mid: int, limit: int = 25) -> int:
         return 0
     n = 0
     for d in db.rows("""SELECT d.* FROM documents d JOIN matters x ON x.id=d.matter_id WHERE x.client_id=? AND x.id<>? AND d.deleted_at IS NULL
-                        AND NOT EXISTS (SELECT 1 FROM evidence_docs e WHERE e.document_id=d.id) ORDER BY d.id DESC""", m["client_id"], mid):
+                        AND COALESCE(x.restricted, 0)=0 AND NOT EXISTS (SELECT 1 FROM evidence_docs e WHERE e.document_id=d.id) ORDER BY d.id DESC""", m["client_id"], mid):
         if n >= limit:
             break
         if ENGLISH_DOC.search(d["filename"]):
@@ -144,7 +144,8 @@ def earlier_english(m: dict) -> list[dict]:
     out = []
     for r in db.rows("""SELECT e.items, d.filename, d.id AS doc_id, x.ref, x.matter_type, x.title, x.status, x.created_at
                         FROM evidence_docs e JOIN documents d ON d.id=e.document_id JOIN matters x ON x.id=e.matter_id
-                        WHERE x.client_id=? AND x.id<>? AND d.deleted_at IS NULL""", m["client_id"], m["id"]):
+                        WHERE x.client_id=? AND x.id<>? AND d.deleted_at IS NULL AND COALESCE(x.restricted, 0)=0""",
+                     m["client_id"], m["id"]):
         for it in json.loads(r["items"] or "[]"):
             if it.get("type") == "english_test":
                 out.append({**it, "filename": r["filename"], "doc_id": r["doc_id"], "ref": r["ref"],
@@ -396,10 +397,11 @@ def _money(s) -> float | None:
 def _category(key, g, today):
     """Pay that changes month to month is non-salaried: Category A caps it at the 6-month average, and Category B
     (12 months) may be the better or only way to meet the threshold."""
-    pays = {}
+    pays, seen = {}, set()
     for s in g:
         d, v = _date(s["pay_date"]) or _date(s["period_end"]), _money(s.get("gross_pay"))
-        if d and v and (s["frequency"] in ("monthly", "unknown")):
+        if d and v and (s["frequency"] in ("monthly", "unknown")) and (d, v) not in seen:
+            seen.add((d, v))      # the same payslip uploaded twice counts once
             pays[(d.year, d.month)] = pays.get((d.year, d.month), 0) + v
     if len(pays) < 3:
         return None

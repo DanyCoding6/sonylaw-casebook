@@ -153,7 +153,7 @@ def adapt(source_id: int, mid: int, part: str, extra: str, who: str, hidden: set
                            and not any(real.lower() == r.lower() for r, _ in mine)):
             leaks.append(real)
     if leaks:
-        data = _show(data, [(f"[CHECK: remove the earlier client's details]", t) for _, t in theirs])
+        data = _show(data, [("[CHECK: remove the earlier client's details]", t) for _, t in theirs])
         data["to_check"].insert(0, "The draft still mentions the earlier client's details. Remove them before using it.")
 
     db.audit(who, "earlier_work_read", sm["id"], f"document {source_id} read to reuse on {m['ref']} (not copied)")

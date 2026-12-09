@@ -13,7 +13,7 @@ import datetime
 import json
 import re
 
-from . import db
+from . import ai, db
 
 # Matter types where Appendix FM's financial requirement can matter.
 FM_TYPES = {"Spouse / partner visa", "Family visa (child or parent)", "Visa extension", "Indefinite leave to remain",
@@ -103,7 +103,7 @@ def scan(doc_id: int, text: str | None = None) -> list[int]:
     if not d or d.get("deleted_at"):
         return []
     by = d.get("uploaded_by") or ""
-    if "(AI draft)" in by or "(Assistant)" in by:
+    if ai.ai_made(by):
         return []
     m = db.one("SELECT * FROM matters WHERE id=?", d["matter_id"])
     if not applies(m):

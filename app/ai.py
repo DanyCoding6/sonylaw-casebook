@@ -93,6 +93,17 @@ Follow the structure expected by the First-tier Tribunal (IAC) / Upper Tribunal 
     "ask": "Answer the question below using only the documents provided. Quote the document and page where you found each fact. If the documents do not say, say so.",
 }
 
+# --- what the AI wrote itself ---
+
+AI_TAGS = ("(AI draft)", "(Assistant)", "(Agent)")
+AI_MADE_SQL = "(d.uploaded_by LIKE '%(AI draft)%' OR d.uploaded_by LIKE '%(Assistant)%' OR d.uploaded_by LIKE '%(Agent)%')"
+
+
+def ai_made(uploaded_by: str | None) -> bool:
+    """A draft written by Vellum's AI (summary, assistant, agent): never treated as evidence, always checked by a person."""
+    return any(t in (uploaded_by or "") for t in AI_TAGS)
+
+
 # --- pseudonymisation ---
 
 def _pairs(client: dict):

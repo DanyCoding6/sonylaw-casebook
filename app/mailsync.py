@@ -155,10 +155,13 @@ def send(mb: dict, msg, matter_id: int | None, who: str) -> bytes:
             m.logout()
     except Exception as e:     # it has gone; only the Outlook copy is missing
         db.audit("system", "sent_copy_failed", matter_id, str(e)[:150])
-    _insert(dict(mailbox_id=mb["id"], message_id=str(msg["Message-ID"]), direction="out", from_addr=mb["address"],
-                 to_addrs=str(msg["To"] or "")[:500], subject=str(msg["Subject"] or "")[:300],
-                 sent_on=datetime.datetime.now().isoformat(timespec="minutes"), reason="sent from Vellum"),
-            status="filed" if matter_id else "sent", matter_id=matter_id, filed_by=who)
+    try:   # it has gone: from here on nothing may say it didn't
+        _insert(dict(mailbox_id=mb["id"], message_id=str(msg["Message-ID"]), direction="out", from_addr=mb["address"],
+                     to_addrs=str(msg["To"] or "")[:500], subject=str(msg["Subject"] or "")[:300],
+                     sent_on=datetime.datetime.now().isoformat(timespec="minutes"), reason="sent from Vellum"),
+                status="filed" if matter_id else "sent", matter_id=matter_id, filed_by=who)
+    except Exception as e:
+        db.audit("system", "sent_record_failed", matter_id, str(e)[:150])
     return raw
 
 

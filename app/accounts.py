@@ -404,6 +404,13 @@ def pending_requests(matter_id: int | None = None) -> list[dict]:
 
 
 def decide(rid: int, approve: bool, u: dict, reason: str = "") -> dict:
+    """Approve or reject once. The check, the payment and the new status happen under one write lock,
+    so a double-click or two people approving at the same moment can't pay out twice."""
+    with db.write_lock():
+        return _decide(rid, approve, u, reason)
+
+
+def _decide(rid: int, approve: bool, u: dict, reason: str) -> dict:
     import json
     req = db.one("SELECT * FROM payment_requests WHERE id=?", rid)
     if not req:
@@ -411,6 +418,8 @@ def decide(rid: int, approve: bool, u: dict, reason: str = "") -> dict:
     ok, why = can_approve(req, u)
     if not ok:
         raise RuleError(why)
+    if not db.changed("UPDATE payment_requests SET status='deciding' WHERE id=? AND status='pending'", rid):
+        raise RuleError("This has already been dealt with.")
     d = json.loads(req["details"])
     if approve:
         ids = record(req["kind"], req["matter_id"], req["amount_pence"], d["tx_date"], d.get("description") or "",

@@ -182,7 +182,9 @@ def ics(user):
     """An Outlook / phone calendar feed. Only matter references and what's due: no client names."""
     today = datetime.date.today()
     evs = events((today - datetime.timedelta(days=60)).isoformat(), (today + datetime.timedelta(days=400)).isoformat())
-    mine = [e for e in evs if e["kind"] != "booking" and not e.get("done")
+    from . import access
+    hid = access.hidden(user)      # restricted matters stay out of the feed too
+    mine = [e for e in evs if e["kind"] != "booking" and not e.get("done") and e.get("matter_id") not in hid
             and (e["kind"] == "key date" or not e["who"] or e["who"] == user["name"])]
     now = datetime.datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Vellum//Vellum//EN", "CALSCALE:GREGORIAN",

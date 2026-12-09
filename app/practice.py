@@ -2,9 +2,9 @@
 invoices, and Word letter templates."""
 import io
 import re
-from datetime import date, timedelta
+from datetime import date
 
-from . import db, crypto
+from . import db
 
 
 def ukdate(d, short=False):

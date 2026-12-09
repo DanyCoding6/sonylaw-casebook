@@ -82,7 +82,7 @@ async function showLogin(note = "") {
 }
 
 function showSetup(needCode) {
-  app.innerHTML = `<div class="card login" style="max-width:440px"><div class="mark">C</div><h1>Welcome to Vellum</h1>
+  app.innerHTML = `<div class="card login" style="max-width:440px"><div class="mark">V</div><h1>Welcome to Vellum</h1>
     <p>First, create the office admin account. This person can add staff and see backups.</p>
     <form id="sf"><label>Your name</label><input name="name" required><label>Username</label><input name="username" required>
     <label>Password (at least 10 characters)</label><input name="password" type="password" required minlength="10">
@@ -96,7 +96,7 @@ function showSetup(needCode) {
 }
 
 function show2fa(tok) {
-  app.innerHTML = `<div class="card login" style="max-width:460px"><div class="mark">C</div><h1>One more step</h1>
+  app.innerHTML = `<div class="card login" style="max-width:460px"><div class="mark">V</div><h1>One more step</h1>
     <p>To keep client files safe, Vellum asks for a 6-digit code from your phone each time you sign in.</p>
     <ol style="line-height:1.7"><li>On your phone, install <b>Microsoft Authenticator</b> (or Google Authenticator).</li>
     <li>In the app, tap <b>+</b>, then <b>scan a QR code</b>, and point it at this:</li></ol>
@@ -278,14 +278,14 @@ function todoGroups(tasks) {
   return g.map(([l, f]) => { const ts = tasks.filter(f); return ts.length ? `<h3 class="tgroup">${l} <span class="muted">${ts.length}</span></h3><div class="card flush">${ts.map((t) => todoRow(t)).join("")}</div>` : ""; }).join("")
     || `<div class="card"><p class="muted" style="margin:0">Nothing to do. Deadlines Vellum spots in new emails and documents will appear here.</p></div>`;
 }
-// ---------- My to-do: laid out like Apple Reminders ----------
+// ---------- My to-do: lists on the left, the chosen list on the right ----------
 const REM_LISTS = {
-  today: { t: "Today", c: "#1d4c8a", ic: '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M9 3v4M15 3v4"/>' },
-  scheduled: { t: "Scheduled", c: "#a3302a", ic: '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M9 3v4M15 3v4M8 14h2M14 14h2"/>' },
-  all: { t: "All", c: "#5b5b60", ic: '<path d="M4 6h16M4 12h16M4 18h16"/>' },
-  urgent: { t: "Urgent", c: "#9a6a12", ic: '<path d="M5 21V4M5 4h12l-2 4 2 4H5"/>' },
-  found: { t: "Found in post", c: "#6a4c93", ic: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>' },
-  done: { t: "Completed", c: "#7b7466", ic: '<path d="m5 12 5 5 9-10"/>' },
+  today: { t: "Today", c: "var(--primary)", ic: '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M9 3v4M15 3v4"/>' },
+  scheduled: { t: "Scheduled", c: "var(--primary)", ic: '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M9 3v4M15 3v4M8 14h2M14 14h2"/>' },
+  all: { t: "All", c: "var(--primary)", ic: '<path d="M4 6h16M4 12h16M4 18h16"/>' },
+  urgent: { t: "Urgent", c: "var(--warn)", ic: '<path d="M5 21V4M5 4h12l-2 4 2 4H5"/>' },
+  found: { t: "Found in post", c: "var(--primary)", ic: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>' },
+  done: { t: "Completed", c: "var(--primary)", ic: '<path d="m5 12 5 5 9-10"/>' },
 };
 let REM = { list: localStorage.getItem("cbRem") || "today", who: "" };
 function remDue(d) {
@@ -342,7 +342,7 @@ async function viewTodo(who) {
       ${ME.role === "admin" ? `<div class="rwho"><label>Showing the list for</label><select id="tdwho">${r.people.map((p) => `<option ${p === r.who ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></div>` : ""}
     </aside>
     <section class="rem-main">
-      <div class="rhead"><div><h1 style="color:${L.c}">${esc(L.t)}</h1>${L.sub ? `<div class="muted">${esc(L.sub)}${r.who !== ME.name ? " · " + esc(r.who) : ""}</div>` : r.who !== ME.name ? `<div class="muted">${esc(r.who)}'s list</div>` : ""}</div><span class="rcount" style="color:${L.c}">${REM.list === "done" ? "" : items.length}</span></div>
+      <div class="rhead"><div><h1>${esc(L.t)}</h1>${L.sub ? `<div class="muted">${esc(L.sub)}${r.who !== ME.name ? " · " + esc(r.who) : ""}</div>` : r.who !== ME.name ? `<div class="muted">${esc(r.who)}'s list</div>` : ""}</div><span class="rcount" style="color:${L.c}">${REM.list === "done" ? "" : items.length}</span></div>
       <div class="rlistbody">${listHtml || `<div class="rempty">${empty}</div>`}
         ${REM.list !== "done" ? `<form class="rrow rnew" id="rnew" data-nomic><span class="rcheck ghost"></span><div class="rbody"><input name="title" placeholder="New reminder" autocomplete="off">
           <div class="rnew-opts" hidden><input type="date" name="due_date" value="${REM.list === "today" ? t0 : ""}" title="When"><span class="rm-wrap"><input id="rnm" placeholder="Matter (optional)" autocomplete="off" value="${isMatter ? esc(L.t + " · " + L.sub) : ""}"><span class="pick" id="rnml"></span></span><label class="tick"><input type="checkbox" name="urgent" ${REM.list === "urgent" ? "checked" : ""}> Urgent</label><button class="small">Add</button></div></div></form>` : ""}
@@ -394,7 +394,7 @@ function remDetails(t, people) {
     closeModal(); viewTodo(); };
   b.querySelector("#rddel").onclick = async () => {
     if (t.auto) await api(`/api/tasks/${t.id}/dismiss`, { method: "POST" });
-    else { if (!confirm("Delete this reminder?")) return; await api("/api/tasks/" + t.id, { method: "DELETE" }); }
+    else { if (!await askConfirm("Delete this reminder?")) return; await api("/api/tasks/" + t.id, { method: "DELETE" }); }
     closeModal(); refreshMailCount(); viewTodo(); };
 }
 
@@ -643,7 +643,7 @@ async function viewHowWeWork() {
       catch (err) { toast(err.message, true); } };
     app.querySelectorAll("[data-editjob]").forEach((b) => (b.onclick = () => { const j = h.jobs.find((x) => x.id === +b.dataset.editjob), f = $("#jobf").elements;
       f.jobid.value = j.id; f.title.value = j.title; f.text.value = j.text; f.matter.checked = !!j.matter; f.title.focus(); $("#jobf").scrollIntoView({ block: "center" }); }));
-    app.querySelectorAll("[data-deljob]").forEach((b) => (b.onclick = async () => { if (!confirm("Remove this job?")) return; await api("/api/claude-jobs/" + b.dataset.deljob, { method: "DELETE" }); viewHowWeWork(); }));
+    app.querySelectorAll("[data-deljob]").forEach((b) => (b.onclick = async () => { if (!await askConfirm("Remove this job?")) return; await api("/api/claude-jobs/" + b.dataset.deljob, { method: "DELETE" }); viewHowWeWork(); }));
   }
   const loadType = () => ($("#mttext").value = h.types[$("#mt").value] || "");
   $("#mt").onchange = loadType; loadType();
@@ -651,7 +651,7 @@ async function viewHowWeWork() {
     const k = $("#mt").value; h.types[k] = $("#mttext").value;
     await api("/api/howwework/" + encodeURIComponent("type:" + k), { method: "PUT", body: { text: $("#mttext").value } }); toast("Saved");
   };
-  app.querySelectorAll("[data-delex]").forEach((b) => (b.onclick = async () => { if (confirm("Remove this example?")) { await api("/api/howwework/examples/" + b.dataset.delex, { method: "DELETE" }); route(); } }));
+  app.querySelectorAll("[data-delex]").forEach((b) => (b.onclick = async () => { if (await askConfirm("Remove this example?")) { await api("/api/howwework/examples/" + b.dataset.delex, { method: "DELETE" }); route(); } }));
   if ($("#exf")) $("#exf").onsubmit = async (e) => {
     e.preventDefault();
     const r = await fetch("/api/howwework/examples", { method: "POST", body: new FormData(e.target) });
@@ -689,7 +689,7 @@ async function viewMail() {
       <div class="row"><div><label>Email address</label><input name="address" type="email" required placeholder="e.g. name@yourfirm.co.uk"></div>
       <div><label>Email password</label><input name="password" type="password" required autocomplete="new-password"></div></div>
       <div class="row"><div><label>File emails from the last</label><select name="days_back"><option value="7">7 days</option><option value="30" selected>30 days</option><option value="90">3 months</option><option value="365">12 months</option></select></div>
-      <div><label>Mail server <span class="muted">(leave blank for Bluehost)</span></label><input name="host" placeholder="mail.yourfirm.co.uk"></div></div>
+      <div><label>Mail server <span class="muted">(usually your email provider's, e.g. mail.yourfirm.co.uk)</span></label><input name="host" placeholder="mail.yourfirm.co.uk"></div></div>
       <button>Connect my email</button></form>`}
   </div>`;
   app.querySelectorAll(".mailrow").forEach((row) => {
@@ -705,7 +705,7 @@ async function viewMail() {
     };
   });
   app.querySelectorAll("[data-rmbox]").forEach((b) => (b.onclick = async () => {
-    if (!confirm("Stop filing emails from this mailbox? Emails already filed stay on their matters.")) return;
+    if (!await askConfirm("Stop filing emails from this mailbox? Emails already filed stay on their matters.")) return;
     await api("/api/mailboxes/" + b.dataset.rmbox, { method: "DELETE" }); route();
   }));
   if ($("#checknow")) $("#checknow").onclick = async () => { await api("/api/mailboxes/check", { method: "POST" }); toast("Checking. New emails appear in a minute or two."); setTimeout(route, 20000); };
@@ -1083,9 +1083,9 @@ function reviewFile(m) {
     const body = { outcome: fd.get("outcome"), actions: fd.get("actions"), notes: (ticks.length ? "Checked: " + ticks.join("; ") + ". " : "") + (fd.get("notes") || "") };
     try { await api(`/api/matters/${m.id}/review`, { method: "POST", body }); closeModal(); toast("Review saved"); route(); } catch (err) { toast(err.message, true); } };
 }
-window.closeComplaint = async (id) => { const o = prompt("What was the outcome? (e.g. Apology and £100 off the bill; client told about the Legal Ombudsman)"); if (!o) return; await api(`/api/complaints/${id}/close`, { method: "POST", body: { outcome: o } }); route(); };
-window.discharge = async (id) => { if (!confirm("Mark this undertaking as done?")) return; await api(`/api/undertakings/${id}/discharge`, { method: "POST" }); route(); };
-window.destroyFile = async (id, ref) => { const t = prompt(`This permanently deletes every document on ${ref}. The accounts records and log are kept.\n\nType ${ref} to confirm:`); if (!t) return;
+window.closeComplaint = async (id) => { const o = await askText("What was the outcome? (e.g. Apology and £100 off the bill; client told about the Legal Ombudsman)"); if (!o) return; await api(`/api/complaints/${id}/close`, { method: "POST", body: { outcome: o } }); route(); };
+window.discharge = async (id) => { if (!await askConfirm("Mark this undertaking as done?", { ok: "Mark as done" })) return; await api(`/api/undertakings/${id}/discharge`, { method: "POST" }); route(); };
+window.destroyFile = async (id, ref) => { const t = await askText(`This permanently deletes every document on ${ref}. The accounts records and log are kept.\n\nType ${ref} to confirm:`, "", { ok: "Delete the documents", danger: true }); if (!t) return;
   try { await api(`/api/matters/${id}/destroy`, { method: "POST", body: { confirm: t } }); toast("Documents destroyed"); route(); } catch (e) { toast(e.message, true); } };
 window.reviewById = async (id) => reviewFile(await api("/api/matters/" + id));
 
@@ -1110,7 +1110,7 @@ async function viewCompliance() {
   <div class="row" style="align-items:start">
     <div><h2>Clients without an ID check</h2><div class="card flush">${tbl(["Client", "Matter", "Opened"], r.missing_id.map((x) => `<tr><td>${esc(x.name)}</td><td><a href="#/matter/${x.id}">${esc(x.ref)}</a></td><td class="muted">${ukDate((x.created_at || "").slice(0, 10))}</td></tr>`), "Every open client has been checked.")}</div></div>
     <div><h2>Client money held too long</h2><div class="card flush">${tbl(["Client", "Matter", "Held", "Last movement"], r.old_money.map((x) => `<tr><td>${esc(x.name)}</td><td><a href="#/matter/${x.id}/accounts">${esc(x.ref)}</a>${x.status !== "Open" ? ` <span class="pill bad">${esc(x.status)}</span>` : ""}</td><td class="owed">${money(x.balance)}</td><td class="muted">${ukDate(x.last_movement)}</td></tr>`), "None. (Money untouched for 3 months, or left on a closed file, shows here. Return it promptly.)")}</div></div></div>
-  <h2>File reviews${admin ? "" : ""}</h2><p class="muted small" style="margin-top:-6px">${r.review.due_count} open file(s) not reviewed in the last 6 months. This month's sample, two per fee earner:</p>
+  <h2>File reviews${admin ? "" : ""}</h2><p class="muted small" style="margin-top:-6px">${r.review.due_count} open file${r.review.due_count === 1 ? "" : "s"} not reviewed in the last 6 months. This month's sample, two per fee earner:</p>
   <div class="card flush">${tbl(["Matter", "Client", "Fee earner", "Last review", ""], r.review.sample.map((x) => `<tr><td><a href="#/matter/${x.id}">${esc(x.ref)}</a></td><td>${esc(x.name)}</td><td>${esc(x.who || "")}</td><td class="muted">${x.last_review ? ukDate(x.last_review) : "Never"}</td><td class="right">${admin ? `<button class="link" data-call="reviewById" data-a1="${x.id}">Review</button>` : ""}</td></tr>`), "All files reviewed recently.")}</div>
   ${r.reviews.length ? `<div class="card flush">${tbl(["Reviewed", "Matter", "By", "Result", "Notes"], r.reviews.slice(0, 10).map((x) => `<tr><td>${ukDate(x.reviewed_on)}</td><td><a href="#/matter/${x.matter_id}">${esc(x.ref)}</a></td><td>${esc(x.reviewer)}</td><td>${esc(x.outcome)}</td><td class="muted small">${esc(x.notes || "")}</td></tr>`), "")}</div>` : ""}
   <h2>Closed files past their keep-until date</h2><p class="muted small" style="margin-top:-6px">Closed files are kept for ${r.keep_years} years, then destroyed. Accounts records and the log are kept.</p>
@@ -1505,14 +1505,14 @@ async function viewMatter(id, tab) {
     { label: "Download the whole file (zip)", fn: () => { location.href = `/api/matters/${id}/export.zip`; toast("Downloading every document and the matter details"); } },
     { label: "What's missing from the file?", fn: () => askAssistant(m.id, MISSING_PROMPT) },
     "-",
-    m.status === "Closed" ? { label: "Reopen file", fn: async () => { if (!confirm("Reopen this file?")) return; await api(`/api/matters/${m.id}/reopen`, { method: "POST" }); toast("File reopened"); route(); } }
+    m.status === "Closed" ? { label: "Reopen file", fn: async () => { if (!await askConfirm("Reopen this file?")) return; await api(`/api/matters/${m.id}/reopen`, { method: "POST" }); toast("File reopened"); route(); } }
       : { label: "Close file…", fn: () => closeFile(m) }]); };
   const lp = $("#lockpill"); if (lp) lp.onclick = () => accessModal(m);
   const el = $("#tab");
   (({ overview: tabOverview, documents: tabDocs, work: tabWork, accounts: tabAccounts, bundles: tabBundles, ai: tabAI, activity: tabActivity })[tab] || tabOverview)(el, m);
 }
 
-window.delNote = async (id) => { if (confirm("Delete this note?")) { await api("/api/notes/" + id, { method: "DELETE" }); route(); } };
+window.delNote = async (id) => { if (await askConfirm("Delete this note?")) { await api("/api/notes/" + id, { method: "DELETE" }); route(); } };
 
 function dropZone(zone, onFiles) {
   const inp = document.createElement("input"); inp.type = "file"; inp.multiple = true; inp.hidden = true; zone.after(inp);
@@ -1526,10 +1526,10 @@ function dropZone(zone, onFiles) {
 async function uploadFiles(mid, files, folder = "") {
   if (!files.length) return;
   const fd = new FormData(); [...files].forEach((f) => fd.append("files", f)); if (folder) fd.append("folder", folder);
-  toast(`Uploading ${files.length} file(s)…`);
+  toast(`Uploading ${files.length} file${files.length === 1 ? "" : "s"}…`);
   try { const r = await api(`/api/matters/${mid}/documents`, { method: "POST", body: fd });
     const s = r.filter((d) => d.sensitive).length;
-    toast(`Saved ${r.length} file(s), encrypted.` + (s ? ` ${s} marked confidential (ID or financial).` : ""));
+    toast(`Saved ${r.length} file${r.length === 1 ? "" : "s"}, encrypted.` + (s ? ` ${s} marked confidential (ID or financial).` : ""));
     route(); } catch (e) { toast(e.message, true); }
 }
 
@@ -1543,7 +1543,7 @@ async function finderFetch(path) {
 const kb = (n) => n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
 async function searchComputer(q, mid) {
   if (!q) {
-    openModal("Find a file on this computer", `<form id="pcf"><label>What are you looking for?</label><input name="q" required placeholder="e.g. Amira's bank statement, Khan passport, Jeffrey cover letter"><p class="right"><button>Search this computer</button></p></form>`);
+    openModal("Find a file on this computer", `<form id="pcf"><label>What are you looking for?</label><input name="q" required placeholder="e.g. Ahmed bank statements, Smith passport, Patel cover letter 2020"><p class="right"><button>Search this computer</button></p></form>`);
     $("#pcf").onsubmit = (e) => { e.preventDefault(); searchComputer(e.target.q.value.trim(), mid); };
     return;
   }
@@ -1593,10 +1593,10 @@ function voicePill(d) {
   if (s.startsWith("failed")) return ` <span class="pill" title="${esc(s)}">Couldn't type this out</span>`;
   return ` <span class="pill">${s === "transcribing" ? "Typing it out…" : "Waiting to be typed out"}</span>`;
 }
-window.docAction = (sel, mid, did, sens) => {
+window.docAction = async (sel, mid, did, sens) => {
   const a = sel.value; sel.value = "";
   if (!a) return;
-  if ((a === "open" || a === "download") && sens && !confirm("This is a confidential document. Opening it will be recorded in the activity log. Continue?")) return;
+  if ((a === "open" || a === "download") && sens && !await askConfirm("This is a confidential document. Opening it will be recorded in the activity log. Continue?", { ok: "Open" })) return;
   if (a === "open") return window.open(`/api/documents/${did}/file`, "_blank", "noopener");
   if (a === "download") return (location.href = `/api/documents/${did}/file?download=1`);
   if (a === "sens") return toggleSens(did, sens ? 0 : 1);
@@ -1618,6 +1618,36 @@ function openModal(title, html, { wide = false } = {}) {
   return back.querySelector(".modal-body");
 }
 function modalEsc(e) { if (e.key === "Escape") closeModal(); }
+
+// Vellum's own yes/no and short-answer boxes, in place of the browser's grey pop-ups. They sit on top of any open
+// window without closing it, and resolve to true/false, or to the text typed (null if cancelled).
+function smallBox(html, { danger = false, ok = "OK", no = "Cancel", input = null } = {}) {
+  return new Promise((resolve) => {
+    const back = document.createElement("div");
+    back.className = "ask-back";
+    back.innerHTML = `<form class="modal small-box" role="dialog" aria-modal="true"><div class="modal-body">${html}
+      ${input ? `<input name="v" autocomplete="off" value="${esc(input.value || "")}" ${input.type ? `type="${esc(input.type)}"` : ""}>` : ""}
+      <div class="modal-foot"><button type="button" class="secondary" data-no>${esc(no || "Cancel")}</button><button ${danger ? 'class="danger"' : ""}>${esc(ok)}</button></div></div></form>`;
+    document.body.append(back);
+    const f = back.querySelector("form"), field = f.querySelector("input");
+    const done = (v) => { document.removeEventListener("keydown", key, true); back.remove(); resolve(v); };
+    const key = (e) => { if (e.key === "Escape") { e.stopPropagation(); e.preventDefault(); done(input ? null : false); } };
+    document.addEventListener("keydown", key, true);
+    f.onsubmit = (e) => { e.preventDefault(); done(input ? field.value : true); };
+    f.querySelector("[data-no]").onclick = () => done(input ? null : false);
+    back.onclick = (e) => { if (e.target === back) done(input ? null : false); };
+    (field || f.querySelector("button:not([data-no])")).focus();
+    if (field) field.select();
+  });
+}
+const askConfirm = (msg, opts = {}) => {
+  // the button says what will happen ("Delete", "Remove"), as a careful desktop app would
+  let verb = ((msg.match(/\b(delete|remove|discard|close|send|issue|approve|reject|restore|reopen|stop|turn off|throw)\b/i) || [])[1] || "").toLowerCase();
+  if (verb === "throw") verb = "throw away";
+  const danger = /delete|remove|throw|discard|for good/i.test(msg);
+  return smallBox(`<p class="sb-msg">${esc(msg)}</p>`, { ok: opts.ok || (verb ? verb[0].toUpperCase() + verb.slice(1) : "OK"), no: opts.no, danger });
+};
+const askText = (label, value = "", opts = {}) => smallBox(`<label class="sb-msg">${esc(label)}</label>`, { ok: opts.ok || "Save", danger: !!opts.danger, input: { value, type: opts.type } });
 function closeModal() { document.querySelectorAll(".modal-back").forEach((m) => m.remove()); document.removeEventListener("keydown", modalEsc); }
 
 function showMenu(x, y, items) {
@@ -1646,6 +1676,9 @@ async function downloadPost(url, body, filename) {
 // ---------- case summary at the top of the matter ----------
 const KIND_LABEL = { deadline: "Deadline", expiry: "Expires", hearing: "Hearing", milestone: "Milestone", missed: "Missed" };
 const PROSPECT = { strong: "good", arguable: "wait", weak: "bad", unclear: "" };
+// AI text with its [CHECK: ...] markers shown as small tags rather than raw brackets
+const ctext = (t) => esc(t || "").replace(/\[(CHECK|authority needed)(?::\s*([^\]]+))?\]/g, (_, k, x) => `<span class="chk">${k === "CHECK" ? "Check" : "Authority needed"}${x ? ": " + x : ""}</span>`);
+const fuzzyDate = (t) => /^\d{4}-\d{2}-\d{2}$/.test(t || "") ? ukDate(t) : /^\d{4}-\d{2}$/.test(t || "") ? new Date(t + "-01T12:00").toLocaleDateString("en-GB", { month: "short", year: "numeric" }) : esc(t || "");
 function caseSummaryHtml(m) {
   const v = m.case_summary || {}, s = v.summary, d = s && s.data;
   const busy = s && (s.status === "working" || (s.now && s.now.status === "working"));
@@ -1677,24 +1710,25 @@ function caseSummaryHtml(m) {
     ${failed && !busy ? `<p class="small bad-text">The last update failed: ${esc(failed)}</p>` : ""}
     <p class="csum-route">${esc(d.route)}</p>
     ${d.type_check && d.type_check.fits === "no" ? `<div class="csum-mismatch"><b>Check the matter type.</b> This matter is set up as ${esc(m.matter_type || m.title)}, but ${esc(d.type_check.note)} <button class="link small" id="cstype">Change the matter type</button></div>` : ""}
-    <p class="csum-text">${esc(d.summary)}</p>
+    <p class="csum-text">${ctext(d.summary)}</p>
     <div class="csum-grid">
-      <div><h4>Key dates</h4>${soon.length ? `<ul class="csd">${soon.slice(0, 6).map(dateRow).join("")}</ul>` : `<p class="muted small">No deadlines found.</p>`}
-        ${soon.length > 6 ? `<p class="muted small">${soon.length - 6} more below.</p>` : ""}</div>
-      <div><h4>Position today</h4><p class="small">${esc(d.current_status)}</p>
+      <div><h4>Key dates</h4>${soon.length ? `<ul class="csd">${soon.slice(0, 5).map(dateRow).join("")}</ul>` : `<p class="muted small">No deadlines found.</p>`}
+        ${soon.length > 5 ? `<p class="muted small">${soon.length - 5} more in the full summary.</p>` : ""}</div>
+      <div><h4>Position today</h4><p class="small">${ctext(d.current_status)}</p>
         ${d.route_detail ? `<h4>Route</h4><p class="small"><b>${esc(d.route_detail.route)}.</b> ${esc(d.route_detail.stage)}</p>${d.route_detail.requirements.length ? `<ul class="small csreq">${d.route_detail.requirements.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>` : ""}<p class="muted small">From: ${esc(d.route_detail.basis)}</p>` : ""}
-        <h4>Rules applied</h4><p class="small${d.rule_changes ? " csum-rules" : ""}">${d.advice_date && d.advice_date > today0 ? `For an application made on <b>${ukDate(d.advice_date)}</b>.` : "For an application made now."}${d.rule_changes ? " " + esc(d.rule_changes) : ""}
+        <h4>Rules applied</h4><p class="small${d.rule_changes ? " csum-rules" : ""}">${d.advice_date && d.advice_date > today0 ? `For an application made on <b>${ukDate(d.advice_date)}</b>.` : "For an application made now."}${d.rule_changes ? " " + ctext(d.rule_changes) : ""}
           <button class="link small" id="csapply">${m.apply_on ? "Change the application date" : "Applying later?"}</button></p>
-        <h4>Best option on the file</h4><p class="small"><b>${esc(d.recommended.option)}</b>${rec ? ` <span class="pill ${PROSPECT[rec.prospects]}">${esc(rec.prospects)}</span>` : ""}<br>${esc(d.recommended.why)}</p></div>
+        <h4>Best option on the file</h4><p class="small"><b>${esc(d.recommended.option)}</b>${rec ? ` <span class="pill ${PROSPECT[rec.prospects]}">${esc(rec.prospects)}</span>` : ""}<br>${ctext(d.recommended.why)}</p></div>
     </div>
-    <details class="csum-more"${m.taken_over === 1 && d.missing.length ? " open" : ""}><summary>Full summary: ${esc(hist.toLowerCase())}, ${d.options.length} option${d.options.length === 1 ? "" : "s"}, ${d.missing.length} thing${d.missing.length === 1 ? "" : "s"} missing</summary>
-      ${dates.length > soon.length || soon.length > 6 ? `<h4>All dates</h4><ul class="csd">${dates.map(dateRow).join("")}</ul>` : ""}
-      <h4>${hist}</h4>${d.history.length ? `<table class="cstable"><tbody>${d.history.map((h) => `<tr><td class="nowrap">${esc(h.date)}</td><td>${esc(h.event)}</td><td class="muted small">${esc(h.source)}</td></tr>`).join("")}</tbody></table>` : `<p class="muted small">Nothing found.</p>`}
+    ${d.missing.length ? `<p class="small csum-missline"><b>Missing for a full review:</b> ${esc(d.missing.slice(0, 3).map((x) => x.item).join("; "))}${d.missing.length > 3 ? ` and ${d.missing.length - 3} more` : ""}.
+      ${d.missing.some((x) => x.ask === "client") ? `<button class="link small" data-askmiss="client">Email the client for these</button>` : ""}${d.missing.some((x) => x.ask === "previous representatives") ? ` <button class="link small" data-askmiss="previous representatives">Ask the previous firm for the file</button>` : ""}</p>` : ""}
+    <details class="csum-more"><summary>Full summary: ${esc(hist.toLowerCase())}, ${d.options.length} option${d.options.length === 1 ? "" : "s"}, ${d.missing.length} thing${d.missing.length === 1 ? "" : "s"} missing</summary>
+      ${dates.length > soon.length || soon.length > 5 ? `<h4>All dates</h4><ul class="csd">${dates.map(dateRow).join("")}</ul>` : ""}
+      <h4>${hist}</h4>${d.history.length ? `<table class="cstable"><tbody>${d.history.map((h) => `<tr><td class="nowrap">${fuzzyDate(h.date)}</td><td>${ctext(h.event)}</td><td class="muted small">${esc(h.source)}</td></tr>`).join("")}</tbody></table>` : `<p class="muted small">Nothing found.</p>`}
       <h4>Options</h4>${d.options.map((o) => `<div class="csopt${o.title === d.recommended.option ? " best" : ""}"><div class="csopt-h"><b>${esc(o.title)}</b> <span class="pill ${PROSPECT[o.prospects]}">${esc(o.prospects)}</span>${o.title === d.recommended.option ? ` <span class="pill good">Best on the file</span>` : ""}${o.deadline ? ` <span class="muted small">By ${esc(o.deadline)}</span>` : ""}</div>
-        <p class="small">${esc(o.what_it_involves)}</p><p class="small"><span class="muted">Requirements:</span> ${esc(o.requirements)}</p><p class="small"><span class="muted">Risks:</span> ${esc(o.risks)}</p></div>`).join("")}
-      ${d.worth_checking.length ? `<h4>Worth checking</h4><ul class="small">${d.worth_checking.map((w) => `<li><b>${esc(w.point)}</b> ${esc(w.why)}${w.source ? ` <span class="muted">(${esc(w.source)})</span>` : ""}</li>`).join("")}</ul>` : ""}
-      ${d.missing.length ? `<h4>Missing for a full review</h4><ul class="small csmiss">${d.missing.map((x) => `<li>${esc(x.item)} <span class="muted">· ask ${esc(x.ask)}</span><div class="muted">${esc(x.why)}</div></li>`).join("")}</ul>
-        <div class="csum-qb">${d.missing.some((x) => x.ask === "client") ? `<button class="small" data-askmiss="client">Email the client for these</button>` : ""}${d.missing.some((x) => x.ask === "previous representatives") ? `<button class="small secondary" data-askmiss="previous representatives">Ask the previous firm for the file</button>` : ""}</div>` : ""}
+        <p class="small">${ctext(o.what_it_involves)}</p><p class="small"><span class="muted">Requirements:</span> ${ctext(o.requirements)}</p><p class="small"><span class="muted">Risks:</span> ${ctext(o.risks)}</p></div>`).join("")}
+      ${d.worth_checking.length ? `<h4>Worth checking</h4><ul class="small">${d.worth_checking.map((w) => `<li><b>${esc(w.point)}</b> ${ctext(w.why)}${w.source ? ` <span class="muted">(${esc(w.source)})</span>` : ""}</li>`).join("")}</ul>` : ""}
+      ${d.missing.length ? `<h4>Missing for a full review</h4><ul class="small csmiss">${d.missing.map((x) => `<li>${esc(x.item)} <span class="muted">· ask ${esc(x.ask)}</span><div class="muted">${esc(x.why)}</div></li>`).join("")}</ul>` : ""}
       <p class="small"><span class="muted">Is this the whole file?</span> ${esc(d.file_complete)}. ${esc(d.file_complete_note)}</p>
       ${(d.not_fully_read || []).length ? `<p class="muted small">Some long documents were only partly read: ${esc(d.not_fully_read.join(", "))}.</p>` : ""}
       <p class="muted small">A draft for the solicitor: check it before relying on it. Key dates are already on the to-do list.</p>
@@ -1751,7 +1785,7 @@ function pollSummary(m) {
 function flagsHtml(m) {
   const f = m.flags || [];
   if (!f.length) return "";
-  return `<section class="flags" id="flags"><h4>Worth checking</h4>${f.map((x) => `<div class="flag" data-flag="${x.id}">
+  return `<section class="flags" id="flags"><h4>Found in the documents</h4>${f.map((x) => `<div class="flag" data-flag="${x.id}">
     <div class="flag-t"><b>${esc(x.title)}</b></div>
     <p class="small flag-d">${esc(x.detail)}</p><button class="link small flag-more" type="button">Read all</button>
     ${x.sources.length ? `<p class="muted small">Seen in: ${x.sources.map((s) => `<a href="/api/documents/${s.doc_id}/file" target="_blank" rel="noopener">${esc(s.filename)}</a>${s.lines && s.lines.length ? ` <span class="quote">“${esc(s.lines[0])}”</span>` : ""}`).join(" · ")}</p>` : ""}
@@ -1772,15 +1806,15 @@ function wireFlags(el, m) {
 // ---------- the matter: details on the left, correspondence on the right ----------
 let CORR = { folder: "", type: "", sort: "new", q: "", deleted: false, nav: true };
 const ICONS = {
-  pdf: `<svg viewBox="0 0 24 24" fill="none" stroke="#c0392b" stroke-width="1.8"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg>`,
-  word: `<svg viewBox="0 0 24 24" fill="none" stroke="#2557d6" stroke-width="1.8"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13l1.5 5 2.5-5 2.5 5 1.5-5"/></svg>`,
-  email: `<svg viewBox="0 0 24 24" fill="none" stroke="#7c5cc4" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>`,
-  whatsapp: `<svg viewBox="0 0 24 24" fill="none" stroke="#1a9e55" stroke-width="1.8"><path d="M20 12a8 8 0 0 1-11.8 7L4 20l1.1-4A8 8 0 1 1 20 12z"/></svg>`,
-  audio: `<svg viewBox="0 0 24 24" fill="none" stroke="#d98200" stroke-width="1.8"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>`,
-  image: `<svg viewBox="0 0 24 24" fill="none" stroke="#0e8a8a" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/></svg>`,
-  file: `<svg viewBox="0 0 24 24" fill="none" stroke="#6b7280" stroke-width="1.8"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg>`,
-  note: `<svg viewBox="0 0 24 24" fill="none" stroke="#b08900" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
-  ai: `<svg viewBox="0 0 24 24" fill="none" stroke="#c9a24a" stroke-width="1.8"><path d="M12 3l1.8 4.6L18.5 9l-4.7 1.6L12 15l-1.8-4.4L5.5 9l4.7-1.4z"/></svg>`,
+  pdf: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg>`,
+  word: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13l1.5 5 2.5-5 2.5 5 1.5-5"/></svg>`,
+  email: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>`,
+  whatsapp: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 12a8 8 0 0 1-11.8 7L4 20l1.1-4A8 8 0 1 1 20 12z"/></svg>`,
+  audio: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>`,
+  image: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/></svg>`,
+  file: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg>`,
+  note: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
+  ai: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l1.8 4.6L18.5 9l-4.7 1.6L12 15l-1.8-4.4L5.5 9l4.7-1.4z"/></svg>`,
 };
 function docKind(d) {
   const n = d.filename.toLowerCase();
@@ -1828,7 +1862,7 @@ async function tabOverview(el, m) {
     <section class="dsec"><header><h4>Client <span class="pill lock">Confidential</span></h4><button class="link" id="editc">Edit</button></header>
       <div class="cardrow"><div class="avatar">${esc(initials(c.name))}</div><div><b>${esc(c.name)}</b>
         <div class="muted small">${[c.phone, c.email].filter(Boolean).map(esc).join(" · ")}</div></div>
-        <button class="dots" data-client aria-label="More">⋯</button></div>
+        <button class="dots" data-client aria-label="More">${ICON.more}</button></div>
       ${kv("Date of birth", c.dob ? ukDate(c.dob) : "")}${kv("Nationality", c.nationality)}${kv("Language", c.language)}
       ${kv("Home Office ref", c.ho_ref)}${kv("Passport", c.passport_no)}${kv("Address", c.address)}</section>
     ${m.status === "Open" || (m.progress && m.progress.needs.length) ? needsSection(m) : ""}
@@ -1837,7 +1871,7 @@ async function tabOverview(el, m) {
       ${m.cards.length ? Object.entries(byRole).map(([role, ks]) => `<div class="role">${esc(role)}</div>${ks.map((k) => `
         <div class="cardrow"><div class="avatar sm">${esc(initials(k.organisation || k.name))}</div><div class="grow"><b>${esc(k.name)}</b>${k.organisation ? `<span class="muted"> · ${esc(k.organisation)}</span>` : ""}
           <div class="muted small">${[k.email, k.phone, k.matter_reference || k.reference ? "Ref " + (k.matter_reference || k.reference) : ""].filter(Boolean).map(esc).join(" · ")}</div></div>
-          <button class="dots" data-card="${k.link_id}" aria-label="More">⋯</button></div>`).join("")}`).join("")
+          <button class="dots" data-card="${k.link_id}" aria-label="More">${ICON.more}</button></div>`).join("")}`).join("")
         : `<p class="muted small" style="margin:4px 0 0">Add the other side, their solicitor, the court, the Home Office caseworker, counsel or an interpreter. Emails from them are then filed to this matter automatically.</p>`}</section>
     <section class="dsec"><header><h4>Coming up</h4><a class="link" href="#/matter/${m.id}/work">All tasks</a></header>
       ${m.tasks.filter((t) => !t.done).slice(0, 5).map((t) => `<div class="kv"><span class="${t.due_date && t.due_date < today() ? "owed" : ""}">${t.due_date ? ukDate(t.due_date) : "No date"}</span><div>${t.urgent ? `<span class="pill bad">Urgent</span> ` : ""}${esc(t.title)}${t.auto ? `<div class="muted small">Found in ${esc((m.documents.find((x) => x.id === t.source_doc_id) || {}).filename || "a document")}</div>` : ""}</div></div>`).join("") || `<p class="muted small" style="margin:0">No open tasks.</p>`}</section>
@@ -1986,25 +2020,25 @@ function renderCorr(box, m) {
   }
   items.sort((a, b) => (b.pinned || 0) - (a.pinned || 0) || (CORR.sort === "name" ? a.filename.localeCompare(b.filename) : CORR.sort === "old" ? a.uploaded_at.localeCompare(b.uploaded_at) : b.uploaded_at.localeCompare(a.uploaded_at)));
   box.innerHTML = `<div class="corr-bar">
-      <div class="newwrap"><button id="newbtn">+ New ▾</button></div>
+      <div class="newwrap"><button id="newbtn">New ${ICON.chev}</button></div>
       <input id="cq" placeholder="Search this matter's correspondence" value="${esc(CORR.q)}">
       <select id="ctype">${TYPE_FILTERS.map(([k, l]) => `<option value="${k}" ${CORR.type === k ? "selected" : ""}>${l}</option>`).join("")}</select>
       <select id="csort"><option value="new" ${CORR.sort === "new" ? "selected" : ""}>Newest first</option><option value="old" ${CORR.sort === "old" ? "selected" : ""}>Oldest first</option><option value="name" ${CORR.sort === "name" ? "selected" : ""}>By name</option></select>
-      <button class="icon" id="cmore" title="More">⋯</button></div>
+      <button class="icon" id="cmore" title="More">${ICON.more}</button></div>
     <div class="corr-main ${CORR.nav ? "" : "nonav"}">
       <nav class="corr-nav">
         <a class="${!CORR.folder && !CORR.deleted ? "on" : ""}" data-f="">${FOLDER_ICON}<span>Everything</span><b>${all.length}</b></a>
         ${folders.map((f) => `<a class="${f === CORR.folder && !CORR.deleted ? "on" : ""} ${count(f) ? "" : "empty"}" data-f="${esc(f)}">${FOLDER_ICON}<span>${esc(f)}</span><b>${count(f) || ""}</b></a>`).join("")}
         <a class="${CORR.folder === "__notes" ? "on" : ""}" data-f="__notes">${ICONS.note}<span>Comments and notes</span><b>${m.notes.length || ""}</b></a>
-        <a class="${CORR.deleted ? "on" : ""} muted" data-del>🗑<span>Deleted items</span><b>${m.deleted_documents.length || ""}</b></a>
+        <a class="${CORR.deleted ? "on" : ""} muted" data-del>${ICON.trash}<span>Deleted items</span><b>${m.deleted_documents.length || ""}</b></a>
       </nav>
       <div class="corr-list" id="clist">
         ${items.length ? items.map((d) => `<div class="crow ${d.pinned ? "pinned" : ""} ${d.deletedItem ? "deleted" : ""}" data-id="${d.id}" data-note="${d.isNote ? 1 : ""}" tabindex="0">
           <span class="ic">${ICONS[docKind(d)]}</span>
-          <div class="nm"><div class="t">${d.pinned ? "📌 " : ""}${esc(d.filename)}${d.sensitive ? ` <span class="pill lock">Confidential</span>` : ""}${voicePill(d)}${d.versions ? ` <span class="pill">v${d.versions + 1}</span>` : ""}${d.shared ? ` <span class="pill shared" title="The client can see this on the portal">Shared</span>` : ""}${/\(client portal\)$/.test(d.uploaded_by || "") ? ` <span class="pill fromclient">From the client</span>` : ""}</div>
+          <div class="nm"><div class="t">${d.pinned ? `<span class="pinmark" title="Pinned">${ICON.pin}</span>` : ""}${esc(d.filename)}${d.sensitive ? ` <span class="pill lock">Confidential</span>` : ""}${voicePill(d)}${d.versions ? ` <span class="pill">v${d.versions + 1}</span>` : ""}${d.shared ? ` <span class="pill shared" title="The client can see this on the portal">Shared</span>` : ""}${/\(client portal\)$/.test(d.uploaded_by || "") ? ` <span class="pill fromclient">From the client</span>` : ""}</div>
             <div class="muted small">${esc(d.isNote ? (d.body || "").slice(0, 140) : (d.summary || "").split("\n")[0].slice(0, 140) || d.category || "")}</div></div>
           <div class="when muted small">${ukDate(d.uploaded_at.slice(0, 10))}<br>${esc(d.uploaded_by || "")}</div>
-          <button class="dots" aria-label="Actions">⋯</button></div>`).join("")
+          <button class="dots" aria-label="Actions">${ICON.more}</button></div>`).join("")
           : `<div class="empty-list">${CORR.deleted ? "Nothing has been deleted." : CORR.q || CORR.type ? "Nothing matches." : "Nothing here yet. Drag files onto this box, or use <b>+ New</b>."}</div>`}
         ${CORR.deleted ? "" : `<div class="dropline" id="dz">Drop files here to add them${CORR.folder && CORR.folder !== "__notes" ? ` to <b>${esc(CORR.folder)}</b>` : ""}, or click to choose. WhatsApp exports (.zip), emails, voice notes and photos all work.</div>`}
       </div></div>`;
@@ -2036,8 +2070,8 @@ function renderCorr(box, m) {
     row.onkeydown = (e) => { if (e.key === "Enter") row.onclick(); };
   });
 }
-function openDoc(d) {
-  if (d.sensitive && !confirm("This is a confidential document. Opening it will be recorded in the activity log. Continue?")) return;
+async function openDoc(d) {
+  if (d.sensitive && !await askConfirm("This is a confidential document. Opening it will be recorded in the activity log. Continue?", { ok: "Open" })) return;
   if (/\.(docx?|xlsx?|eml|msg|rtf|odt)$/i.test(d.filename)) location.href = `/api/documents/${d.id}/file?download=1`;
   else window.open(`/api/documents/${d.id}/file`, "_blank", "noopener");
 }
@@ -2077,7 +2111,7 @@ function docMenu(m, d, folders) {
     { label: "Ask the client to sign…", fn: () => askToSign(m, d) },
     "-", "File it",
     { label: d.pinned ? "Unpin" : "Pin to the top", fn: () => patchDoc(d.id, { pinned: d.pinned ? 0 : 1 }) },
-    { label: "Rename", fn: () => { const n = prompt("New name:", d.filename); if (n && n.trim()) patchDoc(d.id, { filename: n.trim() }); } },
+    { label: "Rename", fn: async () => { const n = await askText("New name:", d.filename); if (n && n.trim()) patchDoc(d.id, { filename: n.trim() }); } },
     { label: "Move to a folder…", fn: () => pickFolder(folders, (f) => patchDoc(d.id, { category: f })) },
     { label: "Move to another matter…", fn: () => pickMatter(m.id, (mid, ref) => patchDoc(d.id, { matter_id: mid }, `Moved to ${ref}`)) },
     ...(/\.pdf$/i.test(d.filename) ? [] : [{ label: "Make a PDF copy", fn: async () => { try { await api(`/api/documents/${d.id}/pdf`, { method: "POST" }); toast("PDF made"); route(); } catch (e) { toast(e.message, true); } } }]),
@@ -2131,9 +2165,9 @@ function noteMenu(m, d) {
 }
 function deletedMenu(m, d) {
   return [{ label: "Put it back", fn: async () => { await api(`/api/documents/${d.id}/restore`, { method: "POST" }); toast("Restored"); route(); } },
-    ...(ME.role === "admin" ? [{ label: "Delete for good", danger: true, fn: async () => { if (confirm("Delete this for good? It can't be recovered.")) { await api(`/api/documents/${d.id}/forever`, { method: "DELETE" }); route(); } } }] : [])];
+    ...(ME.role === "admin" ? [{ label: "Delete for good", danger: true, fn: async () => { if (await askConfirm("Delete this for good? It can't be recovered.")) { await api(`/api/documents/${d.id}/forever`, { method: "DELETE" }); route(); } } }] : [])];
 }
-window.delDoc = async (id) => { if (confirm("Delete this document? It goes to Deleted items, where it can be put back.")) { try { await api("/api/documents/" + id, { method: "DELETE" }); toast("Moved to Deleted items"); route(); } catch (e) { toast(e.message, true); } } };
+window.delDoc = async (id) => { if (await askConfirm("Delete this document? It goes to Deleted items, where it can be put back.")) { try { await api("/api/documents/" + id, { method: "DELETE" }); toast("Moved to Deleted items"); route(); } catch (e) { toast(e.message, true); } } };
 async function patchDoc(id, body, msg = "Saved") { try { await api("/api/documents/" + id, { method: "PATCH", body }); toast(msg); route(); } catch (e) { toast(e.message, true); } }
 function pickFolder(folders, cb) {
   const b = openModal("Move to a folder", `<div class="pick">${folders.map((f) => `<div data-f="${esc(f)}">${FOLDER_ICON} ${esc(f)}</div>`).join("")}</div>`);
@@ -2148,7 +2182,7 @@ async function pickMatter(exclude, cb) {
   };
   let t; b.querySelector("#pmq").oninput = () => { clearTimeout(t); t = setTimeout(load, 200); }; load(); b.querySelector("#pmq").focus();
 }
-function newFolder(m) { const f = prompt("Name of the new folder:"); if (f && f.trim()) { TYPES.folders.push(f.trim()); CORR.folder = f.trim(); CORR.deleted = false; renderCorr($("#corr"), m); } }
+async function newFolder(m) { const f = await askText("Name of the new folder:"); if (f && f.trim()) { TYPES.folders.push(f.trim()); CORR.folder = f.trim(); CORR.deleted = false; renderCorr($("#corr"), m); } }
 async function showVersions(d) {
   const vs = await api(`/api/documents/${d.id}/versions`);
   openModal("Earlier versions", `<p class="muted">Each time it's saved from Word, the version before is kept here.</p><div class="pick">${vs.map((v) => `<a href="/api/versions/${v.id}/file">Saved over on ${esc(v.replaced_at.replace("T", " ").slice(0, 16))} by ${esc(v.replaced_by || "")}</a>`).join("")}</div>`);
@@ -2156,7 +2190,7 @@ async function showVersions(d) {
 async function previewDoc(m, d) {
   const kind = docKind(d);
   const url = `/api/documents/${d.id}/file`;
-  if (d.sensitive && !confirm("This is a confidential document. Opening it will be recorded in the activity log. Continue?")) return;
+  if (d.sensitive && !await askConfirm("This is a confidential document. Opening it will be recorded in the activity log. Continue?", { ok: "Open" })) return;
   let inner;
   if (kind === "pdf" || kind === "image") inner = `<iframe class="pv" src="${url}"></iframe>`;
   else if (kind === "audio") inner = `<audio controls style="width:100%" src="${url}"></audio><p class="muted">The transcript is saved as its own document on the matter.</p>`;
@@ -2213,7 +2247,7 @@ function newEmail(m, { to = [], docs = [], subject = "", body = "", ask = [], no
     if (!send) return outlook();
     const v = collect();
     if (!v.to.length) return toast("Who is it to? Tick someone or type an address.", true);
-    if (!confirm(`Send this email to ${v.to.join(", ")}?`)) return;
+    if (!await askConfirm(`Send this email to ${v.to.join(", ")}?`, { ok: "Send" })) return;
     const btn = b.querySelector("#esend"); btn.disabled = true; btn.textContent = "Sending…";
     try { const r = await api(`/api/matters/${m.id}/email/send`, { method: "POST", body: v }); closeModal();
       toast(`Sent from ${r.from}. A copy is filed on this matter${r.asked ? `, and ${r.asked} item${r.asked === 1 ? "" : "s"} added to what the client still has to send` : ""}.`); route(); }
@@ -2297,16 +2331,16 @@ window.delTask = async (id) => { await api("/api/tasks/" + id, { method: "DELETE
 
 function timerLabel(mid) {
   const t = JSON.parse(localStorage.getItem("cbTimer") || "null");
-  if (!t) return "⏱ Start timer";
+  if (!t) return "Start timer";
   const mins = Math.max(1, Math.round((Date.now() - t.start) / 60000));
-  return t.mid === mid ? `⏹ Stop timer (${mins} min)` : `⏱ Timer running on another matter`;
+  return t.mid === mid ? `Stop timer (${mins} min)` : `Timer running on another matter`;
 }
 async function toggleTimer(m) {
   const t = JSON.parse(localStorage.getItem("cbTimer") || "null");
   if (!t) { localStorage.setItem("cbTimer", JSON.stringify({ mid: m.id, start: Date.now() })); toast("Timer started"); return route(); }
   if (t.mid !== m.id) { location.hash = `#/matter/${t.mid}`; return; }
   const mins = Math.max(1, Math.round((Date.now() - t.start) / 60000));
-  const what = prompt(`${mins} minutes. What did you do?`, "");
+  const what = await askText(`${mins} minutes. What did you do?`, "");
   if (what === null) return;
   const r = await api(`/api/matters/${m.id}/time`, { method: "POST", body: { minutes: mins, description: what || "Work on file" } });
   localStorage.removeItem("cbTimer"); toast(`Recorded ${r.minutes} minutes (${r.units} unit${r.units === 1 ? "" : "s"})`); route();
@@ -2328,7 +2362,7 @@ async function tabWork(el, m) {
     <form id="hf" class="row" style="align-items:flex-end"><div style="flex:0 0 220px"><label>Hearing date</label><input type="date" name="hearing_date" required></div><div style="flex:0 0 auto"><button class="secondary" style="white-space:nowrap">Add the bundle deadlines</button></div></form>
     <p class="muted small" style="margin:6px 0 0">${m.area === "family" ? "From the family bundle rules, PD27A." : "Reminders to check the tribunal's directions for the bundle and skeleton argument."} Counted in working days, leaving out weekends and bank holidays.</p></div>
   <div class="card" style="display:flex;gap:16px;align-items:center;flex-wrap:wrap"><div class="grow"><h3 style="margin:0">Forgot to record time?</h3><p class="muted" style="margin:4px 0 0">Vellum can look at everything on the file and suggest the time in 6-minute units.</p></div><button id="tff">Work out time from the file</button></div>
-  <div class="card"><h3>Time recorded</h3><p>Not yet billed: <b>${Math.floor(unbilled.reduce((a, t) => a + t.minutes, 0) / 60)}h ${unbilled.reduce((a, t) => a + t.minutes, 0) % 60}m</b> worth <b>${money(val)}</b>. Use the ⏱ timer at the top, or add time here.</p>${unbilled.some((t) => !t.rate_pence) ? `<p class="warn">Some time has no hourly rate yet. Ask the admin to set the standard rate in Settings; it's applied when you invoice.</p>` : ""}
+  <div class="card"><h3>Time recorded</h3><p>Not yet billed: <b>${Math.floor(unbilled.reduce((a, t) => a + t.minutes, 0) / 60)}h ${unbilled.reduce((a, t) => a + t.minutes, 0) % 60}m</b> worth <b>${money(val)}</b>. Use Start timer at the top of the matter, or add time here.</p>${unbilled.some((t) => !t.rate_pence) ? `<p class="warn">Some time has no hourly rate yet. Ask the admin to set the standard rate in Settings; it's applied when you invoice.</p>` : ""}
     <form id="wf" class="row"><div><label>Minutes</label><input name="minutes" type="number" min="1" required></div><div style="flex:3"><label>What did you do?</label><input name="description" required placeholder="e.g. Call with client re witness statement"></div>
     <div><label>Date</label><input name="entry_date" type="date" value="${today()}"></div><div style="flex:0"><button>Add</button></div></form>
     <table style="margin-top:10px"><tr><th>Date</th><th>Who</th><th>What</th><th class="num">Time</th><th class="num">Value</th><th></th></tr>
@@ -2344,7 +2378,7 @@ async function tabWork(el, m) {
 window.delTime = async (id) => { try { await api("/api/time/" + id, { method: "DELETE" }); route(); } catch (e) { toast(e.message, true); } };
 
 window.toggleSens = async (id, v) => { await api("/api/documents/" + id, { method: "PATCH", body: { sensitive: v } }); route(); };
-window.delDoc = async (id) => { if (confirm("Delete this document permanently?")) { try { await api("/api/documents/" + id, { method: "DELETE" }); route(); } catch (e) { toast(e.message, true); } } };
+window.delDoc = async (id) => { if (await askConfirm("Delete this document permanently?")) { try { await api("/api/documents/" + id, { method: "DELETE" }); route(); } catch (e) { toast(e.message, true); } } };
 window.quickAI = (mid, did, task) => { sessionStorage.setItem("aiPreset", JSON.stringify({ did, task })); location.hash = `#/matter/${mid}/ai`; };
 
 // Client funds · Office & bills · Time & fees · Financial summary
@@ -2368,7 +2402,7 @@ function txRows(list, showBank) {
     return `<tr><td>${ukDate(t.tx_date)}</td>${showBank ? `<td>${esc(t.bank_name || "")}</td>` : ""}<td class="muted">${esc(t.reference || "")}</td>
       <td>${esc(t.description || "")}${t.payee ? ` <span class="muted">· ${esc(t.payee)}</span>` : ""}${t.method ? ` <span class="pill">${esc(t.method)}</span>` : ""}${rev ? ` <span class="pill">Correction</span>` : ""}</td>
       <td class="num wd">${t.amount_pence < 0 ? money(-t.amount_pence) : ""}</td><td class="num dep">${t.amount_pence > 0 ? money(t.amount_pence) : ""}</td><td class="num"><b>${money(bal)}</b></td>
-      <td class="right">${rev ? "" : `<button class="link" data-call="reverseTx" data-a1="${t.id}">correct</button>`}</td></tr>`;
+      <td class="right">${rev ? "" : `<button class="link" data-call="reverseTx" data-a1="${t.id}">Correct</button>`}</td></tr>`;
   }).join("");
 }
 function ledgerTable(list, showBank, empty) {
@@ -2381,11 +2415,11 @@ function tabAccounts(el, m) {
   const unbilled = m.time.filter((t) => !t.invoice_id);
   const reqTotal = (m.funds_requests || []).reduce((a, r) => a + r.amount_pence, 0);
   const SUBS = [["client", "Client funds"], ["office", "Office & bills"], ["time", "Time & fees"], ["summary", "Financial summary"]];
-  const stats = `<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(170px,1fr))">
-    <div class="card statcard"><span class="muted">Client money held</span><span class="stat">${money(m.client_money)}</span></div>
-    <div class="card statcard"><span class="muted">Billed</span><span class="stat">${money(m.billed)}</span></div>
-    <div class="card statcard"><span class="muted">Outstanding</span><span class="stat ${m.owed > 0 ? "owed" : "paid"}">${money(m.owed)}</span></div>
-    <div class="card statcard"><span class="muted">Unbilled time</span><span class="stat">${money(m.wip || 0)}</span></div></div>`;
+  const stats = `<div class="mstrip mstrip-acc">
+    <div><span>Client money held</span><b>${money(m.client_money)}</b></div>
+    <div><span>Billed</span><b>${money(m.billed)}</b></div>
+    <div><span>Outstanding</span><b class="${m.owed > 0 ? "owed" : ""}">${money(m.owed)}</b></div>
+    <div><span>Unbilled time</span><b>${money(m.wip || 0)}</b></div></div>`;
   const banksFor = (kind) => m.banks.filter((b) => b.kind === kind);
   const bankSel = (kind) => banksFor(kind).length > 1 ? `<div><label>Bank account</label><select name="bank_id">${banksFor(kind).map((b) => `<option value="${b.id}">${esc(b.name)}</option>`).join("")}</select></div>` : "";
   const methodSel = `<div><label>How</label><select name="method">${(TYPES?.methods || ["Bank transfer", "Cash", "Card", "Cheque", "Other"]).map((x) => `<option>${esc(x)}</option>`).join("")}</select></div>`;
@@ -2395,7 +2429,7 @@ function tabAccounts(el, m) {
       ${k === "client_to_client" ? "" : methodSel}${bankSel(kind)}
       <div><label>Txn no. / reference</label><input name="reference" placeholder="e.g. bank ref, receipt no."></div></div>
       ${["transfer", "office_receipt"].includes(k) ? `<div class="row"><div><label>Which bill?</label><select name="invoice_id" required><option value="">Choose the bill…</option>${unpaidBills.map((i) => `<option value="${i.id}" ${k === "transfer" && !i.sent_at ? "disabled" : ""}>Bill ${esc(i.number)}: ${money(i.unpaid)} unpaid${k === "transfer" && !i.sent_at ? " (not sent to the client yet)" : ""}</option>`).join("")}</select>
-        ${!unpaidBills.length ? `<p class="small muted">No unpaid bills. Money for work not yet billed is client money: record it in Client funds.</p>` : k === "transfer" && unpaidBills.some((i) => !i.sent_at) ? `<p class="small muted">Client money can pay a bill only once the bill has been given to the client. Mark a bill as sent from its ⋯ menu.</p>` : ""}</div></div>` : ""}
+        ${!unpaidBills.length ? `<p class="small muted">No unpaid bills. Money for work not yet billed is client money: record it in Client funds.</p>` : k === "transfer" && unpaidBills.some((i) => !i.sent_at) ? `<p class="small muted">Client money can pay a bill only once the bill has been given to the client. Mark a bill as sent from its ⋮ menu.</p>` : ""}</div></div>` : ""}
       ${k === "client_to_client" ? `<div class="row"><div><label>Move to which matter?</label><select name="to_matter_id" id="tomatter" required><option value="">Loading…</option></select></div></div>` : ""}
       <div class="row">${["client_receipt", "office_receipt"].includes(k) ? `<div><label>Received from</label><input name="payee" placeholder="e.g. the client, a relative"></div>` : ["client_payment", "office_payment"].includes(k) ? `<div><label>Paid to</label><input name="payee" placeholder="e.g. Counsel, HMCTS"></div>` : ""}
       <div style="flex:2"><label>Description</label><input name="description" ${k === "client_to_client" ? "required" : ""} placeholder="${k === "client_to_client" ? "Why is this money moving? (kept on record)" : "e.g. Money on account"}"></div>
@@ -2406,7 +2440,7 @@ function tabAccounts(el, m) {
     body = `${payRequests(m.payment_requests || [], false)}${m.banks_ready ? actionCard(CLIENT_ACTIONS, "client") : `<div class="warn">The firm's bank accounts aren't set up yet, so money can't be recorded. The admin adds them on the <a href="#/accounts">Accounts</a> page.</div>`}
       <h2>Client ledger</h2><div class="card flush">${ledgerTable(clientTx, m.banks.filter((b) => b.kind === "client").length > 1, "No client money yet.")}</div>
       ${(m.funds_requests || []).length ? `<h2>Requests for funds</h2><div class="card flush"><table><tr><th>Date</th><th>Request</th><th>For</th><th class="num">Amount</th></tr>${m.funds_requests.map((r) => `<tr><td>${ukDate(r.created_at.slice(0, 10))}</td><td><a href="#/doc/${r.document_id}">Letter</a></td><td>${esc(r.reason || "")}${r.due_date ? ` <span class="muted">by ${ukDate(r.due_date)}</span>` : ""}</td><td class="num">${money(r.amount_pence)}</td></tr>`).join("")}</table></div>` : ""}
-      <p class="muted">Nothing is ever deleted. "correct" reverses a mistake, and both entries stay on record (SRA Accounts Rules).</p>`;
+      <p class="muted">Entries are never deleted. To fix a mistake, use Correct on the entry: it adds a reversing entry, and both stay on record as the SRA Accounts Rules require.</p>`;
   } else if (MONEY_SUB === "office") {
     body = `${m.banks_ready ? actionCard(OFFICE_ACTIONS, "office") : ""}
       <div class="card"><h3>Draft a bill</h3><form id="if">
@@ -2489,14 +2523,14 @@ function billsTable(m) {
         <td>${i.status === "draft" ? `<span class="muted">by ${esc(i.created_by || "")}</span>` : ukDate(i.issue_date)}</td><td><span class="pill ${cls}">${st}</span>${i.sent_at && !credit && i.status === "issued" ? `<div class="muted small">sent ${ukDate(i.sent_at.slice(0, 10))}</div>` : ""}</td>
         <td class="num">${money(i.net_pence)}</td><td class="num">${money(i.vat_pence)}</td><td class="num">${money(i.disb_pence)}</td><td class="num"><b>${money(tot)}</b></td>
         <td class="num ${i.unpaid > 0 ? "owed" : ""}">${credit || i.status === "draft" ? "" : i.unpaid > 0 ? money(i.unpaid) : "Paid"}</td>
-        <td class="right"><button class="dots" data-bill="${i.id}" aria-label="More">⋯</button></td></tr>`; }).join("")}</table>
+        <td class="right"><button class="dots" data-bill="${i.id}" aria-label="More">${ICON.more}</button></td></tr>`; }).join("")}</table>
     ${(m.writeoffs || []).length ? `<p class="muted small" style="padding:8px 20px">Written off: ${m.writeoffs.map((w) => `${money(w.amount_pence)} on ${ukDate(w.on_date)} by ${esc(w.written_off_by)} (${esc(w.reason)})`).join("; ")}</p>` : ""}`;
 }
 function billMenu(m, i, x, y) {
   const items = [];
   if (i.status === "draft") {
     items.push({ label: "Check and issue…", fn: () => billEditor(m, i.id) }, { label: "Preview", fn: () => window.open(`/api/invoices/${i.id}/preview`, "_blank") },
-      "-", { label: "Discard the draft", danger: true, fn: async () => { if (!confirm("Discard this draft? Its time goes back to unbilled.")) return; try { await api(`/api/invoices/${i.id}`, { method: "DELETE" }); toast("Draft discarded"); route(); } catch (e) { toast(e.message, true); } } });
+      "-", { label: "Discard the draft", danger: true, fn: async () => { if (!await askConfirm("Discard this draft? Its time goes back to unbilled.")) return; try { await api(`/api/invoices/${i.id}`, { method: "DELETE" }); toast("Draft discarded"); route(); } catch (e) { toast(e.message, true); } } });
   } else {
     if (i.document_id) items.push({ label: "Open", fn: () => (location.hash = `#/doc/${i.document_id}`) });
     if (i.kind !== "credit") {
@@ -2586,7 +2620,7 @@ function writeOff(i) {
   b.querySelector("#wof").onsubmit = async (e) => { e.preventDefault(); try { await api(`/api/invoices/${i.id}/write-off`, { method: "POST", body: { amount: +e.target.amount.value, reason: e.target.reason.value } }); closeModal(); toast("Written off"); route(); } catch (err) { toast(err.message, true); } };
 }
 window.reverseTx = async (id) => {
-  const why = prompt("Why does this entry need correcting? (This is kept on record.)");
+  const why = await askText("Why does this entry need correcting? (This is kept on record.)");
   if (!why) return;
   try { await api(`/api/transactions/${id}/reverse`, { method: "POST", body: { reason: why } }); toast("Corrected"); route(); } catch (e) { toast(e.message, true); }
 };
@@ -2620,7 +2654,7 @@ async function xeroCard(box) {
       ${x.problems.length ? `<table style="margin-top:8px"><tr><th>Entry</th><th>What happened</th><th></th></tr>${x.problems.map((p) => `<tr><td>${p.kind === "invoice" ? "Bill" : "Entry"} ${p.local_id}</td><td class="${p.status === "failed" ? "owed" : ""}">${esc(p.error || "")}</td><td>${p.status === "failed" ? `<button class="link" data-call="xeroRetry" data-a1="${esc(p.kind)}" data-a2="${p.local_id}">Try again</button>` : ""}</td></tr>`).join("")}</table>` : ""}` : ""}`;
   if ($("#xapp", box)) $("#xapp", box).onsubmit = async (e) => { e.preventDefault(); try { await api("/api/xero/app", { method: "POST", body: Object.fromEntries(new FormData(e.target)) }); xeroCard(box); } catch (err) { toast(err.message, true); } };
   if ($("#xconn", box)) $("#xconn", box).onclick = async () => { const r = await api("/api/xero/connect"); location.href = r.url; };
-  if ($("#xdisc", box)) $("#xdisc", box).onclick = async () => { if (confirm("Stop sending entries to Xero?")) { await api("/api/xero/disconnect", { method: "POST" }); xeroCard(box); } };
+  if ($("#xdisc", box)) $("#xdisc", box).onclick = async () => { if (await askConfirm("Stop sending entries to Xero?")) { await api("/api/xero/disconnect", { method: "POST" }); xeroCard(box); } };
   if ($("#xmap", box)) $("#xmap", box).onsubmit = async (e) => { e.preventDefault(); await api("/api/xero/mapping", { method: "POST", body: Object.fromEntries(new FormData(e.target)) }); toast("Saved"); xeroCard(box); };
   if ($("#xsync", box)) $("#xsync", box).onclick = async () => { try { const r = await api("/api/xero/sync", { method: "POST" }); toast(`Sent ${r.sent}${r.failed ? `, ${r.failed} need attention` : ""}`); xeroCard(box); } catch (e) { toast(e.message, true); } };
 }
@@ -2700,7 +2734,7 @@ async function statementLines(bid, show = "open") {
   const line = (id) => r.lines.find((l) => l.id === id);
   b.querySelectorAll("[data-ok]").forEach((x) => (x.onclick = async () => { const l = line(+x.dataset.ok), sg = l.suggestion;
     try { await api(`/api/bank-lines/${l.id}/record`, { method: "POST", body: { kind: sg.kind, matter_id: sg.matter_id, invoice_id: sg.invoice_id || null, description: l.description } }); toast("Recorded"); reload(); } catch (e) { toast(e.message, true); } }));
-  b.querySelectorAll("[data-ign]").forEach((x) => (x.onclick = async () => { const why = prompt("Why can this line be left out? (kept on record)"); if (!why) return;
+  b.querySelectorAll("[data-ign]").forEach((x) => (x.onclick = async () => { const why = await askText("Why can this line be left out? (kept on record)"); if (!why) return;
     try { await api(`/api/bank-lines/${x.dataset.ign}/ignore`, { method: "POST", body: { note: why } }); reload(); } catch (e) { toast(e.message, true); } }));
   b.querySelectorAll("[data-rec]").forEach((x) => (x.onclick = async () => {
     const l = line(+x.dataset.rec), into = l.amount_pence > 0;
@@ -2914,7 +2948,7 @@ async function ourAgents(after) {
   body.querySelectorAll("[data-edit]").forEach((b) => (b.onclick = () => { const d = defs.find((x) => x.id === +b.dataset.edit); editing = d.id;
     f.name.value = d.name; f.description.value = d.description || ""; f.instructions.value = d.instructions; f.area.value = d.area || ""; f.careful.checked = !!d.careful; if (f.shared) f.shared.checked = !!d.shared;
     body.querySelector("#adfh").textContent = "Change " + d.name; f.name.focus(); }));
-  body.querySelectorAll("[data-del]").forEach((b) => (b.onclick = async () => { if (!confirm("Remove this agent? Jobs it already did stay on their matters.")) return; await api("/api/agent-defs/" + b.dataset.del, { method: "DELETE" }); closeModal(); after(); }));
+  body.querySelectorAll("[data-del]").forEach((b) => (b.onclick = async () => { if (!await askConfirm("Remove this agent? Jobs it already did stay on their matters.")) return; await api("/api/agent-defs/" + b.dataset.del, { method: "DELETE" }); closeModal(); after(); }));
   f.onsubmit = async (e) => { e.preventDefault();
     const v = { name: f.name.value, description: f.description.value, instructions: f.instructions.value, area: f.area.value, careful: f.careful.checked, shared: !!(f.shared && f.shared.checked) };
     try { await api("/api/agent-defs" + (editing ? "/" + editing : ""), { method: editing ? "PATCH" : "POST", body: v }); toast("Saved"); closeModal(); after(); } catch (err) { toast(err.message, true); } };
@@ -2969,7 +3003,7 @@ async function viewReview(id) {
   <p class="muted small">Click an answer to see the words it came from, tick it as checked, or flag it. <span class="rv-nf">!</span> means the quoted words weren't found in the document, so check that answer first.</p></div>`;
   const cells = Object.fromEntries(t.rows.flatMap((r) => r.cells.filter(Boolean).map((x, i) => [x.id, { ...x, row: r }])));
   app.querySelectorAll("[data-cell]").forEach((td) => (td.onclick = () => openCell(t, cells[+td.dataset.cell], () => viewReview(id))));
-  app.querySelectorAll("[data-rmcol]").forEach((b) => (b.onclick = async () => { if (!confirm("Remove this question and its answers?")) return; await api(`/api/reviews/${id}/columns/${b.dataset.rmcol}`, { method: "DELETE" }); viewReview(id); }));
+  app.querySelectorAll("[data-rmcol]").forEach((b) => (b.onclick = async () => { if (!await askConfirm("Remove this question and its answers?")) return; await api(`/api/reviews/${id}/columns/${b.dataset.rmcol}`, { method: "DELETE" }); viewReview(id); }));
   $("#addcol").onsubmit = async (e) => { e.preventDefault(); const q = e.target.q.value.trim(); if (!q) return; try { await api(`/api/reviews/${id}/columns`, { method: "POST", body: { question: q } }); toast("Added. Vellum is answering it for every document."); viewReview(id); } catch (err) { toast(err.message, true); } };
   if ($("#rvfill")) $("#rvfill").onclick = async () => { await api(`/api/reviews/${id}/fill`, { method: "POST" }); viewReview(id); };
   $("#rvask").onclick = () => { $("#rvanswer").innerHTML = `<div class="card"><div class="briefrow"><input id="rvq" placeholder="e.g. Which months are missing? Do the names match on every document?"><button id="rvqgo">Ask</button></div><div id="rvqout"></div></div>`; $("#rvq").focus();
@@ -2984,7 +3018,7 @@ async function viewReview(id) {
     { label: "Save to the file as a spreadsheet", fn: async () => { try { const r = await api(`/api/reviews/${id}/save`, { method: "POST" }); toast(`Saved ${r.filename} in Drafts`); } catch (err) { toast(err.message, true); } } },
     { label: "Download as CSV", fn: () => (location.href = `/api/reviews/${id}/export.csv`) },
     "-",
-    { label: "Delete this table", fn: async () => { if (!confirm("Delete this review table? The documents stay on the matter.")) return; try { await api("/api/reviews/" + id, { method: "DELETE" }); location.hash = `#/matter/${t.matter_id}/ai`; } catch (err) { toast(err.message, true); } } }]); };
+    { label: "Delete this table", fn: async () => { if (!await askConfirm("Delete this review table? The documents stay on the matter.")) return; try { await api("/api/reviews/" + id, { method: "DELETE" }); location.hash = `#/matter/${t.matter_id}/ai`; } catch (err) { toast(err.message, true); } } }]); };
   if (t.status === "working") REVIEW_POLL = setTimeout(() => here() && viewReview(id), 3000);
 }
 
@@ -3163,7 +3197,7 @@ async function voiceSearch(q) {
 
 async function viewDoc(id) {
   const d = await api("/api/documents/" + id);
-  if (d.sensitive && !confirm("This is a confidential document. Opening it will be recorded in the activity log. Continue?")) return history.back();
+  if (d.sensitive && !await askConfirm("This is a confidential document. Opening it will be recorded in the activity log. Continue?", { ok: "Open" })) return history.back();
   const viewable = /pdf|image|text\/plain/.test(d.mime || "") || /\.(pdf|png|jpe?g|txt)$/i.test(d.filename);
   app.innerHTML = `<div class="muted"><a href="#/matter/${d.matter_id}/documents">${esc(d.client)} · ${esc(d.matter_title)}</a> › Document</div>
   <div class="row" style="align-items:center"><h1 style="flex:3">${esc(d.filename)} ${d.sensitive ? `<span class="pill lock">Confidential</span>` : ""}</h1>
@@ -3365,16 +3399,16 @@ async function viewStaff(sec) {
     const act = (a) => () => staffAction({ value: a }, id, name);
     showMenu(r.right - 220, r.bottom + 4, [{ label: "Change hourly rate", fn: act("rate") }, { label: "Change job title", fn: act("title") }, { label: "Change experience (price page)", fn: act("exp") }, { label: "Set a new password", fn: act("pw") }, { label: "New phone (redo the code)", fn: act("2fa") }, "-", { label: "Remove", danger: true, fn: act("rm") }]); }));
 }
-window.delTpl = async (id) => { if (confirm("Remove this template?")) { await api("/api/templates/" + id, { method: "DELETE" }); viewStaff(); } };
+window.delTpl = async (id) => { if (await askConfirm("Remove this template?")) { await api("/api/templates/" + id, { method: "DELETE" }); viewStaff(); } };
 window.staffAction = async (sel, id, name) => {
   const a = sel.value; sel.value = "";
   try {
-    if (a === "rate") { const r = prompt(`${name}'s hourly rate in £, before VAT (leave empty to use the firm's standard rate):`); if (r !== null) await api(`/api/staff/${id}/reset`, { method: "POST", body: { hourly_rate: r.trim() ? +r.replace(/[£,]/g, "") : null } }); }
-    if (a === "title") { const t = prompt(`${name}'s job title:`); if (t !== null) await api(`/api/staff/${id}/reset`, { method: "POST", body: { job_title: t } }); }
-    if (a === "exp") { const t = prompt(`${name}'s experience, as it should appear on the website price page (e.g. "Solicitor, qualified 2009. 15 years' immigration experience."):`); if (t !== null) await api(`/api/staff/${id}/reset`, { method: "POST", body: { experience: t } }); }
-    if (a === "pw") { const pw = prompt(`New password for ${name} (10+ characters):`); if (pw) await api(`/api/staff/${id}/reset`, { method: "POST", body: { password: pw } }); }
-    if (a === "2fa" && confirm(`${name} will set up the phone code again next time they sign in. Continue?`)) await api(`/api/staff/${id}/reset`, { method: "POST", body: { reset_2fa: true } });
-    if (a === "rm" && confirm(`Remove ${name}? They won't be able to sign in.`)) await api(`/api/staff/${id}`, { method: "DELETE" });
+    if (a === "rate") { const r = await askText(`${name}'s hourly rate in £, before VAT (leave empty to use the firm's standard rate):`); if (r !== null) await api(`/api/staff/${id}/reset`, { method: "POST", body: { hourly_rate: r.trim() ? +r.replace(/[£,]/g, "") : null } }); }
+    if (a === "title") { const t = await askText(`${name}'s job title:`); if (t !== null) await api(`/api/staff/${id}/reset`, { method: "POST", body: { job_title: t } }); }
+    if (a === "exp") { const t = await askText(`${name}'s experience, as it should appear on the website price page (e.g. "Solicitor, qualified 2009. 15 years' immigration experience."):`); if (t !== null) await api(`/api/staff/${id}/reset`, { method: "POST", body: { experience: t } }); }
+    if (a === "pw") { const pw = await askText(`New password for ${name} (10+ characters):`, "", { type: "password", ok: "Set password" }); if (pw) await api(`/api/staff/${id}/reset`, { method: "POST", body: { password: pw } }); }
+    if (a === "2fa" && await askConfirm(`${name} will set up the phone code again next time they sign in. Continue?`, { ok: "Reset" })) await api(`/api/staff/${id}/reset`, { method: "POST", body: { reset_2fa: true } });
+    if (a === "rm" && await askConfirm(`Remove ${name}? They won't be able to sign in.`)) await api(`/api/staff/${id}`, { method: "DELETE" });
     if (a) { toast("Done"); viewStaff(); }
   } catch (e) { toast(e.message, true); }
 };
@@ -3463,7 +3497,7 @@ function portalSection(m) {
   const fresh = PORTAL_PIN[m.id] && Date.now() - PORTAL_PIN[m.id].at < 30 * 60e3 ? PORTAL_PIN[m.id] : null;
   const st = { waiting: ["", "Waiting"], signed: ["good", "Signed"], declined: ["bad", "Didn't sign"], cancelled: ["", "Cancelled"] };
   const sigs = (p.signatures || []).filter((s) => s.status !== "cancelled" || Date.now() - new Date(s.requested_at.replace(" ", "T") + "Z") < 7 * 864e5);
-  return `<section class="dsec portal-sec"><header><h4>Client portal</h4>${l ? `<button class="dots" id="portalmenu" aria-label="More">⋯</button>` : ""}</header>
+  return `<section class="dsec portal-sec"><header><h4>Client portal</h4>${l ? `<button class="dots" id="portalmenu" aria-label="More">${ICON.more}</button>` : ""}</header>
     ${fresh ? `<div class="pinbox"><div class="small"><b>Give ${esc(firstName(m))} this PIN by phone or text.</b> Never in the same email as the link.</div>
       <div class="pinrow"><span class="pinnum">${esc(fresh.pin.slice(0, 3))} ${esc(fresh.pin.slice(3))}</span><button class="secondary small" data-copy="${esc(fresh.pin)}">Copy PIN</button>
       ${fresh.url ? `<button class="secondary small" data-copy="${esc(fresh.url)}">Copy link</button>` : ""}</div>
@@ -3476,8 +3510,8 @@ function portalSection(m) {
         ${p.shared.length ? `<div class="kv"><span>Shared</span><div>${p.shared.length} document${p.shared.length === 1 ? "" : "s"}<div class="muted small">${esc(p.shared.slice(0, 3).map((x) => x.filename).join(", "))}${p.shared.length > 3 ? "…" : ""}</div></div></div>` : ""}`}
     ${sigs.length ? `<div class="role">Signing</div>${sigs.map((s) => `<div class="cardrow sigrow"><div class="grow"><div>${esc(s.title)}</div>
         <div class="muted small"><span class="pill ${st[s.status][0]}">${st[s.status][1]}</span>${s.name_check ? ` <span class="pill bad" title="${esc(s.name_check)}">Check the name</span>` : ""} ${s.status === "signed" ? ukDate((s.signed_at || "").slice(0, 10)) : "sent " + ukDate(s.requested_at.slice(0, 10))}</div></div>
-        <button class="dots" data-sig="${s.id}" aria-label="More">⋯</button></div>`).join("")}` : ""}
-    ${l ? `<p class="muted small" style="margin:8px 0 0">Share or send a document to sign from its ⋯ menu.</p>` : ""}
+        <button class="dots" data-sig="${s.id}" aria-label="More">${ICON.more}</button></div>`).join("")}` : ""}
+    ${l ? `<p class="muted small" style="margin:8px 0 0">Share or send a document to sign from its ⋮ menu.</p>` : ""}
   </section>`;
 }
 
@@ -3492,10 +3526,10 @@ function wirePortal(el, m) {
   if (pm) pm.onclick = (e) => showMenu(e.clientX, e.clientY, [
     { label: "Give a new PIN (same link)", fn: async () => {
       try { const r = await api(`/api/matters/${m.id}/portal/pin`, { method: "POST" }); PORTAL_PIN[m.id] = { pin: r.pin, at: Date.now(), scroll: true }; toast("New PIN made. The old one no longer works."); route(); } catch (err) { toast(err.message, true); } } },
-    { label: "New link and PIN…", fn: () => { if (confirm(`Make a new link? The link ${firstName(m)} has now will stop working.`)) portalSetUp(m); } },
+    { label: "New link and PIN…", fn: async () => { if (await askConfirm(`Make a new link? The link ${firstName(m)} has now will stop working.`, { ok: "Make a new link" })) portalSetUp(m); } },
     { label: "Check a signed copy…", fn: () => checkSignedCopy() },
     "-", { label: "Turn off the portal", danger: true, fn: async () => {
-      if (!confirm(`Turn off the portal? ${firstName(m)}'s link stops working straight away. Documents and signatures stay on the file.`)) return;
+      if (!await askConfirm(`Turn off the portal? ${firstName(m)}'s link stops working straight away. Documents and signatures stay on the file.`)) return;
       await api(`/api/matters/${m.id}/portal`, { method: "DELETE" }); delete PORTAL_PIN[m.id]; toast("Portal turned off"); route(); } }]);
   el.querySelectorAll("[data-sig]").forEach((b) => (b.onclick = (e) => {
     const s = m.portal.signatures.find((x) => x.id === +b.dataset.sig);
@@ -3503,7 +3537,7 @@ function wirePortal(el, m) {
       { label: "Signing record", fn: () => signingRecord(s.id) },
       ...(s.signed_document_id ? [{ label: "Open the signed copy", fn: () => openDoc({ id: s.signed_document_id, filename: s.title + ".pdf" }) }] : []),
       ...(s.status === "waiting" ? ["-", { label: "Cancel signing", danger: true, fn: async () => {
-        if (!confirm("Cancel this? The client won't be able to sign it.")) return;
+        if (!await askConfirm("Cancel this? The client won't be able to sign it.", { ok: "Cancel signing", no: "Keep it" })) return;
         try { await api(`/api/signatures/${s.id}`, { method: "DELETE" }); route(); } catch (err) { toast(err.message, true); } } }] : [])]);
   }));
 }
@@ -3613,7 +3647,7 @@ function needsSection(m) {
   return `<section class="dsec"><header><h4>Still needed from the client</h4><button class="link" id="addneed">+ Add</button></header>
     ${open.length ? open.map((n) => `<div class="need" data-need="${n.id}"><button class="ncheck" title="Mark as received" aria-label="Received"></button>
         <div class="grow"><div>${esc(n.item)}</div><div class="muted small">Asked ${ukDate(n.requested_at)}${n.chase_count ? ` · chased ${timesWord(n.chase_count)}` : ""}</div></div>
-        <button class="dots" data-needmenu="${n.id}" aria-label="More">⋯</button></div>`).join("")
+        <button class="dots" data-needmenu="${n.id}" aria-label="More">${ICON.more}</button></div>`).join("")
       : `<p class="muted small" style="margin:2px 0 6px">${got.length ? "Everything asked for has arrived." : "Nothing asked for yet."}</p>`}
     ${!p.needs.length ? `<button class="link" id="usualneeds">Add the usual list${m.matter_type ? ` for ${esc(m.matter_type.toLowerCase())}` : ""}</button>` : ""}
     ${open.length ? `<div class="need-foot"><button class="secondary" id="chase">Chase the client (${open.length})</button><span class="muted small">${last ? "Last asked " + daysAgo(Math.round((Date.now() - new Date(last.slice(0, 10) + "T00:00")) / 864e5)) : ""}</span></div>` : ""}
@@ -3658,7 +3692,7 @@ function wireNeeds(el, m) {
   }));
   el.querySelectorAll("[data-needmenu]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); const id = b.dataset.needmenu;
     showMenu(e.clientX, e.clientY, [{ label: "Mark as received", fn: async () => { await api(`/api/needs/${id}`, { method: "PATCH", body: { received: true } }); route(); } },
-      { label: "Change the wording", fn: async () => { const cur = (m.progress.needs.find((n) => n.id === +id) || {}).item; const t = prompt("What do you need?", cur); if (t && t.trim()) { await api(`/api/needs/${id}`, { method: "PATCH", body: { item: t } }); route(); } } },
+      { label: "Change the wording", fn: async () => { const cur = (m.progress.needs.find((n) => n.id === +id) || {}).item; const t = await askText("What do you need?", cur); if (t && t.trim()) { await api(`/api/needs/${id}`, { method: "PATCH", body: { item: t } }); route(); } } },
       "-", { label: "Don't need this", danger: true, fn: async () => { await api(`/api/needs/${id}`, { method: "DELETE" }); route(); } }]); }));
   const ch = el.querySelector("#chase"); if (ch) ch.onclick = () => chaseClient(m);
 }
@@ -3684,7 +3718,8 @@ async function viewEnquiries(tab) {
 async function enqList(el) {
   const d = await api("/api/enquiries?status=" + encodeURIComponent(ENQ.status));
   const c = d.counts, open = (c.New || 0) + (c.Quoted || 0);
-  const chips = [["open", `Open (${open})`], ["New", `New (${c.New || 0})`], ["Quoted", `Quoted (${c.Quoted || 0})`], ["Instructed", `Instructed (${c.Instructed || 0})`], ["Lost", `Lost (${c.Lost || 0})`], ["all", "All"]];
+  const n0 = (label, n) => n ? `${label} (${n})` : label;    // no "(0)" on empty lists
+  const chips = [["open", n0("Open", open)], ["New", n0("New", c.New)], ["Quoted", n0("Quoted", c.Quoted)], ["Instructed", n0("Instructed", c.Instructed)], ["Lost", n0("Lost", c.Lost)], ["all", "All"]];
   const t0 = today();
   el.innerHTML = `<div class="ml-bar">${chips.map(([k, l]) => `<button class="fchip ${ENQ.status === k ? "on" : ""}" data-s="${k}">${l}</button>`).join("")}
       ${d.due ? `<span class="owed small" style="margin-left:auto">${d.due} to follow up today</span>` : ""}</div>
@@ -3694,7 +3729,7 @@ async function enqList(el) {
         <td class="muted">${ukDate(e.created_at.slice(0, 10))}</td>
         <td class="${["New", "Quoted"].includes(e.status) && e.follow_up && e.follow_up <= t0 ? "owed" : "muted"}">${["New", "Quoted"].includes(e.status) && e.follow_up ? remDue(e.follow_up) : ""}</td>
         <td class="right">${e.quote_total_pence ? money(e.quote_total_pence) : ""}</td><td><span class="pill ${ENQ_STATUS_PILL[e.status] || ""}">${esc(e.status)}</span>${e.lost_reason ? `<div class="muted small">${esc(e.lost_reason)}</div>` : ""}</td></tr>`).join("")}</tbody></table>`
-      : `<div class="empty-state"><h3>No enquiries here</h3><p class="muted">When someone calls or emails, press <b>New enquiry</b>. It takes 20 seconds, and nobody gets forgotten.</p></div>`}`;
+      : `<div class="empty-state"><h3>No enquiries here</h3><p class="muted">When someone calls or emails, press <b>New enquiry</b> and note who they are and what they need. Vellum checks for conflicts and reminds you to follow up.</p></div>`}`;
   el.querySelectorAll("[data-s]").forEach((b) => (b.onclick = () => { ENQ.status = b.dataset.s; enqList(el); }));
   el.querySelectorAll("tr[data-id]").forEach((r) => (r.onclick = () => openEnquiry(+r.dataset.id, d)));
 }
@@ -3752,7 +3787,7 @@ async function openEnquiry(id, d) {
     box.innerHTML = `<span class="muted small">Why not?</span>${d.lost_reasons.map((r) => `<button class="fchip" data-r="${esc(r)}">${esc(r)}</button>`).join("")}<button class="fchip" data-r="__nfu">Not for us</button>`;
     box.querySelectorAll("[data-r]").forEach((x) => (x.onclick = async () => { await save(x.dataset.r === "__nfu" ? { status: "Not for us" } : { status: "Lost", lost_reason: x.dataset.r }); closeModal(); toast("Saved"); route(); })); });
   on("#eqreopen", async () => { await save({ status: e.quote_stored ? "Quoted" : "New", lost_reason: "" }); closeModal(); route(); });
-  on("#eqdel", async () => { if (!confirm("Delete this enquiry for good?")) return; await api("/api/enquiries/" + id, { method: "DELETE" }); closeModal(); route(); });
+  on("#eqdel", async () => { if (!await askConfirm("Delete this enquiry for good?")) return; await api("/api/enquiries/" + id, { method: "DELETE" }); closeModal(); route(); });
 }
 
 async function makeQuote(e) {
@@ -3829,7 +3864,7 @@ function editPrice(p, areas) {
   const f = b.querySelector("#pf2");
   f.onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(f)); v.publish = f.publish.checked ? 1 : 0;
     try { await api(p.id ? "/api/prices/" + p.id : "/api/prices", { method: p.id ? "PATCH" : "POST", body: v }); closeModal(); toast("Saved"); route(); } catch (err) { toast(err.message, true); } };
-  if (b.querySelector("#pdel")) b.querySelector("#pdel").onclick = async () => { if (!confirm("Remove this service from the price list?")) return; await api("/api/prices/" + p.id, { method: "DELETE" }); closeModal(); route(); };
+  if (b.querySelector("#pdel")) b.querySelector("#pdel").onclick = async () => { if (!await askConfirm("Remove this service from the price list?")) return; await api("/api/prices/" + p.id, { method: "DELETE" }); closeModal(); route(); };
 }
 
 async function enqNumbers(el) {
@@ -3904,8 +3939,8 @@ function payRequests(rows, showMatter) {
 }
 window.decidePay = async (id, ok) => {
   const approve = ok === "1"; let reason = "";
-  if (!approve) { reason = prompt("Why is it rejected? (kept on record)", ""); if (reason === null) return; }
-  else if (!confirm("Approve this payment? It is recorded in the client ledger straight away.")) return;
+  if (!approve) { reason = await askText("Why is it rejected? (kept on record)", "", { ok: "Reject" }); if (reason === null) return; }
+  else if (!await askConfirm("Approve this payment? It is recorded in the client ledger straight away.")) return;
   try { await api(`/api/payment-requests/${id}`, { method: "POST", body: { approve, reason } }); toast(approve ? "Approved and recorded" : "Rejected"); route(); } catch (e) { toast(e.message, true); }
 };
 
@@ -4027,6 +4062,10 @@ async function todoListSettings(box, pick) {
 
 // ---------- Ask Vellum: ask a question or say a job; every change waits for an OK ----------
 const ICON = {
+  more: `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="12" cy="19" r="1.7"/></svg>`,
+  trash: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>`,
+  pin: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4h6l-1 6 3 3H7l3-3zM12 13v7"/></svg>`,
+  chev: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>`,
   spark: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M12 21.5 6.5 12.5 9 3h6l2.5 9.5z"/><path d="M12 21.5V13"/><circle cx="12" cy="11.2" r="1.5"/><path d="M8.6 6.5h6.8"/></svg>`,
   send: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>`,
   mic: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>`,
@@ -4114,9 +4153,8 @@ function renderAsk(c) {
   ctx.innerHTML = mt ? `<span class="ask-chip">About ${esc(mt.ref)}${!c ? `<button type="button" aria-label="Not about this matter">×</button>` : ""}</span>` : "";
   const x = ctx.querySelector("button"); if (x) x.onclick = () => { ASK.matter = null; renderAsk(null); };
   if (!c || !c.messages.length) {
-    body.innerHTML = `<div class="ask-empty"><div class="ask-mark big">${ICON.spark}</div><h3>What can I help with?</h3>
-      <p class="muted">Ask about any client, matter, deadline or bill, or tell me a job: add a to-do, record time, move a matter on, chase a client. I'll show you each change before it's made.</p>
-      <div class="ask-ideas">${(mt ? ["What's still needed from the client on this matter?", "Summarise where this matter stands", "Add a to-do on this matter for Friday"] : ASK_IDEAS.filter((t) => !/this matter/.test(t))).slice(0, 5).map((t) => `<button type="button" class="ask-idea">${esc(t)}</button>`).join("")}</div></div>`;
+    body.innerHTML = `<div class="ask-empty"><p>Ask about a client, matter, deadline or bill, or say what to do: add a to-do, record time, chase a client, find a document. Every change waits for your OK.</p>
+      <p class="ask-eg">For example</p><ul class="ask-ideas">${(mt ? ["What's still needed from the client on this matter?", "Where does this matter stand?", "Reuse the suitability section from another client's cover letter"] : ASK_IDEAS.filter((t) => !/this matter/.test(t))).slice(0, 4).map((t) => `<li><button type="button" class="link ask-idea">${esc(t)}</button></li>`).join("")}</ul></div>`;
     body.querySelectorAll(".ask-idea").forEach((b) => (b.onclick = () => askSend(b.textContent)));
     return;
   }
@@ -4222,7 +4260,7 @@ function prCard(x) {
     <div class="pc-when">${when}</div>
     <div class="pc-body"><div class="pc-title">${x.kind === "deadline" || x.kind === "keydate" ? `<span class="pc-star" title="Key date">★</span>` : ""}${esc(x.title)}${x.urgent && !x.late && x.kind === "task" ? ` <span class="pill bad">Urgent</span>` : ""}</div>
       ${x.detail ? `<div class="pc-detail">${esc(x.detail)}</div>` : ""}<div class="pc-meta">${meta}</div></div>
-    <div class="pc-act">${act}${x.task_id ? `<button class="dots" data-tmenu="${x.task_id}" aria-label="More">⋯</button>` : ""}</div></div>`;
+    <div class="pc-act">${act}${x.task_id ? `<button class="dots" data-tmenu="${x.task_id}" aria-label="More">${ICON.more}</button>` : ""}</div></div>`;
 }
 async function viewToday() {
   const t0 = today();
@@ -4239,9 +4277,8 @@ async function viewToday() {
       <h1>Good ${h < 12 ? "morning" : h < 18 ? "afternoon" : "evening"}, ${esc(ME.name.split(" ")[0])}</h1></div>
       <div class="td-figs"><a href="#/" data-figtab="priorities"><span>Need attention</span><b>${pr.top.length}</b></a><a href="#/calendar"><span>This week</span><b>${pr.upcoming.length}</b></a>
         <a href="#/todo"><span>Your to-dos</span><b>${mineOpen}</b></a><a href="${ME.role === "admin" ? "#/reports" : "#/matters"}"><span>Owed to us</span><b class="${d.total_owed > 0 ? "owed" : ""}">${money(d.total_owed || 0)}</b></a></div></div>
-    <form class="askbar" id="askbar" data-nomic><span class="ask-mark">${ICON.spark}</span><input id="askbarq" autocomplete="off" placeholder="Ask Vellum anything, or say what you'd like to do…">
+    <form class="askbar" id="askbar" data-nomic><span class="ask-mark">${ICON.spark}</span><input id="askbarq" autocomplete="off" placeholder="Ask Vellum about a client or matter, or say what to do">
       <button type="button" class="icon" id="askbarmic" title="Say it" aria-label="Say it">${ICON.mic}</button><button class="ask-send" aria-label="Ask">${ICON.send}</button></form>
-    <div class="ask-ideas inline">${ASK_IDEAS.slice(0, 4).map((t) => `<button type="button" class="ask-idea">${esc(t)}</button>`).join("")}</div>
     ${d.reconciliation_due && d.reconciliation_due.length ? `<div class="warnbox tdwarn"><b>Client account reconciliation is due.</b> The accounts rules need one at least every 5 weeks. <a href="#/accounts">Do it now</a></div>` : ""}
     <div class="td-tabs"><button data-tt="priorities" class="${TODAY.tab === "priorities" ? "on" : ""}">Priorities</button><button data-tt="tasks" class="${TODAY.tab === "tasks" ? "on" : ""}">Your to-dos (${mineOpen})</button></div>
     <div class="td2">
@@ -4284,9 +4321,9 @@ async function viewToday() {
       return;
     }
     const ago = () => { const s = Math.round((Date.now() - TODAY.at) / 1000); return s < 60 ? "just now" : `${Math.round(s / 60)} min ago`; };
-    main.innerHTML = `<div class="pr-head"><h2>Top priority <span class="cnt">${pr.top.length}</span></h2><button class="chip-btn" id="prref" title="Refresh">Updated ${ago()} ${ICON.refresh}</button></div>
+    main.innerHTML = `<div class="pr-head"><h2>Top priority${pr.top.length ? ` <span class="cnt">${pr.top.length}</span>` : ""}</h2><button class="chip-btn" id="prref" title="Refresh">Updated ${ago()} ${ICON.refresh}</button></div>
       <div class="plist">${pr.top.length ? pr.top.map(prCard).join("") : `<div class="pr-clear">${ICON.check}<div><b>You're clear.</b><div class="muted">Nothing overdue, due today or urgent.</div></div></div>`}</div>
-      <div class="pr-head"><h2>Upcoming <span class="cnt">${pr.upcoming.length}</span></h2><a href="#/calendar" class="small">Calendar</a></div>
+      <div class="pr-head"><h2>Upcoming${pr.upcoming.length ? ` <span class="cnt">${pr.upcoming.length}</span>` : ""}</h2><a href="#/calendar" class="small">Calendar</a></div>
       ${pr.upcoming.length ? `<div class="plist">${pr.upcoming.slice(0, 12).map(prCard).join("")}</div>` : `<p class="empty-note">Nothing else in the next 7 days.</p>`}`;
     $("#prref").onclick = () => viewToday();
     main.querySelectorAll("[data-done]").forEach((b) => (b.onclick = async () => { const card = b.closest(".pcard"); card.classList.add("gone");
@@ -4296,7 +4333,7 @@ async function viewToday() {
       const move = (days) => async () => { const dd = new Date(Date.now() + days * 864e5).toISOString().slice(0, 10); await api("/api/tasks/" + id, { method: "PATCH", body: { due_date: dd } }); toast("Moved to " + remDue(dd)); viewToday(); };
       const mon = (() => { const x = new Date(); const add = ((8 - x.getDay()) % 7) || 7; return add; })();
       showMenu(r.right - 230, r.bottom + 4, [{ label: "Move to tomorrow", fn: move(1) }, { label: "Move to next Monday", fn: move(mon) }, { label: "Move a week on", fn: move(7) },
-        { label: "Give to someone else…", fn: async () => { const ps = await api("/api/people"); const who = prompt("Give it to (" + ps.join(", ") + "):"); const p = who && ps.find((x) => x.toLowerCase().startsWith(who.trim().toLowerCase()));
+        { label: "Give to someone else…", fn: async () => { const ps = await api("/api/people"); const who = await askText("Give it to (" + ps.join(", ") + "):"); const p = who && ps.find((x) => x.toLowerCase().startsWith(who.trim().toLowerCase()));
           if (who && !p) return toast("No one by that name", true); if (p) { await api("/api/tasks/" + id, { method: "PATCH", body: { assigned_to: p } }); toast("Given to " + p); viewToday(); } } },
         "-", { label: "Not needed", danger: true, fn: async () => { await api(`/api/tasks/${id}/dismiss`, { method: "POST" }); viewToday(); } }]); }));
   };
@@ -4313,7 +4350,7 @@ async function viewToday() {
       const f = await api("/api/feed");
       side.innerHTML = f.length ? f.slice(0, 40).map(row).join("") : `<p class="empty-note">Nothing yet.</p>`;
     } else {
-      side.innerHTML = al.items.length ? al.items.slice(0, 25).map(row).join("") + `<p class="muted small al-help">Shows what others do on matters you run or follow. Follow any matter from its ⋯ menu.</p>`
+      side.innerHTML = al.items.length ? al.items.slice(0, 25).map(row).join("") + `<p class="muted small al-help">Shows what others do on matters you run or follow. Follow any matter from its ⋮ menu.</p>`
         : `<p class="empty-note">No alerts. When someone else adds documents, files emails or gives you work on your matters, it shows here.</p>`;
       if (al.unread) setTimeout(() => api("/api/alerts/seen", { method: "POST" }).then(refreshAlertCount), 1500);
     }
@@ -4458,7 +4495,7 @@ function pauseRec() {
 }
 async function finishRec(throwAway = false) {
   if (!REC) return;
-  if (throwAway && !confirm("Throw this recording away? Nothing will be saved.")) return;
+  if (throwAway && !await askConfirm("Throw this recording away? Nothing will be saved.")) return;
   const R = REC; R.elapsed = recElapsed(); clearTimeout(R.segTimer); clearInterval(R.tick);
   if (!R.paused && R.rec.state !== "inactive") R.rec.stop();
   [R.mic, R.disp].forEach((s) => s && s.getTracks().forEach((t) => t.stop()));
@@ -4539,7 +4576,7 @@ async function viewMeeting(id) {
       <div class="modal-actions"><button id="mretry">Try again</button><button class="secondary danger" id="mdel">Throw it away</button></div></div>
       ${v.transcript ? `<details class="card tx" open><summary>What was typed out</summary>${txView(v.transcript)}</details>` : ""}`;
     $("#mretry").onclick = async () => { await api(`/api/meetings/${id}/write-now`, { method: "POST" }); viewMeeting(id); };
-    $("#mdel").onclick = async () => { if (!confirm("Throw this away?")) return; await api(`/api/meetings/${id}`, { method: "DELETE" }); location.hash = "#/"; };
+    $("#mdel").onclick = async () => { if (!await askConfirm("Throw this away?")) return; await api(`/api/meetings/${id}`, { method: "DELETE" }); location.hash = "#/"; };
     return;
   }
   if (v.status === "saved") {
@@ -4598,7 +4635,7 @@ async function viewMeeting(id) {
     else if (e.target.dataset.f) { S.sugg[i][e.target.dataset.f] = e.target.type === "number" ? +e.target.value : e.target.value;
       if (e.target.dataset.f === "minutes") e.target.parentElement.lastChild.textContent = ` minutes (${Math.ceil((+e.target.value || 0) / 6)} units)`; }
   });
-  $("#fdel").onclick = async () => { if (!confirm("Throw this note away? The recording is deleted too.")) return; await api(`/api/meetings/${id}`, { method: "DELETE" }); toast("Thrown away"); location.hash = "#/"; };
+  $("#fdel").onclick = async () => { if (!await askConfirm("Throw this note away? The recording is deleted too.")) return; await api(`/api/meetings/${id}`, { method: "DELETE" }); toast("Thrown away"); location.hash = "#/"; };
   $("#fsave").onclick = async () => {
     if (!S.matter) return toast("Choose the matter first.", true);
     const btn = $("#fsave"); btn.disabled = true; btn.textContent = "Saving…";
@@ -4699,7 +4736,7 @@ async function myCalendar() {
   f.onsubmit = async (ev) => { ev.preventDefault();
     const body = { notetaker: f.notetaker.value }; if (f.ics_url.value.trim()) body.ics_url = f.ics_url.value.trim();
     try { const r = await api("/api/me/calendar", { method: "POST", body }); closeModal(); toast(r.events !== undefined ? `Connected: ${r.events} events in the next three weeks` : "Saved"); route(); } catch (err) { toast(err.message, true); } };
-  b.querySelector("#mcx") && (b.querySelector("#mcx").onclick = async () => { if (!confirm("Stop showing your calendar in Vellum?")) return; await api("/api/me/calendar", { method: "POST", body: { ics_url: "" } }); closeModal(); toast("Disconnected"); route(); });
+  b.querySelector("#mcx") && (b.querySelector("#mcx").onclick = async () => { if (!await askConfirm("Stop showing your calendar in Vellum?")) return; await api("/api/me/calendar", { method: "POST", body: { ics_url: "" } }); closeModal(); toast("Disconnected"); route(); });
 }
 // A minute or two before a call: offer the notetaker (or say it's going).
 const CALL_SEEN = new Set(JSON.parse(sessionStorage.getItem("vCallSeen") || "[]"));
@@ -4742,7 +4779,7 @@ async function formsPicker(m, tab) {
       ${tpls.length ? `<div class="formlist">${tpls.map((t) => `<div class="formrow">
           <div class="grow"><b>${esc(t.name)}</b> ${t.area ? `<span class="pill ${t.area === "family" ? "fam" : "imm"}">${t.area === "family" ? "Family" : "Immigration"}</span>` : ""}
             <div class="muted small">${t.boxes} boxes · Vellum knows what goes in ${t.matched}${t.used ? ` · used ${t.used} time${t.used === 1 ? "" : "s"}` : ""}</div></div>
-          <button class="small" data-fill="${t.id}">Fill for this matter</button><button class="secondary small" data-more="${t.id}" aria-label="More">⋯</button></div>`).join("")}</div>`
+          <button class="small" data-fill="${t.id}">Fill for this matter</button><button class="secondary small" data-more="${t.id}" aria-label="More">${ICON.more}</button></div>`).join("")}</div>`
         : `<div class="notebox">No forms in the library yet. Download a blank form from gov.uk and add it below: Vellum keeps it for every matter after.</div>`}
       <details class="formadd" ${tpls.length ? "" : "open"}><summary>Add a blank form</summary>
         <div class="row" style="margin-top:8px"><div><label>The blank PDF</label><input type="file" id="fpdf" accept="application/pdf,.pdf"></div>
@@ -4763,11 +4800,11 @@ async function formsPicker(m, tab) {
     e.stopPropagation();
     const t = tpls.find((y) => y.id === +x.dataset.more), r = x.getBoundingClientRect();
     const items = [{ label: "Open the blank form", fn: () => window.open(`/api/forms/${t.id}/blank`, "_blank", "noopener") },
-      { label: "Rename…", fn: async () => { const n = prompt("Name for this form", t.name); if (!n) return; try { await api(`/api/forms/${t.id}`, { method: "PATCH", body: { name: n } }); formsPicker(m); } catch (er) { toast(er.message, true); } } }];
+      { label: "Rename…", fn: async () => { const n = await askText("Name for this form", t.name); if (!n) return; try { await api(`/api/forms/${t.id}`, { method: "PATCH", body: { name: n } }); formsPicker(m); } catch (er) { toast(er.message, true); } } }];
     if (t.source_url) items.push({ label: "Check gov.uk for a newer version", fn: () => window.open(t.source_url, "_blank", "noopener") });
     if (ME && ME.role === "admin") items.push("-",
       { label: L.ai ? "Work out the boxes again with AI" : "Work out the boxes again", fn: async () => { toast("Working it out…"); try { const r2 = await api(`/api/forms/${t.id}/rework`, { method: "POST" }); toast(`Vellum knows what goes in ${r2.matched} boxes`); formsPicker(m); } catch (er) { toast(er.message, true); } } },
-      { label: "Remove from the library", fn: async () => { if (!confirm(`Remove ${t.name} from the form library? Forms already filled stay on their matters.`)) return; try { await api(`/api/forms/${t.id}`, { method: "DELETE" }); formsPicker(m); } catch (er) { toast(er.message, true); } } });
+      { label: "Remove from the library", fn: async () => { if (!await askConfirm(`Remove ${t.name} from the form library? Forms already filled stay on their matters.`)) return; try { await api(`/api/forms/${t.id}`, { method: "DELETE" }); formsPicker(m); } catch (er) { toast(er.message, true); } } });
     showMenu(r.left, r.bottom + 4, items);
   }));
   const add = b.querySelector("#fadd");

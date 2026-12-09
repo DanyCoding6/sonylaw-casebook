@@ -113,7 +113,7 @@ def scan(doc_id: int, text: str | None = None) -> list[int]:
         return []
     db.run("UPDATE documents SET dates_checked=1 WHERE id=?", doc_id)
     by = d.get("uploaded_by") or ""
-    if "(Assistant)" in by or by.startswith(("Vellum", "Casebook")) and "voice note, AI" not in by:
+    if ai.ai_made(by) or by.startswith(("Vellum", "Casebook")) and "voice note, AI" not in by:
         return []
     m = db.one("SELECT * FROM matters WHERE id=?", d["matter_id"])
     if not m or m["status"] == "Closed":
@@ -125,7 +125,13 @@ def scan(doc_id: int, text: str | None = None) -> list[int]:
     try:
         items, cost = find(text, d["filename"], m["area"], client)
     except Exception as e:
+        # don't fail quietly: put the document back for another try, and tell the person by a to-do
+        db.run("UPDATE documents SET dates_checked=0 WHERE id=?", doc_id)
         db.audit("Vellum", "dates_check_failed", m["id"], f"{d['filename']}: {e.__class__.__name__}")
+        if not db.one("SELECT 1 FROM tasks WHERE source_doc_id=? AND created_by='Vellum (couldn''t check)' AND done=0", doc_id):
+            db.run("""INSERT INTO tasks(matter_id, title, due_date, assigned_to, created_by, source_doc_id, auto, urgent)
+                      VALUES (?,?,?,?,?,?,1,0)""", m["id"], f"Check “{d['filename']}” for deadlines yourself: Vellum couldn't read it for dates",
+                   datetime.date.today().isoformat(), owner(m), "Vellum (couldn't check)", doc_id)
         return []
     who = owner(m)
     added = []

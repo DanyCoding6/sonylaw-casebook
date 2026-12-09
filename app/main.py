@@ -4,10 +4,11 @@ import json
 import os
 import re
 import secrets
+import traceback
 from datetime import date, timedelta
 
 from fastapi import FastAPI, HTTPException, Request, Response, UploadFile, File, Form, Depends
-from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
@@ -504,10 +505,15 @@ def remove_staff(sid: int, u=Depends(admin)):
     if sid == u["id"]:
         raise HTTPException(400, "You can't remove yourself")
     t = db.one("SELECT * FROM users WHERE id=?", sid)
-    db.run("DELETE FROM users WHERE id=?", sid)
+    if not t:
+        raise HTTPException(404, "No such person")
+    # sign them out everywhere first, so nothing they hold keeps working whatever happens next
     SESSIONS.drop_user(sid)
     db.run("DELETE FROM oauth_tokens WHERE user_id=?", sid)
-    db.audit(u["username"], "staff_removed", None, t["username"] if t else str(sid))
+    with db.tx() as c:
+        c.execute("DELETE FROM matter_access WHERE user_id=?", (sid,))
+        c.execute("DELETE FROM users WHERE id=?", (sid,))
+    db.audit(u["username"], "staff_removed", None, t["username"])
     return {"ok": True}
 
 
@@ -1407,9 +1413,9 @@ def _tocheck_rows():
     notes = db.rows("""SELECT n.id, n.matter_id, n.title, n.created_by, n.created_at, m.ref, c.name AS client
                        FROM notes n JOIN matters m ON m.id=n.matter_id JOIN clients c ON c.id=m.client_id
                        WHERE n.kind='ai_draft' AND n.checked_at IS NULL ORDER BY n.id DESC LIMIT 200""")
-    docs = db.rows("""SELECT d.id, d.matter_id, d.filename AS title, d.uploaded_by AS created_by, d.uploaded_at AS created_at,
+    docs = db.rows(f"""SELECT d.id, d.matter_id, d.filename AS title, d.uploaded_by AS created_by, d.uploaded_at AS created_at,
                       m.ref, c.name AS client FROM documents d JOIN matters m ON m.id=d.matter_id JOIN clients c ON c.id=m.client_id
-                      WHERE (d.uploaded_by LIKE '%(Assistant)%' OR d.uploaded_by LIKE '%(Agent)%') AND d.checked_at IS NULL AND d.deleted_at IS NULL ORDER BY d.id DESC LIMIT 200""")
+                      WHERE {ai.AI_MADE_SQL} AND d.checked_at IS NULL AND d.deleted_at IS NULL ORDER BY d.id DESC LIMIT 200""")
     return [{**n, "kind": "note"} for n in notes] + [{**d, "kind": "document"} for d in docs]
 
 
@@ -1459,7 +1465,7 @@ def finder_plan(q: str, matter_id: int | None = None, u=Depends(user)):
     if matter_id and not access.allowed(matter_id, u):
         raise HTTPException(403, access.MESSAGE)
     try:
-        return finder.plan(q, matter_id)
+        return finder.plan(q, matter_id, access.hidden(u))
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -1706,9 +1712,13 @@ def update_matter(mid: int, body: dict, u=Depends(user)):
         except ValueError:
             raise HTTPException(400, "The fee estimate should be an amount, like 1500")
     if sets.get("person_responsible"):
+        cur = matter_or_404(mid)
+        if sets["person_responsible"] != cur.get("person_responsible") and cur.get("restricted") and not access.can_change(mid, u):
+            # on a restricted matter the person responsible controls who can see it, so only they or an admin can hand it on
+            raise HTTPException(403, "Only the person responsible or an admin can change who is responsible for a restricted matter.")
         sets["fee_earner"] = sets["person_responsible"]
     if sets.get("status") == "Closed" and matter_or_404(mid)["status"] != "Closed":
-        raise HTTPException(400, "Use Close the file in the matter's ⋯ menu, so the closing checks run and a keep-until date is set.")
+        raise HTTPException(400, "Use Close the file in the matter's ⋮ menu, so the closing checks run and a keep-until date is set.")
     if sets:
         db.run(f"UPDATE matters SET {', '.join(k + '=?' for k in sets)} WHERE id=?", *sets.values(), mid)
     if "client" in body:
@@ -1984,7 +1994,6 @@ def doc_to_pdf(did: int, u=Depends(user)):
 def document_list_pdf(mid: int, u=Depends(user)):
     """A printable list of every document on the matter."""
     m = get_matter(mid, None)
-    from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import getSampleStyleSheet
     from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, TableStyle, Spacer
     from reportlab.lib import colors
@@ -2107,7 +2116,12 @@ def email_send(mid: int, body: EmailDraftIn, u=Depends(user)):
         db.audit(u["username"], "email_send_failed", mid, f"{subj[:100]}: {e.__class__.__name__}")
         raise HTTPException(400, f"The email didn't send ({e.__class__.__name__}: {str(e)[:120]}). Nothing went out. "
                                  "Try again, or open it in Outlook instead.")
-    docs = _file_email(mid, raw, "out", u["name"])
+    try:
+        docs = _file_email(mid, raw, "out", u["name"])
+    except Exception:
+        traceback.print_exc()   # sent, but the copy on the matter failed: say so rather than "didn't send"
+        db.audit(u["username"], "email_sent_not_filed", mid, subj[:100])
+        docs = []
     asked = 0
     if body.ask_items:       # what the email asks the client for goes on the matter's list, dated today
         have = {n["item"].lower(): n for n in clientcare.needs(mid, open_only=True)}
@@ -2962,10 +2976,24 @@ class ItemIn(BaseModel):
     where: str = "end"
 
 
+def _belongs(bid: int, section_id: int, item_ids: list[int] = (), document_id: int | None = None):
+    """The section and items must be this bundle's, and a document must be on this bundle's own matter."""
+    b = db.one("SELECT matter_id FROM bundles WHERE id=?", bid)
+    if not b or not db.one("SELECT 1 FROM bundle_sections WHERE id=? AND bundle_id=?", section_id, bid):
+        raise HTTPException(400, "That section isn't part of this bundle")
+    if item_ids:
+        mine = {r["id"] for r in db.rows("SELECT i.id FROM bundle_items i JOIN bundle_sections s ON s.id=i.section_id WHERE s.bundle_id=?", bid)}
+        if not set(item_ids) <= mine:
+            raise HTTPException(400, "Those items aren't all in this bundle")
+    if document_id is not None and not db.one("SELECT 1 FROM documents WHERE id=? AND matter_id=? AND deleted_at IS NULL", document_id, b["matter_id"]):
+        raise HTTPException(400, "Only documents on this matter can go in its bundle")
+
+
 @app.post("/api/bundles/{bid}/items")
 def add_item(bid: int, body: ItemIn, u=Depends(user)):
     _bundle_access(bid)
     _bundle_state(bid)
+    _belongs(bid, body.section_id, document_id=body.document_id)
     return {"id": _add_item(body.section_id, _doc(body.document_id), body.where)}
 
 
@@ -2996,6 +3024,7 @@ class Reorder(BaseModel):
 @app.post("/api/bundles/{bid}/reorder")
 def reorder(bid: int, body: Reorder, u=Depends(user)):
     _bundle_access(bid)
+    _belongs(bid, body.section_id, body.item_ids)
     _renumber(body.section_id, body.item_ids)
     return {"ok": True}
 
@@ -3249,7 +3278,10 @@ def del_note(nid: int, u=Depends(user)):
 @app.get("/api/matters/{mid}/audit")
 def matter_audit(mid: int, u=Depends(user)):
     matter_or_404(mid)
-    return db.rows("SELECT * FROM audit WHERE matter_id=? ORDER BY id DESC LIMIT 200", mid)
+    # people by name, as staff know them (the log itself keeps the sign-in name)
+    return db.rows("""SELECT a.id, a.at, a.action, a.matter_id, a.detail, COALESCE(u.name, a.username) AS username,
+                             a.username AS login FROM audit a
+                      LEFT JOIN users u ON u.username=a.username WHERE a.matter_id=? ORDER BY a.id DESC LIMIT 200""", mid)
 
 
 # ---------- compare two documents (like a Word redline; no AI) ----------
@@ -3377,7 +3409,7 @@ def dismiss_task(tid: int, u=Depends(user)):
 
 @app.post("/api/documents/{did}/find-dates")
 def find_dates(did: int, u=Depends(user)):
-    d = _doc(did)
+    _doc(did)
     if not ai.available():
         raise HTTPException(400, "AI is switched off: add the Claude key in Settings.")
     db.run("UPDATE documents SET dates_checked=0 WHERE id=?", did)
@@ -3421,7 +3453,7 @@ def time_estimate(mid: int, body: TimeEstimateIn, u=Depends(user)):
         docs = [d for d in docs if d["id"] in body.document_ids]
     if body.since:
         docs = [d for d in docs if d["uploaded_at"][:10] >= body.since]
-    docs = [d for d in docs if "(Assistant)" not in (d["uploaded_by"] or "") and "(Agent)" not in (d["uploaded_by"] or "") and not (d["uploaded_by"] or "").startswith(("Vellum", "Casebook"))]
+    docs = [d for d in docs if not ai.ai_made(d["uploaded_by"]) and not (d["uploaded_by"] or "").startswith(("Vellum", "Casebook"))]
     notes = [n for n in db.rows("SELECT * FROM notes WHERE matter_id=? AND kind != 'ai_draft' ORDER BY created_at", mid)
              if not body.document_ids and (not body.since or n["created_at"][:10] >= body.since)]
     done = {r["source"] for r in db.rows("SELECT source FROM time_entries WHERE matter_id=? AND source IS NOT NULL", mid)}
@@ -4282,7 +4314,8 @@ def agent_start(mid: int, body: AgentJobIn, u=Depends(user)):
         jid = agents.create(mid, u, body.agent, body.brief)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    db.audit(u["username"], "agent_started", mid, (body.agent or body.brief)[:200])
+    named = next((a["name"] for a in agents.catalogue(None, u) if a["key"] == body.agent), None) if body.agent else None
+    db.audit(u["username"], "agent_started", mid, (named or body.agent or body.brief)[:200])
     return {"id": jid}
 
 

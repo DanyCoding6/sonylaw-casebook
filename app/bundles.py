@@ -113,7 +113,10 @@ def _word_to_pdf(data: bytes, ext: str):
             word = win32com.client.DispatchEx("Word.Application")
             word.Visible = False
             word.DisplayAlerts = 0
-            doc = word.Documents.Open(src, ReadOnly=True)
+            # Documents come from clients and email: never let their macros run (3 = force disable).
+            # Word allows macros by default when another program opens a file, so this must be set first.
+            word.AutomationSecurity = 3
+            doc = word.Documents.Open(src, ReadOnly=True, AddToRecentFiles=False, ConfirmConversions=False)
             doc.SaveAs(dst, FileFormat=17)   # 17 = PDF
             doc.Close(False)
             with open(dst, "rb") as f:
@@ -146,7 +149,6 @@ def build(title: str, subtitle: str, preset_key: str, sections: list[dict]) -> t
     numbering = preset["numbering"]
 
     # Pass 1: index rows and page maths
-    rows = []  # (kind, text, date, page_label, target_page_index)
     entries = []
     for s in sections:
         entries.append(("section", s))
@@ -189,7 +191,6 @@ def build(title: str, subtitle: str, preset_key: str, sections: list[dict]) -> t
     link_boxes = []  # (index_page_no, rect, target_page)
     row_h = 7.5 * mm
     i = 0
-    p = 0
     plan_iter = iter(plan)
     for page_no in range(n_index_pages):
         y = H - 25 * mm
@@ -197,7 +198,7 @@ def build(title: str, subtitle: str, preset_key: str, sections: list[dict]) -> t
         c.drawString(20 * mm, y, title)
         y -= 7 * mm
         c.setFont("Helvetica", 11)
-        c.drawString(20 * mm, y, subtitle + ("" if page_no == 0 else f"  (index continued)"))
+        c.drawString(20 * mm, y, subtitle + ("" if page_no == 0 else "  (index continued)"))
         y -= 10 * mm
         c.setFont("Helvetica-Bold", 11)
         c.drawString(20 * mm, y, "Document")

@@ -8,7 +8,9 @@ disk while someone waits. Folders named after the client are searched first.
 
 How it stays safe: it listens only on this computer (localhost), answers only Vellum's own pages (checked from the
 browser's Origin header, which web pages can't fake), runs as the person signed in to Windows so it sees only what they
-can already open, and only opens or sends files it has just shown in a search. It never changes or deletes anything.
+can already open, and only opens or sends documents and pictures it has just shown in a search (never programs or
+scripts). It never changes or deletes anything. On a computer shared by several Windows users at once, the first
+person's helper answers for everyone, so set it up only on single-user PCs.
 """
 import base64
 import collections
@@ -267,7 +269,8 @@ def score(path: str, mtime: float, plan: dict, from_index: bool = False) -> tupl
 
 def search(plan: dict) -> dict:
     t0 = time.monotonic()
-    extra = [r for r in plan.get("roots", []) if isinstance(r, str)]
+    extra = [r for r in plan.get("roots", []) if _root_ok(r)][:20]
+    plan = dict(plan, exts=[e for e in (plan.get("exts") or []) if e in DOC_EXT])
     if extra and sorted(extra) != sorted(_cache.get("extra") or []):
         _cache["extra"] = extra
         threading.Thread(target=build_cache, args=(extra,), daemon=True).start()
@@ -277,6 +280,8 @@ def search(plan: dict) -> dict:
     if note:
         notes.append(note)
     for p, mt, sz in idx:
+        if os.path.splitext(p)[1].lower() in SKIP_EXT:
+            continue
         s = score(p, mt, plan, from_index=True)
         if s:
             found[os.path.normcase(p)] = (p, mt, sz, s[0] + 1, s[1])
@@ -315,10 +320,19 @@ def search(plan: dict) -> dict:
 
 
 def _shown(path: str) -> str | None:
-    if not path:
+    """Only a document or picture it has just shown in a search; never a program or script."""
+    if not path or os.path.splitext(path)[1].lower() not in DOC_EXT:
         return None
     k = os.path.normcase(os.path.abspath(path))
     return path if k in SHOWN and os.path.isfile(path) else None
+
+
+def _root_ok(r) -> bool:
+    """Extra folders (the firm's shared drives) must be real folders, not a whole drive."""
+    if not isinstance(r, str) or not os.path.isdir(r):
+        return False
+    a = os.path.abspath(r).rstrip("\\/")
+    return len(a) > 3 and a not in ("", "/")
 
 
 # ---------- the little web server ----------
@@ -371,6 +385,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if u.path == "/ping":
                 return self._json(200, {"ok": True, "version": VERSION, "computer": os.environ.get("COMPUTERNAME") or os.uname().nodename,
+                                        "windows_user": os.environ.get("USERNAME") or os.environ.get("USER") or "",
                                         "listed": len(_cache["files"]), "ready": bool(_cache["built"])}, o)
             if u.path == "/search":
                 plan = json.loads(q.get("plan") or "{}")

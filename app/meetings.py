@@ -10,7 +10,6 @@ Nothing goes on the file until a person reads the note, ticks what they want and
 deleted once the note is saved or thrown away, unless they choose to keep it on the file.
 """
 import json
-import os
 import re
 import io
 import threading

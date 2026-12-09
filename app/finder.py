@@ -70,7 +70,7 @@ def roots() -> list[str]:
     return [ln.strip() for ln in (db.setting("finder_roots", "") or "").splitlines() if ln.strip()][:20]
 
 
-def plan(q: str, matter_id: int | None = None) -> dict:
+def plan(q: str, matter_id: int | None = None, hidden: set = frozenset()) -> dict:
     q = (q or "").strip()[:200]
     kind, rest = _kind(q)
     words = [w for w in search._words(rest) if w not in FILLER and len(w) > 1]
@@ -79,6 +79,9 @@ def plan(q: str, matter_id: int | None = None) -> dict:
 
     # which client? names typed, matched against Vellum's clients
     clients = db.rows("SELECT id, name FROM clients")
+    if hidden:   # clients this person only has restricted matters for aren't named
+        seen = {r["client_id"] for r in db.rows("SELECT id, client_id FROM matters") if r["id"] not in hidden}
+        clients = [c for c in clients if c["id"] in seen]
     typed = [w for w in words if len(w) > 2 and any(w in c["name"].lower().split() for c in clients)]
     words = [w for w in words if w not in typed]
     add_to = None
@@ -89,7 +92,7 @@ def plan(q: str, matter_id: int | None = None) -> dict:
             c = hits[0]
             parts = [p for p in re.findall(r"[a-zA-Z'\-]+", c["name"].lower()) if len(p) > 2]
             alts += [p for p in parts if p not in alts]
-            refs = db.rows("SELECT id, ref, status FROM matters WHERE client_id=? ORDER BY id DESC", c["id"])
+            refs = [r for r in db.rows("SELECT id, ref, status FROM matters WHERE client_id=? ORDER BY id DESC", c["id"]) if r["id"] not in hidden]
             alts += [r["ref"].lower() for r in refs if r.get("ref")]
             names = parts
             label.append(c["name"])

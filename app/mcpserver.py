@@ -25,7 +25,7 @@ import secrets
 import time
 import urllib.parse
 
-from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from . import assistant, clientcare, crypto, currency, db, lawupdates, playbook, workspace
@@ -513,7 +513,7 @@ PROMPTS = [
              "paid in) and missing months or pages. Save it on the matter with write_document as \"Evidence table\"."},
     {"name": "reuse_earlier_work", "title": "Reuse earlier work for this client",
      "description": "Finds a document on another matter (e.g. an old cover letter), brings the law up to date and rewrites the part you want for this client.",
-     "args": [("earlier", "Which earlier document, e.g. \"Jeffrey's cover letter\"", True),
+     "args": [("earlier", "Which earlier document, e.g. \"the Patel cover letter from 2020\"", True),
               ("part", "Which part to reuse, e.g. \"the suitability section\" (blank for all of it)", False)],
      "text": _FIND + "Then find {earlier} with search_vellum (it is on another matter; use matter_overview on that matter if search "
              "misses it) and read it with read_document. Don't copy it onto this matter. Take {part} and write it again for THIS client:\n"

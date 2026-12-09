@@ -1,6 +1,7 @@
 """Makes scanned PDFs and photos searchable (both bundle rule sets require
 text-searchable bundles). Runs on the office server using Tesseract, so no
 document leaves the building. If Tesseract isn't installed, it is skipped."""
+import traceback
 import io
 import os
 import shutil
@@ -80,7 +81,7 @@ def process(doc_id: int, scan: bool = False):
                 try:
                     step(doc_id)
                 except Exception:
-                    pass
+                    traceback.print_exc()   # the log shows it; each check runs on its own so one failure doesn't stop the rest
         PENDING.discard(doc_id)
 
 

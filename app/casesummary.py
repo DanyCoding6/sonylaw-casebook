@@ -211,7 +211,7 @@ def _now() -> str:
 
 def _usable(d: dict) -> bool:
     by = d.get("uploaded_by") or ""
-    return not d.get("deleted_at") and "(AI draft)" not in by and "(Assistant)" not in by \
+    return not d.get("deleted_at") and not ai.ai_made(by) \
         and not voice.is_audio(d["filename"], d.get("mime"))
 
 
@@ -436,7 +436,9 @@ def _write(sid: int, mid: int):
 def _earlier(m: dict) -> str:
     """The client's other matters at the firm: what was applied for before, and the evidence used then."""
     from . import payslips
-    rows = db.rows("SELECT * FROM matters WHERE client_id=? AND id<>? ORDER BY created_at", m["client_id"], m["id"])
+    # restricted matters stay out: this summary is shown to everyone who can open this matter
+    rows = db.rows("SELECT * FROM matters WHERE client_id=? AND id<>? AND COALESCE(restricted, 0)=0 ORDER BY created_at",
+                   m["client_id"], m["id"])
     if not rows:
         return "\nThe client has no other matters at the firm."
     out = ["\n<client_earlier_matters>"]
