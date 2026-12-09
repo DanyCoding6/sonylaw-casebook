@@ -85,6 +85,7 @@ async function boot() {
   $("#stafflink").hidden = ME.role !== "admin";
   $("#reportslink").hidden = ME.role !== "admin";
   refreshMailCount(); setInterval(refreshMailCount, 120000);
+  topActions(); refreshAlertCount(); setInterval(refreshAlertCount, 180000);
   const after = sessionStorage.getItem("afterLogin");
   if (after) { sessionStorage.removeItem("afterLogin"); if (location.hash !== after) { location.hash = after; return; } }
   route();
@@ -410,7 +411,7 @@ function renderMd(t) {
       continue;
     }
     flush();
-    const h = l.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/(^|[^*])\*([^*\s][^*]*?)\*(?!\*)/g, "$1<i>$2</i>").replace(/`([^`]+)`/g, "<code>$1</code>");
+    const h = l.replace(/\[([^\]]+)\]\((#\/[^)\s]+)\)/g, '<a href="$2">$1</a>').replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/(^|[^*])\*([^*\s][^*]*?)\*(?!\*)/g, "$1<i>$2</i>").replace(/`([^`]+)`/g, "<code>$1</code>");
     if (/^\s*[-*•]\s+/.test(l)) { open("ul"); out += `<li>${h.replace(/^\s*[-*•]\s+/, "")}</li>`; continue; }
     if (/^\s*\d+[.)]\s+/.test(l)) { open("ol"); out += `<li>${h.replace(/^\s*\d+[.)]\s+/, "")}</li>`; continue; }
     if (!l.trim() && list) continue;
@@ -667,68 +668,6 @@ async function viewLaw() {
 }
 
 // ---------- today ----------
-async function viewToday() {
-  const iso = (d) => d.toISOString().slice(0, 10);
-  const t0 = today(), in21 = iso(new Date(Date.now() + 21 * 864e5)), wk = iso(new Date(Date.now() + 7 * 864e5));
-  const [d, todo, evs, cc, enq] = await Promise.all([api("/api/dashboard"), api("/api/todo"), api(`/api/calendar?start=${t0}&end=${in21}`),
-    api("/api/clientcare/due").catch(() => ({ updates: [], chasers: [] })), api("/api/enquiries?status=open").catch(() => ({ items: [] }))]);
-  const enqDue = enq.items.filter((e) => e.follow_up && e.follow_up <= t0 && (!e.assigned_to || e.assigned_to === ME.name));
-  const loop = [...cc.chasers.map((x) => ({ ...x, kind: "chase" })), ...cc.updates.filter((u) => !cc.chasers.some((x) => x.id === u.id)).map((x) => ({ ...x, kind: "update" }))];
-  const h = new Date().getHours();
-  const key = evs.filter((e) => e.kind === "key date" && !e.done);
-  const books = evs.filter((e) => e.kind === "booking" && e.date === t0);
-  const dueWeek = key.filter((e) => e.date <= wk).length;
-  // agenda: overdue first, then each day
-  const groups = [];
-  if (d.overdue.length) groups.push({ label: "Overdue", late: true, items: d.overdue.map((m) => ({ date: m.next_date, title: m.next_date_note || "Key date", client: m.client, ref: m.ref, matter_id: m.id, who: m.fee_earner })) });
-  const byDay = {}; [...key, ...books].forEach((e) => (byDay[e.date] = byDay[e.date] || []).push(e));
-  Object.keys(byDay).sort().forEach((k) => groups.push({ date: k, items: byDay[k] }));
-  const dayLabel = (k) => { const x = new Date(k + "T00:00"); const tm = iso(new Date(Date.now() + 864e5));
-    return { n: x.getDate(), w: k === t0 ? "Today" : k === tm ? "Tomorrow" : x.toLocaleDateString("en-GB", { weekday: "short" }), m: x.toLocaleDateString("en-GB", { month: "short" }) }; };
-  const agenda = groups.map((g) => { const dl = g.date ? dayLabel(g.date) : null;
-    return `<div class="ag-day ${g.late ? "late" : ""} ${g.date === t0 ? "is-today" : ""}">
-      <div class="ag-date">${g.late ? `<b>!</b><span>Overdue</span>` : `<b>${dl.n}</b><span>${dl.w}${dl.w === "Today" || dl.w === "Tomorrow" ? "" : " " + dl.m}</span>`}</div>
-      <div class="ag-items">${g.items.map((e) => `<a class="ag-item ${e.kind === "booking" ? "booking" : "key"}" ${e.matter_id ? `href="#/matter/${e.matter_id}"` : ""}>
-        <span class="bar"></span><div><div class="t">${e.time ? `<span class="muted">${esc(e.time)}</span> ` : ""}${esc(e.title)}</div>
-        <div class="muted">${e.client ? esc(e.client) + " · " + esc(e.ref || "") : "Bookings calendar"}${g.late ? " · was due " + ukDate(e.date) : ""}${e.who ? " · " + esc(e.who) : ""}</div></div></a>`).join("")}</div></div>`; }).join("");
-  const mine = todo.tasks.filter((t) => t.due_date && t.due_date <= wk || t.urgent).slice(0, 7);
-  app.innerHTML = `<div class="today">
-    <div class="tdh"><div><h1>Good ${h < 12 ? "morning" : h < 18 ? "afternoon" : "evening"}, ${esc(ME.name.split(" ")[0])}</h1>
-      <p class="sub" style="margin:0">${new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}</p></div></div>
-    <div class="stats tdstats">
-      <a href="#/matters"><span>Open matters</span><b>${d.open_count}</b></a>
-      <a href="#/calendar"><span>Deadlines in the next 7 days</span><b class="${dueWeek ? "" : ""}">${dueWeek}</b></a>
-      <a href="#/calendar"><span>Overdue dates</span><b class="${d.overdue.length ? "owed" : ""}">${d.overdue.length}</b></a>
-      <a href="${ME.role === "admin" ? "#/reports" : "#/matters"}"><span>Unpaid bills</span><b class="${d.total_owed > 0 ? "owed" : ""}">${money(d.total_owed)}</b></a>
-    </div>
-    ${d.reconciliation_due && d.reconciliation_due.length ? `<div class="warnbox tdwarn"><b>Client account reconciliation is due.</b> It's required at least every 5 weeks. <a href="#/accounts">Do it now</a></div>` : ""}
-    <div class="tdcols">
-      <section class="tdcard"><header><h2>Coming up</h2><a href="#/calendar">Calendar</a></header>
-        ${agenda || `<p class="empty-note">No hearings or deadlines in the next three weeks.</p>`}</section>
-      <div class="tdright">
-        <section class="tdcard"><header><h2>My to-do</h2><a href="#/todo">See all ${todo.tasks.length}</a></header>
-          ${mine.length ? mine.map((t) => `<div class="mini-rem ${t.due_date && t.due_date < t0 ? "late" : ""}" data-id="${t.id}"><button class="rcheck" style="--c:#007aff" aria-label="Done"></button>
-            <div><div>${esc(t.title)}</div><div class="muted">${t.due_date ? remDue(t.due_date) : ""}${t.client ? " · " + esc(t.client) : ""}${t.urgent ? ` · <span style="color:#ff9500">Urgent</span>` : ""}</div></div></div>`).join("") : `<p class="empty-note">Nothing due this week.</p>`}</section>
-        <section class="tdcard"><header><h2>Keep clients in the loop</h2>${loop.length > 6 ? `<span class="muted small">${loop.length} matters</span>` : ""}</header>
-          ${loop.length ? loop.slice(0, 6).map((x) => `<div class="loop-row"><a href="#/matter/${x.id}" class="grow"><div>${esc(x.client)}</div>
-              <div class="muted">${x.kind === "chase" ? `Still waiting for ${x.items} document${x.items === 1 ? "" : "s"} · asked ${daysAgo(x.days)}` : `No news for ${x.days} days${x.stage ? " · " + esc(x.stage) : ""}`}</div></a>
-              <button class="secondary small" data-loop="${x.kind}" data-mid="${x.id}" data-client="${esc(x.client)}">${x.kind === "chase" ? "Chase" : "Update"}</button></div>`).join("")
-            : `<p class="empty-note">Every client has heard from us in the last ${cc.update_every_days || 21} days.</p>`}</section>
-        ${enqDue.length ? `<section class="tdcard"><header><h2>Enquiries to follow up</h2><a href="#/enquiries">All enquiries</a></header>
-          ${enqDue.slice(0, 6).map((e) => `<a class="owe-row" data-enq="${e.id}"><div><div>${esc(e.name)}</div><div class="muted">${esc(e.matter_type || "Not sure yet")} · ${esc(e.status === "Quoted" ? "quoted " + (e.quote_total_pence ? money(e.quote_total_pence) : "") : "no quote yet")}</div></div><span class="muted small">${remDue(e.follow_up)}</span></a>`).join("")}</section>` : ""}
-        <section class="tdcard"><header><h2>Who owes money</h2>${ME.role === "admin" ? `<a href="#/reports">Reports</a>` : ""}</header>
-          ${d.unpaid.length ? d.unpaid.slice(0, 8).map((m) => `<a class="owe-row" href="#/matter/${m.id}/accounts"><div><div>${esc(m.client)}</div><div class="muted">${esc(m.ref)} · ${esc(m.matter_type || m.title)}</div></div><b>${money(m.owed)}</b></a>`).join("")
-            + (d.unpaid.length > 8 ? `<p class="muted" style="margin:8px 0 0">and ${d.unpaid.length - 8} more</p>` : "") : `<p class="empty-note">Everyone has paid.</p>`}</section>
-      </div>
-    </div></div>`;
-  app.querySelectorAll(".mini-rem").forEach((el) => (el.querySelector(".rcheck").onclick = async () => {
-    el.classList.add("ticked"); await api("/api/tasks/" + el.dataset.id, { method: "PATCH", body: { done: 1 } });
-    setTimeout(() => { el.remove(); refreshMailCount(); }, 600); }));
-  app.querySelectorAll("[data-loop]").forEach((b) => (b.onclick = () => { const m = { id: +b.dataset.mid, client: { name: b.dataset.client } };
-    b.dataset.loop === "chase" ? chaseClient(m) : updateClient(m); }));
-  app.querySelectorAll("[data-enq]").forEach((a) => (a.onclick = async () => { TYPES = TYPES || await api("/api/matter-types"); openEnquiry(+a.dataset.enq); }));
-}
-
 // ---------- matters list ----------
 let MLIST = { status: "Open", area: "", mine: 0 };
 async function viewMatters(q) {
@@ -1389,7 +1328,7 @@ async function viewNew() {
     else { pickArea(Object.keys(TYPES.areas)[0]); f.hidden = false; }
     const ref = { "Recommended by a client": "Recommendation", "Returning client": "Existing client", Website: "Website", Google: "Google", "Social media": "Social media" }[fromEnq.source] || "";
     fillForm(f, { name: fromEnq.name, phone: fromEnq.phone, email: fromEnq.email, language: fromEnq.language, notes: fromEnq.summary, fee_estimate: fromEnq.fee ? String(fromEnq.fee) : "", referrer: ref });
-    $("#intakemsg").innerHTML = `<div class="intake-status ok"><b>Filled in from ${esc(fromEnq.name)}'s enquiry.</b> Check the details, add anything missing, then create the matter.</div>`;
+    $("#intakemsg").innerHTML = `<div class="intake-status ok"><b>Filled in from ${fromEnq.id ? esc(fromEnq.name) + "'s enquiry" : "what you told Ask Vellum"}.</b> Check the details, add anything missing, then create the matter.</div>`;
     runConflicts();
   }
   f.onsubmit = async (e) => {
@@ -1415,7 +1354,7 @@ async function viewNew() {
           try { await api(`/api/matters/${r.id}/documents`, { method: "POST", body: fd }); } catch (e2) { toast(e2.message, true); }
         }
       }
-      if (fromEnq) await api("/api/enquiries/" + fromEnq.id, { method: "PATCH", body: { status: "Instructed", matter_id: r.id } }).catch(() => {});
+      if (fromEnq && fromEnq.id) await api("/api/enquiries/" + fromEnq.id, { method: "PATCH", body: { status: "Instructed", matter_id: r.id } }).catch(() => {});
       toast(`Matter ${r.ref} opened`); location.hash = "#/matter/" + r.id;
     } catch (err) { toast(err.message, true); }
   };
@@ -1444,6 +1383,8 @@ async function viewMatter(id, tab) {
       { label: "Ask something else…", fn: () => askAssistant(m.id, "") }]); };
   $("#mmore").onclick = (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); showMenu(r.right - 230, r.bottom + 6, [
     { label: "Print cover sheet", fn: () => (location.hash = "#/cover/" + id) },
+    { label: m.following ? "Stop following this matter" : "Follow this matter (alerts on Today)", fn: async () => { const r = await api(`/api/matters/${m.id}/follow`, { method: "POST", body: { on: !m.following } }); m.following = r.following; toast(r.following ? "Following. What others do on this matter shows in your alerts." : "Stopped following"); } },
+    { label: "Ask Vellum about this matter", fn: () => openAsk({ fresh: true }) },
     { label: "Download the whole file (zip)", fn: () => { location.href = `/api/matters/${id}/export.zip`; toast("Downloading every document and the matter details"); } },
     { label: "What's missing from the file?", fn: () => askAssistant(m.id, MISSING_PROMPT) },
     "-",
@@ -3022,6 +2963,294 @@ async function exportCard(box) {
   };
   const poll = async () => { const s = await api("/api/admin/export"); if (!box.isConnected) return; draw(s); if (s.state === "running") setTimeout(poll, 1500); };
   draw(await api("/api/admin/export")); poll();
+}
+
+// ---------- Ask Vellum: ask a question or say a job; every change waits for an OK ----------
+const ICON = {
+  spark: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5l2.1 5.6 5.6 2.1-5.6 2.1L12 17.9l-2.1-5.6-5.6-2.1 5.6-2.1z"/><path d="M19 15.5l.9 2.3 2.3.9-2.3.9-.9 2.3-.9-2.3-2.3-.9 2.3-.9z" opacity=".7"/></svg>`,
+  send: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>`,
+  mic: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>`,
+  clock: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg>`,
+  plus: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`,
+  close: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>`,
+  task: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 6h10M10 12h10M10 18h10"/><path d="m3.5 6 1.5 1.5L7.5 5M3.5 12l1.5 1.5L7.5 11M3.5 18l1.5 1.5L7.5 17"/></svg>`,
+  cal: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M3 9h18M8 2v4M16 2v4"/></svg>`,
+  check: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3 8-8"/><path d="M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9"/></svg>`,
+  bell: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 8 3 8H3s3-1 3-8"/><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/></svg>`,
+  refresh: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.8-4M4 4v4h4M4 13a8 8 0 0 0 14.8 4M20 20v-4h-4"/></svg>`,
+};
+const ASK_IDEAS = ["What needs doing today?", "Which clients haven't heard from us for 3 weeks?", "Add a to-do to chase the payslips on Friday",
+  "Record 30 minutes on Rahul's file: call about his English test", "Who owes us money?", "What's still needed from the client on this matter?"];
+let ASK = { id: null, matter: null, timer: null, last: "" };
+
+function askPanel() {
+  let p = $("#askpanel");
+  if (p) return p;
+  p = document.createElement("aside"); p.id = "askpanel"; p.hidden = true; p.setAttribute("aria-label", "Ask Vellum");
+  p.innerHTML = `<header class="ask-h"><span class="ask-mark">${ICON.spark}</span><b>Ask Vellum</b><span class="grow"></span>
+      <button class="icon" id="askhist" title="Earlier conversations" aria-label="Earlier conversations">${ICON.clock}</button>
+      <button class="icon" id="asknew" title="New conversation" aria-label="New conversation">${ICON.plus}</button>
+      <button class="icon" id="askclose" title="Close (Esc)" aria-label="Close">${ICON.close}</button></header>
+    <div id="askbody" class="ask-body"></div>
+    <form id="askform" class="ask-form" data-nomic><div id="askctx"></div>
+      <div class="ask-in"><textarea id="askq" rows="1" placeholder="Ask anything, or say what you'd like done…"></textarea>
+      <button type="button" class="icon" id="askmic" title="Say it" aria-label="Say it">${ICON.mic}</button>
+      <button class="ask-send" id="asksend" aria-label="Send">${ICON.send}</button></div>
+      <p class="ask-foot">Changes wait for your OK. Nothing is ever sent to a client or the other side. The AI provider doesn't train on your files.</p></form>`;
+  document.body.append(p);
+  const q = $("#askq");
+  const grow = () => { q.style.height = "auto"; q.style.height = Math.min(q.scrollHeight, 180) + "px"; };
+  q.oninput = grow;
+  q.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#askform").requestSubmit(); } };
+  $("#askform").onsubmit = (e) => { e.preventDefault(); const t = q.value.trim(); if (t) { q.value = ""; grow(); askSend(t); } };
+  $("#askclose").onclick = closeAsk;
+  $("#asknew").onclick = () => { ASK.id = null; ASK.matter = askMatterHere(); renderAsk(null); q.focus(); };
+  $("#askhist").onclick = async (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); const list = await api("/api/ask-recent");
+    showMenu(r.left - 200, r.bottom + 6, list.length ? ["Earlier conversations", ...list.map((c) => ({ label: c.title, fn: () => loadAsk(c.id) }))] : ["No earlier conversations"]); };
+  voiceInto($("#askmic"), (t) => askSend(t));
+  return p;
+}
+function askMatterHere() {
+  const m = location.hash.match(/^#\/matter\/(\d+)/);
+  return m && MREF[+m[1]] ? { id: +m[1], ref: MREF[+m[1]] } : null;
+}
+function openAsk({ text = "", fresh = false } = {}) {
+  const p = askPanel();
+  if (fresh || !ASK.id) { if (fresh) ASK.id = null; if (!ASK.id) ASK.matter = askMatterHere(); }
+  p.hidden = false; document.body.classList.add("ask-open");
+  if (ASK.id) loadAsk(ASK.id); else renderAsk(null);
+  if (text) askSend(text); else setTimeout(() => $("#askq").focus(), 50);
+}
+function closeAsk() { const p = $("#askpanel"); if (p) p.hidden = true; document.body.classList.remove("ask-open"); clearTimeout(ASK.timer); }
+async function askSend(text) {
+  askPanel();
+  const body = $("#askbody");
+  body.querySelector(".ask-empty")?.remove();
+  body.insertAdjacentHTML("beforeend", `<div class="am user"><div class="bub">${esc(text)}</div></div><div class="am bot working"><div class="ask-think"><span class="dots3"><i></i><i></i><i></i></span> Thinking…</div></div>`);
+  body.scrollTop = body.scrollHeight;
+  try {
+    const r = await api("/api/ask", { method: "POST", body: { text, chat_id: ASK.id, matter_id: ASK.id ? null : ASK.matter?.id } });
+    ASK.id = r.chat_id; pollAsk();
+  } catch (e) { body.querySelector(".am.working")?.remove(); body.insertAdjacentHTML("beforeend", `<div class="am bot"><div class="ask-err">${esc(e.message)}</div></div>`); }
+}
+async function loadAsk(id) { ASK.id = id; const c = await api("/api/ask/" + id); renderAsk(c); if (c.status === "working") pollAsk(); }
+function pollAsk() {
+  clearTimeout(ASK.timer);
+  ASK.timer = setTimeout(async () => {
+    if (!ASK.id || $("#askpanel")?.hidden) return;
+    try { const c = await api("/api/ask/" + ASK.id); renderAsk(c); if (c.status === "working") pollAsk(); else if (c.status === "idle") refreshAfterAsk(c); } catch { pollAsk(); }
+  }, 900);
+}
+function refreshAfterAsk(c) {
+  // anything Vellum changed shows straight away on the page behind
+  const last = c.messages.filter((m) => m.role === "decision").pop();
+  const key = c.id + ":" + c.messages.length;
+  if (last && last.decision !== "no" && ASK.last !== key) { ASK.last = key; refreshMailCount(); const h = location.hash; if (!/^#\/(new|doc)/.test(h)) route(); }
+}
+function renderAsk(c) {
+  const body = $("#askbody"); if (!body) return;
+  const ctx = $("#askctx");
+  const mt = c ? (c.matter_id ? { id: c.matter_id, ref: MREF[c.matter_id] || "this matter" } : null) : ASK.matter;
+  ctx.innerHTML = mt ? `<span class="ask-chip">About ${esc(mt.ref)}${!c ? `<button type="button" aria-label="Not about this matter">×</button>` : ""}</span>` : "";
+  const x = ctx.querySelector("button"); if (x) x.onclick = () => { ASK.matter = null; renderAsk(null); };
+  if (!c || !c.messages.length) {
+    body.innerHTML = `<div class="ask-empty"><div class="ask-mark big">${ICON.spark}</div><h3>What can I help with?</h3>
+      <p class="muted">Ask about any client, matter, deadline or bill, or tell me a job: add a to-do, record time, move a matter on, chase a client. I'll show you each change before it's made.</p>
+      <div class="ask-ideas">${(mt ? ["What's still needed from the client on this matter?", "Summarise where this matter stands", "Add a to-do on this matter for Friday"] : ASK_IDEAS.filter((t) => !/this matter/.test(t))).slice(0, 5).map((t) => `<button type="button" class="ask-idea">${esc(t)}</button>`).join("")}</div></div>`;
+    body.querySelectorAll(".ask-idea").forEach((b) => (b.onclick = () => askSend(b.textContent)));
+    return;
+  }
+  const out = c.messages.map((m) => {
+    if (m.role === "user") return `<div class="am user"><div class="bub">${esc(m.text)}</div></div>`;
+    if (m.role === "decision") return `<div class="am sys ${m.decision === "no" ? "no" : "yes"}">${m.decision === "no" ? "Cancelled" : "Approved"}: ${m.summaries.map(esc).join("; ")}</div>`;
+    const ui = (m.ui || []).map((b, i) => b.href ? `<a class="btn secondary small" href="${esc(b.href)}" data-pre="${b.prefill ? esc(JSON.stringify(b.prefill)) : ""}">${esc(b.label)}</a>`
+      : `<button type="button" class="secondary small" data-do="${esc(b.do)}" data-mid="${b.matter_id}" data-client="${esc(b.client || "")}">${esc(b.label)}</button>`).join("");
+    const made = (m.made || []).map((d) => `<a class="ask-doc" href="#/doc/${d.id}">${ICON.check} ${esc(d.filename)}</a>`).join("");
+    return `<div class="am bot">${m.steps && m.steps.length ? `<details class="ask-steps"><summary>${m.steps.length} step${m.steps.length === 1 ? "" : "s"}</summary><ul>${m.steps.map((s) => `<li>${esc(s)}</li>`).join("")}</ul></details>` : ""}
+      <div class="md">${renderMd(m.text) || `<p class="muted">Done.</p>`}</div>${made ? `<div class="ask-made">${made}</div>` : ""}${ui ? `<div class="ask-ui">${ui}</div>` : ""}</div>`;
+  }).join("");
+  const working = c.status === "working" ? `<div class="am bot working"><div class="ask-think"><span class="dots3"><i></i><i></i><i></i></span> ${esc(c.progress.length ? c.progress[c.progress.length - 1] : "Thinking…")}</div></div>` : "";
+  const pending = c.status === "waiting" ? `<div class="ask-approve"><div class="aa-h">${ICON.check} Vellum would like to:</div><ul>${c.pending.map((s) => `<li>${esc(s)}</li>`).join("")}</ul>
+      <div class="aa-btns"><button type="button" data-dec="once">Approve</button><button type="button" class="secondary" data-dec="all">Approve all in this chat</button><button type="button" class="link" data-dec="no">Cancel</button></div></div>` : "";
+  const err = c.error ? `<div class="am bot"><div class="ask-err">${esc(c.error)}</div></div>` : "";
+  body.innerHTML = out + working + pending + err + (c.status === "idle" && c.cost_gbp ? `<div class="ask-cost">AI cost for this conversation: about £${c.cost_gbp.toFixed(2)}</div>` : "");
+  body.querySelectorAll("[data-dec]").forEach((b) => (b.onclick = async () => {
+    body.querySelectorAll("[data-dec]").forEach((x) => (x.disabled = true));
+    try { await api(`/api/ask/${c.id}/decide`, { method: "POST", body: { decision: b.dataset.dec } }); pollAsk(); } catch (e) { toast(e.message, true); }
+  }));
+  body.querySelectorAll("[data-do]").forEach((b) => (b.onclick = () => { const m = { id: +b.dataset.mid, client: { name: b.dataset.client } }; b.dataset.do === "chase" ? chaseClient(m) : updateClient(m); }));
+  body.querySelectorAll("a[data-pre]").forEach((a) => a.dataset.pre && (a.onclick = () => sessionStorage.setItem("fromEnquiry", a.dataset.pre)));
+  $("#asksend").disabled = c.status !== "idle";
+  body.scrollTop = body.scrollHeight;
+}
+// a microphone button that types what's said (spoken words are turned into text on Vellum's own server)
+function voiceInto(btn, done) {
+  let rec = null, chunks = [];
+  btn.onclick = async () => {
+    if (rec) { rec.stop(); return; }
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch { return toast("Allow the microphone when the browser asks.", true); }
+    chunks = []; rec = new MediaRecorder(stream);
+    rec.ondataavailable = (e) => chunks.push(e.data);
+    rec.onstop = async () => {
+      stream.getTracks().forEach((t) => t.stop()); rec = null; btn.classList.remove("rec"); btn.disabled = true;
+      const fd = new FormData(); fd.append("audio", new Blob(chunks, { type: chunks[0]?.type || "audio/webm" }), "q.webm");
+      try { const r = await api("/api/voice/text", { method: "POST", body: fd }); if (r.text) done(r.text.trim()); else toast("Didn't catch that.", true); } catch (e) { toast(e.message, true); }
+      btn.disabled = false;
+    };
+    rec.start(); btn.classList.add("rec"); toast("Listening… press the microphone again when you've finished");
+  };
+}
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "j") { e.preventDefault(); if (!ME) return; $("#askpanel") && !$("#askpanel").hidden ? closeAsk() : openAsk(); }
+  if (e.key === "Escape" && $("#askpanel") && !$("#askpanel").hidden && !document.querySelector(".modal-back")) closeAsk();
+});
+
+// ---------- the top bar: create anything, alerts, Ask Vellum ----------
+function topActions() {
+  if ($("#topacts")) return;
+  const box = document.createElement("div"); box.id = "topacts"; box.className = "top-acts";
+  box.innerHTML = `<button class="icon top-ic" id="tcreate" title="Create" aria-label="Create">${ICON.plus}</button>
+    <button class="icon top-ic" id="tbell" title="Alerts" aria-label="Alerts">${ICON.bell}<b class="navcount" id="alertcount" hidden></b></button>
+    <button class="top-ask" id="task" title="Ask Vellum (Ctrl J)">${ICON.spark}<span>Ask Vellum</span></button>`;
+  $("#topbar").append(box);
+  $("#task").onclick = () => ($("#askpanel") && !$("#askpanel").hidden ? closeAsk() : openAsk());
+  $("#tbell").onclick = () => { TODAY.side = "alerts"; if (location.hash === "#/" || location.hash === "") viewToday(); else location.hash = "#/"; };
+  $("#tcreate").onclick = (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); showMenu(r.right - 240, r.bottom + 6, [
+    { label: "New matter", fn: () => (location.hash = "#/new") },
+    { label: "New enquiry", fn: () => newEnquiry() },
+    { label: "New to-do", fn: () => quickTodo() },
+    { label: "Record time", fn: () => pickMatterThen((id) => quickTime({ id })) },
+    { label: "Upload documents to a matter", fn: () => pickMatterThen((id) => (location.hash = "#/matter/" + id)) },
+    "-", { label: "Ask Vellum to do something…", fn: () => openAsk() }]); };
+}
+async function refreshAlertCount() { try { const r = await api("/api/alerts"); const b = $("#alertcount"); if (b) { b.hidden = !r.unread; b.textContent = r.unread > 9 ? "9+" : r.unread; } } catch {} }
+function quickTodo(prefill = {}) {
+  const b = openModal("New to-do", `<form class="form" id="qtd">
+    <label>What needs doing?</label><input name="title" required value="${esc(prefill.title || "")}">
+    <div class="row"><div><label>Due</label><input type="date" name="due_date" value="${esc(prefill.due_date || "")}"></div>
+      <div><label>For</label><select name="assigned_to" id="qtdwho"><option>${esc(ME.name)}</option></select></div></div>
+    <label>Matter <span class="muted">(optional)</span></label><input id="qtdm" placeholder="Type a client or reference" autocomplete="off"><div class="pick" id="qtdml"></div>
+    <label class="tick" style="margin-top:10px"><input type="checkbox" name="urgent"> Urgent</label>
+    <div class="modal-foot"><button>Add</button></div></form>`);
+  const f = b.querySelector("#qtd"); const getM = matterPicker(b.querySelector("#qtdm"), b.querySelector("#qtdml"));
+  api("/api/people").then((ps) => { f.assigned_to.innerHTML = ps.map((p) => `<option ${p === ME.name ? "selected" : ""}>${esc(p)}</option>`).join(""); }).catch(() => {});
+  f.title.focus();
+  f.onsubmit = async (e) => { e.preventDefault();
+    try { await api("/api/tasks", { method: "POST", body: { title: f.title.value, due_date: f.due_date.value || null, assigned_to: f.assigned_to.value, matter_id: getM() || prefill.matter_id || null, urgent: f.urgent.checked } });
+      closeModal(); toast("Added to the to-do list"); refreshMailCount(); if (!location.hash || location.hash === "#/" || location.hash.startsWith("#/todo")) route(); } catch (err) { toast(err.message, true); } };
+}
+
+// ---------- Today: Ask Vellum, priorities, your tasks, alerts and the firm feed ----------
+let TODAY = { tab: "priorities", side: "alerts", at: 0 };
+function prCard(x) {
+  const t0 = today();
+  const ic = x.kind === "task" ? ICON.task : x.kind === "check" ? ICON.check : ICON.cal;
+  const when = x.late ? `<b class="owed">${x.late}d overdue</b>` : x.due === t0 ? `<b class="due-today">Due today</b>` : x.due ? esc(remDue(x.due)) : "";
+  const meta = [when, x.time ? `At ${esc(x.time)}` : "", x.ref ? `<a href="#/matter/${x.matter_id}">${esc(x.ref)} — ${esc(x.client || "")}${x.matter_title ? ": " + esc(x.matter_title) : ""}</a>` : "",
+    x.by ? `From ${esc(x.by.replace(/ \((Assistant|Ask Vellum)\)$/, ""))}` : ""].filter(Boolean).join(" · ");
+  const act = x.task_id ? `<button class="secondary small" data-done="${x.task_id}">Mark complete</button>`
+    : x.kind === "check" ? `<a class="btn secondary small" href="#/check">Check them</a>` : x.matter_id ? `<a class="btn secondary small" href="#/matter/${x.matter_id}">Open</a>` : `<a class="btn secondary small" href="#/calendar">Open</a>`;
+  return `<div class="pcard ${x.late ? "late" : x.due === t0 || x.urgent ? "soon" : ""}" ${x.task_id ? `data-task="${x.task_id}"` : ""}>
+    <div class="pc-ic">${ic}</div>
+    <div class="pc-body"><div class="pc-title">${x.kind === "deadline" || x.kind === "keydate" ? `<span class="pc-star" title="Key date">★</span>` : ""}${esc(x.title)}${x.urgent && !x.late && x.kind === "task" ? ` <span class="pill bad">Urgent</span>` : ""}</div>
+      ${x.detail ? `<div class="pc-detail">${esc(x.detail)}</div>` : ""}<div class="pc-meta">${meta}</div></div>
+    <div class="pc-act">${act}${x.task_id ? `<button class="dots" data-tmenu="${x.task_id}" aria-label="More">⋯</button>` : ""}</div></div>`;
+}
+async function viewToday() {
+  const t0 = today();
+  const [pr, d, todo, cc, enq, al] = await Promise.all([api("/api/today"), api("/api/dashboard"), api("/api/todo"),
+    api("/api/clientcare/due").catch(() => ({ updates: [], chasers: [] })), api("/api/enquiries?status=open").catch(() => ({ items: [] })), api("/api/alerts").catch(() => ({ items: [], unread: 0 }))]);
+  TODAY.at = Date.now();
+  const h = new Date().getHours();
+  const enqDue = enq.items.filter((e) => e.follow_up && e.follow_up <= t0 && (!e.assigned_to || e.assigned_to === ME.name));
+  const loop = [...cc.chasers.map((x) => ({ ...x, kind: "chase" })), ...cc.updates.filter((u) => !cc.chasers.some((x) => x.id === u.id)).map((x) => ({ ...x, kind: "update" }))];
+  const mineOpen = todo.tasks.length;
+  app.innerHTML = `<div class="today2">
+    <div class="tdh"><h1>Good ${h < 12 ? "morning" : h < 18 ? "afternoon" : "evening"}, ${esc(ME.name.split(" ")[0])}</h1>
+      <p class="sub" style="margin:0">${new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}</p></div>
+    <form class="askbar" id="askbar" data-nomic><span class="ask-mark">${ICON.spark}</span><input id="askbarq" autocomplete="off" placeholder="Ask Vellum anything, or say what you'd like to do…">
+      <button type="button" class="icon" id="askbarmic" title="Say it" aria-label="Say it">${ICON.mic}</button><button class="ask-send" aria-label="Ask">${ICON.send}</button></form>
+    <div class="ask-ideas inline">${ASK_IDEAS.slice(0, 4).map((t) => `<button type="button" class="ask-idea">${esc(t)}</button>`).join("")}</div>
+    ${d.reconciliation_due && d.reconciliation_due.length ? `<div class="warnbox tdwarn"><b>Client account reconciliation is due.</b> It's required at least every 5 weeks. <a href="#/accounts">Do it now</a></div>` : ""}
+    <div class="td-tabs"><button data-tt="priorities" class="${TODAY.tab === "priorities" ? "on" : ""}">Priorities</button><button data-tt="tasks" class="${TODAY.tab === "tasks" ? "on" : ""}">Your to-dos (${mineOpen})</button></div>
+    <div class="td2">
+      <div class="td-main" id="tdmain"></div>
+      <aside class="td-side">
+        <section class="tdcard side-tabs"><header><div class="seg mini">${[["alerts", `Alerts${al.unread ? ` <b class="navcount">${al.unread}</b>` : ""}`], ...(ME.role === "admin" ? [["feed", "Firm feed"]] : [])].map(([k, l]) => `<button data-st="${k}" class="${TODAY.side === k ? "on" : ""}">${l}</button>`).join("")}</div></header>
+          <div id="tdside" class="alert-list"></div></section>
+        <section class="tdcard"><header><h2>Keep clients in the loop</h2>${loop.length > 6 ? `<span class="muted small">${loop.length} matters</span>` : ""}</header>
+          ${loop.length ? loop.slice(0, 6).map((x) => `<div class="loop-row"><a href="#/matter/${x.id}" class="grow"><div>${esc(x.client)}</div>
+              <div class="muted">${x.kind === "chase" ? `Still waiting for ${x.items} document${x.items === 1 ? "" : "s"} · asked ${daysAgo(x.days)}` : `No news for ${x.days} days${x.stage ? " · " + esc(x.stage) : ""}`}</div></a>
+              <button class="secondary small" data-loop="${x.kind}" data-mid="${x.id}" data-client="${esc(x.client)}">${x.kind === "chase" ? "Chase" : "Update"}</button></div>`).join("")
+            : `<p class="empty-note">Every client has heard from us in the last ${cc.update_every_days || 21} days.</p>`}</section>
+        ${enqDue.length ? `<section class="tdcard"><header><h2>Enquiries to follow up</h2><a href="#/enquiries">All enquiries</a></header>
+          ${enqDue.slice(0, 6).map((e) => `<a class="owe-row" data-enq="${e.id}"><div><div>${esc(e.name)}</div><div class="muted">${esc(e.matter_type || "Not sure yet")} · ${e.status === "Quoted" ? "quoted " + (e.quote_total_pence ? money(e.quote_total_pence) : "") : "no quote yet"}</div></div><span class="muted small">${remDue(e.follow_up)}</span></a>`).join("")}</section>` : ""}
+        <section class="tdcard"><header><h2>Who owes money</h2>${d.total_owed > 0 ? `<b class="owed">${money(d.total_owed)}</b>` : ""}</header>
+          ${d.unpaid.length ? d.unpaid.slice(0, 6).map((m) => `<a class="owe-row" href="#/matter/${m.id}/accounts"><div><div>${esc(m.client)}</div><div class="muted">${esc(m.ref)} · ${esc(m.matter_type || m.title)}</div></div><b>${money(m.owed)}</b></a>`).join("")
+            + (d.unpaid.length > 6 ? `<a class="muted small" href="${ME.role === "admin" ? "#/reports" : "#/matters"}" style="display:block;margin:8px 0 0">and ${d.unpaid.length - 6} more</a>` : "") : `<p class="empty-note">Everyone has paid.</p>`}</section>
+      </aside></div></div>`;
+  // Ask Vellum
+  const af = $("#askbar");
+  af.onsubmit = (e) => { e.preventDefault(); const t = $("#askbarq").value.trim(); if (!t) return openAsk(); $("#askbarq").value = ""; openAsk({ text: t, fresh: true }); };
+  voiceInto($("#askbarmic"), (t) => openAsk({ text: t, fresh: true }));
+  app.querySelectorAll(".ask-ideas .ask-idea").forEach((b) => (b.onclick = () => openAsk({ text: b.textContent, fresh: true })));
+  // main column
+  const main = $("#tdmain");
+  const drawMain = () => {
+    if (TODAY.tab === "tasks") {
+      const groups = [["Overdue", (t) => t.due_date && t.due_date < t0], ["Today", (t) => t.due_date === t0], ["Next 7 days", (t) => t.due_date && t.due_date > t0 && t.due_date <= new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10)],
+        ["Later", (t) => t.due_date && t.due_date > new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10)], ["No date", (t) => !t.due_date]];
+      main.innerHTML = `<form class="td-add" id="tdadd" data-nomic><span class="rcheck ghost"></span><input name="title" placeholder="Add a to-do and press Enter" autocomplete="off"><input type="date" name="due_date" title="Due date"></form>
+        ${groups.map(([label, fn]) => { const ts = todo.tasks.filter(fn); return ts.length ? `<h3 class="td-grp ${label === "Overdue" ? "owed" : ""}">${label} <span class="cnt">${ts.length}</span></h3>${ts.map((t) => `<div class="mini-rem ${t.due_date && t.due_date < t0 ? "late" : ""}" data-id="${t.id}"><button class="rcheck" style="--c:var(--accent)" aria-label="Done"></button>
+          <div class="grow"><div>${esc(t.title)}${t.urgent ? ` <span class="pill bad">Urgent</span>` : ""}</div><div class="muted">${t.due_date ? remDue(t.due_date) : ""}${t.client ? ` · <a href="#/matter/${t.matter_id}">${esc(t.client)}</a>` : ""}</div></div></div>`).join("")}` : ""; }).join("")
+        || `<p class="empty-note">Nothing on your list.</p>`}<p><a href="#/todo">Open the full to-do list</a></p>`;
+      const tf = $("#tdadd"); tf.onsubmit = async (e) => { e.preventDefault(); if (!tf.title.value.trim()) return;
+        await api("/api/tasks", { method: "POST", body: { title: tf.title.value, due_date: tf.due_date.value || null } }); toast("Added"); refreshMailCount(); viewToday(); };
+      main.querySelectorAll(".mini-rem").forEach((el) => (el.querySelector(".rcheck").onclick = async () => {
+        el.classList.add("ticked"); await api("/api/tasks/" + el.dataset.id, { method: "PATCH", body: { done: 1 } }); setTimeout(() => { el.remove(); refreshMailCount(); }, 500); }));
+      return;
+    }
+    const ago = () => { const s = Math.round((Date.now() - TODAY.at) / 1000); return s < 60 ? "just now" : `${Math.round(s / 60)} min ago`; };
+    main.innerHTML = `<div class="pr-head"><h2>Top priority <span class="cnt">${pr.top.length}</span></h2><button class="chip-btn" id="prref" title="Refresh">Last update: ${ago()} ${ICON.refresh}</button></div>
+      ${pr.top.length ? pr.top.map(prCard).join("") : `<div class="pr-clear">${ICON.check}<div><b>You're clear.</b><div class="muted">Nothing overdue, due today or urgent.</div></div></div>`}
+      <div class="pr-head"><h2>Upcoming <span class="cnt">${pr.upcoming.length}</span></h2><a href="#/calendar" class="small">Calendar</a></div>
+      ${pr.upcoming.length ? pr.upcoming.slice(0, 12).map(prCard).join("") : `<p class="empty-note">Nothing else in the next 7 days.</p>`}`;
+    $("#prref").onclick = () => viewToday();
+    main.querySelectorAll("[data-done]").forEach((b) => (b.onclick = async () => { const card = b.closest(".pcard"); card.classList.add("gone");
+      await api("/api/tasks/" + b.dataset.done, { method: "PATCH", body: { done: 1 } }); toast("Marked complete"); refreshMailCount(); setTimeout(() => card.remove(), 300); }));
+    main.querySelectorAll("[data-tmenu]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); const id = b.dataset.tmenu; const r = b.getBoundingClientRect();
+      const move = (days) => async () => { const dd = new Date(Date.now() + days * 864e5).toISOString().slice(0, 10); await api("/api/tasks/" + id, { method: "PATCH", body: { due_date: dd } }); toast("Moved to " + remDue(dd)); viewToday(); };
+      const mon = (() => { const x = new Date(); const add = ((8 - x.getDay()) % 7) || 7; return add; })();
+      showMenu(r.right - 230, r.bottom + 4, [{ label: "Move to tomorrow", fn: move(1) }, { label: "Move to next Monday", fn: move(mon) }, { label: "Move a week on", fn: move(7) },
+        { label: "Give to someone else…", fn: async () => { const ps = await api("/api/people"); const who = prompt("Give it to (" + ps.join(", ") + "):"); const p = who && ps.find((x) => x.toLowerCase().startsWith(who.trim().toLowerCase()));
+          if (who && !p) return toast("No one by that name", true); if (p) { await api("/api/tasks/" + id, { method: "PATCH", body: { assigned_to: p } }); toast("Given to " + p); viewToday(); } } },
+        "-", { label: "Not needed", danger: true, fn: async () => { await api(`/api/tasks/${id}/dismiss`, { method: "POST" }); viewToday(); } }]); }));
+  };
+  drawMain();
+  app.querySelectorAll("[data-tt]").forEach((b) => (b.onclick = () => { TODAY.tab = b.dataset.tt; app.querySelectorAll("[data-tt]").forEach((x) => x.classList.toggle("on", x === b)); drawMain(); }));
+  // alerts and the firm feed
+  const side = $("#tdside");
+  const ago = (at) => { const s = (Date.now() - new Date(at.replace(" ", "T") + "Z")) / 1000; return s < 3600 ? `${Math.max(1, Math.round(s / 60))}m` : s < 86400 ? `${Math.round(s / 3600)}h` : `${Math.round(s / 86400)}d`; };
+  const row = (a) => `<div class="al ${a.new ? "new" : ""}">${a.ref ? `<a class="al-m" href="#/matter/${a.matter_id}">${esc(a.ref)}: ${esc(a.client || "")}${a.matter_title ? " · " + esc(a.matter_title) : ""}</a>` : ""}
+      <span class="al-t">${ago(a.at)}</span><div class="al-h">${a.enquiry_id ? `<a data-enq="${a.enquiry_id}">${esc(a.title)}</a>` : a.matter_id ? `<a href="#/matter/${a.matter_id}">${esc(a.title)}</a>` : esc(a.title)}</div>
+      <div class="al-x">${esc(a.text)}</div>${a.detail ? `<div class="muted small">${esc(a.detail)}</div>` : ""}</div>`;
+  const drawSide = async () => {
+    if (TODAY.side === "feed" && ME.role === "admin") {
+      const f = await api("/api/feed");
+      side.innerHTML = f.length ? f.slice(0, 40).map(row).join("") : `<p class="empty-note">Nothing yet.</p>`;
+    } else {
+      side.innerHTML = al.items.length ? al.items.slice(0, 25).map(row).join("") + `<p class="muted small al-help">Shows what others do on matters you run or follow. Follow any matter from its ⋯ menu.</p>`
+        : `<p class="empty-note">No alerts. When someone else adds documents, files emails or gives you work on your matters, it shows here.</p>`;
+      if (al.unread) setTimeout(() => api("/api/alerts/seen", { method: "POST" }).then(refreshAlertCount), 1500);
+    }
+    side.querySelectorAll("[data-enq]").forEach((a) => (a.onclick = async () => { TYPES = TYPES || await api("/api/matter-types"); openEnquiry(+a.dataset.enq); }));
+  };
+  drawSide();
+  app.querySelectorAll("[data-st]").forEach((b) => (b.onclick = () => { TODAY.side = b.dataset.st; app.querySelectorAll("[data-st]").forEach((x) => x.classList.toggle("on", x === b)); drawSide(); }));
+  app.querySelectorAll("[data-loop]").forEach((b) => (b.onclick = () => { const m = { id: +b.dataset.mid, client: { name: b.dataset.client } };
+    b.dataset.loop === "chase" ? chaseClient(m) : updateClient(m); }));
+  app.querySelectorAll(".td-side [data-enq]").forEach((a) => (a.onclick = async () => { TYPES = TYPES || await api("/api/matter-types"); openEnquiry(+a.dataset.enq); }));
 }
 
 boot();

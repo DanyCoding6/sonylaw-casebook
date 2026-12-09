@@ -11,7 +11,8 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, crypto, bundles, ai, commands, ocr, backup, search, emails, migrate, practice, accounts, voice, lawupdates, mailsync, assistant, playbook, whatsapp, officeaddin, workspace, currency, deadlines, clientcare, enquiries
+from . import db, crypto, bundles, ai, commands, ocr, backup, search, emails, migrate, practice, accounts, voice, lawupdates, mailsync, assistant, playbook, whatsapp, officeaddin, workspace, currency, deadlines, clientcare, enquiries, today
+from . import ask as askv
 from . import export as exporter
 from . import currency as currency_mod
 from . import mcpserver, xero, compliance, address
@@ -36,6 +37,8 @@ def _startup():
     compliance.init()
     clientcare.init()
     enquiries.init()
+    today.init()
+    askv.init()
     if os.environ.get("CASEBOOK_NO_WARMUP") != "1":
         voice.warm_up()
     mcpserver.init()
@@ -46,6 +49,8 @@ def _startup():
     assistant.H.update(matter_record=lambda mid: _matter_record(mid), payload=lambda d: _doc_payload(d),
                        store_document=_assistant_store, search=search.search,
                        cards=workspace.card_rows)
+    askv.H.update(dashboard=lambda u: dashboard(u), rate=user_rate, enquiry_add=lambda body, u: add_enquiry(body, u),
+                  matter_money=_ask_money)
     for d in db.rows("SELECT id, filename, mime FROM documents WHERE category IS NULL OR category=''"):
         db.run("UPDATE documents SET category=? WHERE id=?", guess_folder(d["filename"], d["mime"]), d["id"])
     import threading
@@ -1253,6 +1258,7 @@ def get_matter(mid: int, u=Depends(user)):
     m["complaints"] = db.rows("SELECT * FROM complaints WHERE matter_id=? ORDER BY received DESC", mid)
     m["reviews"] = compliance.reviews(mid)
     m["progress"] = clientcare.progress(m)
+    m["following"] = today.following(u["id"], mid) if u else False
     m["wip"] = sum(round(t["minutes"] / 60 * (t["rate_pence"] or user_rate(t["user_name"]))) for t in m["time"] if not t["invoice_id"])
     m["banks_ready"] = bool(db.one("SELECT 1 FROM bank_accounts WHERE kind='client'")) and \
         bool(db.one("SELECT 1 FROM bank_accounts WHERE kind='office'"))
@@ -3141,6 +3147,108 @@ def export_matter(mid: int, u=Depends(user)):
     db.audit(u["username"], "matter_exported", mid, m["ref"])
     return Response(exporter.matter_zip(mid), media_type="application/zip",
                     headers={"Content-Disposition": f'attachment; filename="{_safe_name(m["ref"])} - whole file.zip"'})
+
+
+# ---------------- Today: priorities, alerts, firm feed; following matters ----------------
+
+@app.get("/api/today")
+def today_view(u=Depends(user)):
+    mine = [r for r in _tocheck_rows() if (r.get("created_by") or "").startswith(u["name"])]
+    return today.priorities(u, len(mine))
+
+
+@app.get("/api/alerts")
+def alerts_view(u=Depends(user)):
+    return today.alerts(u)
+
+
+@app.post("/api/alerts/seen")
+def alerts_seen(u=Depends(user)):
+    today.mark_seen(u["id"])
+    return {"ok": True}
+
+
+@app.get("/api/feed")
+def firm_feed(u=Depends(admin)):
+    return today.feed()
+
+
+@app.post("/api/matters/{mid}/follow")
+def follow_matter(mid: int, body: dict, u=Depends(user)):
+    matter_or_404(mid)
+    today.follow(u["id"], mid, bool(body.get("on", True)))
+    return {"ok": True, "following": today.following(u["id"], mid)}
+
+
+# ---------------- Ask Vellum: questions and everyday jobs, every change approved first ----------------
+
+def _ask_money(mid: int, u) -> str:
+    m = get_matter(mid, u)
+    return (f"Matter id={mid} {m['ref']} ({m['client']['name']}): owes £{m['owed'] / 100:,.2f}; client money held £{m['client_money'] / 100:,.2f}; "
+            f"unbilled time £{m['wip'] / 100:,.2f}; billed so far £{m['billed'] / 100:,.2f}"
+            + (f"; fee estimate £{m['fee_estimate_pence'] / 100:,.2f}" if m.get("fee_estimate_pence") else ""))
+
+
+def _ask_chat(cid: int, u):
+    c = db.one("SELECT * FROM ask_chats WHERE id=?", cid)
+    if not c or c["user_id"] != u["id"]:
+        raise HTTPException(404, "Not found")
+    return c
+
+
+@app.post("/api/ask")
+def ask_start(body: AskIn, u=Depends(user)):
+    if not ai.available():
+        raise HTTPException(400, "AI is switched off: an administrator adds the AI key in Settings › AI and connections.")
+    text = body.text.strip()
+    if not text:
+        raise HTTPException(400, "Type or say what you'd like")
+    if body.chat_id:
+        cid = _ask_chat(body.chat_id, u)["id"]
+    else:
+        if body.matter_id:
+            matter_or_404(body.matter_id)
+        cid = db.run("INSERT INTO ask_chats(user_id, matter_id) VALUES (?,?)", u["id"], body.matter_id)
+    try:
+        askv.start(cid, text[:8000], u)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    db.audit(u["username"], "ask_asked", body.matter_id, text[:200])
+    return {"chat_id": cid}
+
+
+@app.get("/api/ask/{cid}")
+def ask_get(cid: int, u=Depends(user)):
+    _ask_chat(cid, u)
+    return askv.view(cid)
+
+
+@app.post("/api/ask/{cid}/decide")
+def ask_decide(cid: int, body: dict, u=Depends(user)):
+    _ask_chat(cid, u)
+    d = body.get("decision")
+    if d not in ("once", "all", "no"):
+        raise HTTPException(400, "Choose approve, approve all or cancel")
+    try:
+        askv.decide(cid, d, u)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+@app.get("/api/ask-recent")
+def ask_recent(u=Depends(user)):
+    return db.rows("SELECT id, title, status, matter_id, updated_at, cost_gbp FROM ask_chats WHERE user_id=? AND title IS NOT NULL ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 20", u["id"])
+
+
+@app.delete("/api/ask/{cid}")
+def ask_delete(cid: int, u=Depends(user)):
+    c = _ask_chat(cid, u)
+    if c["status"] == "working":
+        raise HTTPException(400, "Wait until it has finished")
+    db.run("DELETE FROM ask_msgs WHERE chat_id=?", cid)
+    db.run("DELETE FROM ask_chats WHERE id=?", cid)
+    return {"ok": True}
 
 
 app.include_router(mcpserver.router)
