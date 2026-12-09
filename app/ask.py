@@ -42,6 +42,13 @@ Answer questions and do everyday jobs using the tools. Work like a capable, care
 - You cannot send emails, letters or messages, file anything with a court or the Home Office, or delete anything. To tell a
   client something, use draft_client_update: it prepares the message for staff to check and send themselves.
 - Longer written work (letters, statements, forms, advice) goes through write_document and waits in To check.
+- Files on the person's own computer (not in Vellum): search_this_computer shows a button that searches it.
+- Reusing earlier work: when someone asks to take something from a document on another matter or another client's file
+  (e.g. "find Jeffrey's cover letter and use its suitability section for this client"), find that document with find
+  (e.g. "Jeffrey cover letter"; matter_overview of the earlier matter if find misses it). If several fit, take the one the
+  person described (date, type, matter) and say which you used; ask only if you really can't tell. Then call
+  adapt_earlier_work. It checks the law is still current, rewrites the part for this client from this file, and leaves the
+  earlier document where it is. Never copy the earlier document onto this matter or paste its text into write_document.
 - UK law, plain British English. Never invent a case or citation: write [authority needed].
 - Reply briefly and plainly. Link matters like [IMM-260001](#/matter/12) and to-do lists like [To-do](#/todo).
   Use short bullet lists, not long paragraphs. Don't repeat what an Approve card already shows.
@@ -84,6 +91,15 @@ TOOLS = [
      "input_schema": _s({"matter_id": _MID})},
     {"name": "write_document", "description": "Save a new Word document on a matter (in Drafts), written in simple Markdown. It waits in To check for a person.",
      "input_schema": _s({"matter_id": _MID, "filename": {"type": "string"}, "content": {"type": "string"}}, ["matter_id", "filename", "content"])},
+    {"name": "search_this_computer", "description": "Look for a file on the person's own computer, not just in Vellum (e.g. a bank statement saved in Downloads or a client folder on the desktop). Vellum's server can't see their computer, so this shows a button that runs the search on it and lists what it finds, to open or add to a matter. Use it when they say 'on my computer' or 'anywhere', or when find found nothing in Vellum and they want it found.",
+     "input_schema": _s({"query": {"type": "string", "description": "What to look for, in the person's words, e.g. \"Amira's bank statement November\""},
+                         "matter_id": {"type": "integer", "description": "The matter it's for, if known (to add the file to it)"}}, ["query"])},
+    {"name": "adapt_earlier_work", "description": "Reuse part of a document from another matter (e.g. the suitability section of an old cover letter) for this matter. Vellum reads the earlier document (it stays where it is), checks every rule it relies on against GOV.UK as at the planned application date or today, rewrites the part for this client using this matter's file, and saves the result in Drafts for checking, with a list of what changed in the law. Takes a minute or two.",
+     "input_schema": _s({"earlier_document_id": {"type": "integer", "description": "The earlier document's id (from find)"},
+                         "matter_id": {"type": "integer", "description": "The matter to write it for"},
+                         "part": {"type": "string", "description": "Which part to reuse, in the person's words, e.g. 'the suitability section'. Empty for the whole document."},
+                         "instructions": {"type": "string", "description": "Anything else the person asked for"}},
+                        ["earlier_document_id", "matter_id"])},
     {"name": "draft_client_update", "description": "Prepare a plain-English update for the client at the matter's current stage (or a chaser for outstanding documents). Staff check it and send it themselves from Vellum.",
      "input_schema": _s({"matter_id": _MID, "chaser": {"type": "boolean"}}, ["matter_id"])},
     {"name": "open_page", "description": "Offer a button that opens a page in Vellum: a matter, the new matter form (prefilled), to-do, calendar, enquiries, accounts, reports.",
@@ -327,6 +343,29 @@ def _read(name, a, u, chat):
         return playbook.text_for(m["area"] if m else None, m["matter_type"] if m else None) or "No firm instructions written yet."
     if name == "write_document":
         return assistant.run_tool("write_document", a, {"who": who, "made": chat["made"]})
+    if name == "search_this_computer":
+        q = (a.get("query") or "").strip()[:200]
+        if not q:
+            raise ValueError("Say what to look for.")
+        mid = a.get("matter_id")
+        if mid:
+            _matter(mid)
+        chat["ui"].append({"label": f"Search this computer for “{q}”", "do": "pcsearch", "query": q, "matter_id": mid})
+        return "A button under your reply runs the search on this computer (Vellum can't see it from here). Tell the person to press it."
+    if name == "adapt_earlier_work":
+        from . import reuse
+        r = reuse.adapt(int(a["earlier_document_id"]), int(a["matter_id"]), a.get("part") or "", a.get("instructions") or "", who, hid)
+        src = r["source"]
+        if not r["found"]:
+            return f"Nothing saved. {r['note']} (earlier document id={src['id']} '{src['filename']}' on {src['ref']})"
+        chat["made"].append({"id": r["id"], "filename": r["filename"], "matter_id": r["matter_id"]})
+        lines = [f"Saved as document id={r['id']} '{r['filename']}' in Drafts (it waits in To check). Based on "
+                 f"'{src['filename']}' on {src['ref']}, which was only read, not copied. {r['note']}"]
+        if r["law_changes"]:
+            lines.append("What changed in the law: " + "; ".join(f"{x['before']} -> {x['now']}" for x in r["law_changes"][:8]))
+        if r["to_check"]:
+            lines.append(f"{len(r['to_check'])} point(s) to check are listed at the end of the draft, e.g. " + "; ".join(r["to_check"][:3]))
+        return "\n".join(lines)
     if name == "draft_client_update":
         m = _matter(a["matter_id"])
         c = db.one("SELECT * FROM clients WHERE id=?", m["client_id"])
@@ -501,7 +540,9 @@ def _label(name, a):
             "client_progress": lambda: "Checking the client's progress", "clients_to_update": lambda: "Checking who needs an update",
             "money": lambda: "Checking the money", "time_recorded": lambda: "Adding up time", "enquiries": lambda: "Checking enquiries",
             "how_we_work": lambda: "Reading how the firm works", "write_document": lambda: f"Writing {a.get('filename', 'a draft')}",
-            "draft_client_update": lambda: "Drafting a message for the client"}.get(name, lambda: "")()
+            "draft_client_update": lambda: "Drafting a message for the client",
+            "search_this_computer": lambda: "Getting a computer search ready",
+            "adapt_earlier_work": lambda: f"Checking today's rules and rewriting {a.get('part') or 'it'} for this client"}.get(name, lambda: "")()
 
 
 def history(cid):

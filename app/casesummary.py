@@ -329,15 +329,15 @@ def start(mid: int, trigger: str, who: str, wait: bool = False) -> int:
 
 # ---------- writing it ----------
 
-def _payloads(docs: list[dict]) -> tuple[list[dict], list[str]]:
+def _payloads(docs: list[dict], budget: int = TEXT_BUDGET) -> tuple[list[dict], list[str]]:
     from . import crypto
     texts, out, notes, scans = {}, [], [], 0
     for d in docs:
         texts[d["id"]] = search.extract_text(d) or ""
     total = sum(len(t) for t in texts.values())
     cap = None
-    if total > TEXT_BUDGET:   # share the budget out, so one huge bundle doesn't crowd out the letters
-        cap = max(6000, TEXT_BUDGET // max(1, len(docs)))
+    if total > budget:   # share the budget out, so one huge bundle doesn't crowd out the letters
+        cap = max(6000, budget // max(1, len(docs)))
     for d in docs:
         t = texts[d["id"]]
         label = f"{d['filename']} (added {str(d.get('uploaded_at') or '')[:10]})"
@@ -463,16 +463,16 @@ LOOKUP_NOTE = ("\n\nThe application is planned for later. Use web_search on GOV.
                "that date, and read the ones that matter before answering.")
 
 
-def _call(model: str, system: str, content: list, later: bool):
+def _call(model: str, system: str, content: list, later: bool, schema: dict | None = None, note: str | None = None):
     """One request; when the application is planned for later, with GOV.UK search so changes coming in before then
     can be read. Falls back to no search if the search can't be used."""
     import anthropic
     client = anthropic.Anthropic()
     kwargs = dict(model=model, max_tokens=32000, system=system, thinking={"type": "adaptive"},
-                  output_config={"effort": "high", "format": {"type": "json_schema", "schema": SCHEMA}}, **ai._extra(model))
+                  output_config={"effort": "high", "format": {"type": "json_schema", "schema": schema or SCHEMA}}, **ai._extra(model))
     if later:
         try:
-            msgs = [{"role": "user", "content": content[:-1] + [{"type": "text", "text": content[-1]["text"] + LOOKUP_NOTE}]}]
+            msgs = [{"role": "user", "content": content[:-1] + [{"type": "text", "text": content[-1]["text"] + (LOOKUP_NOTE if note is None else note)}]}]
             tools = [{"type": "web_search_20260318", "name": "web_search", "max_uses": 6,
                       "allowed_domains": ["gov.uk", "legislation.gov.uk"]}]
             container = None

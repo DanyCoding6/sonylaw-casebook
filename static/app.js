@@ -1533,6 +1533,57 @@ async function uploadFiles(mid, files, folder = "") {
     route(); } catch (e) { toast(e.message, true); }
 }
 
+// ---------- search this computer (needs the small Vellum helper on the PC) ----------
+const FINDER = "http://localhost:8766";
+async function finderFetch(path) {
+  const r = await fetch(FINDER + path, { cache: "no-store", targetAddressSpace: "loopback" });
+  if (!r.ok) { let msg = "The computer search didn't answer."; try { msg = (await r.json()).error || msg; } catch {} throw new Error(msg); }
+  return r;
+}
+const kb = (n) => n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
+async function searchComputer(q, mid) {
+  if (!q) {
+    openModal("Find a file on this computer", `<form id="pcf"><label>What are you looking for?</label><input name="q" required placeholder="e.g. Amira's bank statement, Khan passport, Jeffrey cover letter"><p class="right"><button>Search this computer</button></p></form>`);
+    $("#pcf").onsubmit = (e) => { e.preventDefault(); searchComputer(e.target.q.value.trim(), mid); };
+    return;
+  }
+  openModal("On this computer", `<p class="muted" id="pcsq">Looking for “${esc(q)}” on this computer…</p><div id="pcres"></div>`, { wide: true });
+  let plan, res;
+  try { plan = await api(`/api/finder/plan?q=${encodeURIComponent(q)}${mid ? "&matter_id=" + mid : ""}`); } catch (e) { $("#pcsq").textContent = e.message; return; }
+  try { res = await (await finderFetch("/search?plan=" + encodeURIComponent(JSON.stringify(plan)))).json(); }
+  catch {
+    $("#pcsq").innerHTML = `<b>Computer search isn't set up on this PC yet.</b>`;
+    $("#pcres").innerHTML = `<p>It needs Vellum's small search helper on this computer. Set it up once (no administrator needed):</p>
+      <p><a class="btn secondary" href="/finder/install-computer-search.cmd">Download the set-up</a></p>
+      <p class="muted small">Then double-click the downloaded file. If Windows says it protected your PC, press <b>More info › Run anyway</b>. If your browser asks to let Vellum look at devices on this computer, press <b>Allow</b>. Then search again.</p>
+      <p class="muted small">Already set up? Restart the computer, or check the browser hasn't blocked Vellum from this computer (the padlock by the address › Site settings).</p>`;
+    return;
+  }
+  const add = plan.add_to;
+  $("#pcsq").innerHTML = res.results.length
+    ? `${res.results.length} file${res.results.length === 1 ? "" : "s"} for <b>${esc(plan.label)}</b>, best match first <span class="muted small">(${res.took}s${res.notes.length ? "; " + esc(res.notes.join("; ")) : ""})</span>`
+    : `Nothing found for <b>${esc(plan.label)}</b> on this computer. <span class="muted small">${esc(res.notes.join("; "))}</span>`;
+  $("#pcres").innerHTML = res.results.length ? `<table class="pctable"><tbody>${res.results.map((f, i) => `<tr>
+      <td><b>${esc(f.name)}</b><div class="muted small pcpath" title="${esc(f.folder)}">${esc(f.folder)}</div></td>
+      <td class="muted small nowrap">${f.modified ? ukDate(f.modified) : ""}<br>${kb(f.size)}</td>
+      <td class="right nowrap"><button class="secondary small" data-pco="${i}">Open</button> <button class="link small" data-pcr="${i}">Show in folder</button>
+      ${add ? `<br><button class="link small" data-pca="${i}">Add to ${esc(add.ref)}</button>` : ""}</td></tr>`).join("")}</tbody></table>
+      ${add ? "" : `<p class="muted small">To add a file to a matter, search from that matter (+ New › Find a file on this computer).</p>`}
+      ${plan.roots.length ? "" : `<p class="muted small">Shared drives aren't searched unless they're listed in Settings › Technical set-up › Computer search.</p>`}` : "";
+  const go = (sel, fn) => $("#pcres").querySelectorAll(`[${sel}]`).forEach((b) => (b.onclick = () => fn(res.results[+b.getAttribute(sel)], b)));
+  go("data-pco", async (f) => { try { await finderFetch("/open?path=" + encodeURIComponent(f.path)); } catch (e) { toast(e.message, true); } });
+  go("data-pcr", async (f) => { try { await finderFetch("/reveal?path=" + encodeURIComponent(f.path)); } catch (e) { toast(e.message, true); } });
+  go("data-pca", async (f, b) => {
+    b.disabled = true; b.textContent = "Adding…";
+    try {
+      const blob = await (await finderFetch("/file?path=" + encodeURIComponent(f.path))).blob();
+      const fd = new FormData(); fd.append("files", new File([blob], f.name));
+      await api(`/api/matters/${add.id}/documents`, { method: "POST", body: fd });
+      b.textContent = `Added to ${add.ref}`; toast(`Added ${f.name} to ${add.ref}. The copy on this computer is unchanged.`);
+    } catch (e) { b.disabled = false; b.textContent = `Add to ${add.ref}`; toast(e.message, true); }
+  });
+}
+
 const FOLDER_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
 const AUDIO_RE = /\.(mp3|m4a|ogg|oga|opus|wav|aac|amr|wma|flac|3gp|webm|mp4)$/i;
 function voicePill(d) {
@@ -2003,6 +2054,7 @@ function newMenu(m) {
     { label: "Type a file note", fn: () => newComment(m) },
     "-", "Add",
     { label: "Files from this computer", fn: upload },
+    { label: "Find a file on this computer…", fn: () => searchComputer("", m.id) },
     { label: "Bundle for court or tribunal", fn: () => (location.hash = `#/matter/${m.id}/bundles`) },
     { label: "Time", fn: () => quickTime(m) },
     { label: "Folder", fn: () => newFolder(m) },
@@ -3068,15 +3120,20 @@ async function runPalette(q) {
   palSel = 0; drawPalette();
 }
 function drawPalette() {
-  $("#palres").innerHTML = palResults.length ? palResults.map((r, i) => `<div class="pal-item ${i === palSel ? "sel" : ""}" data-i="${i}">
+  const q = $("#palq").value.trim();
+  if (q && !palResults.some((r) => r.type === "computer")) palResults.push({ type: "computer", q });
+  $("#palres").innerHTML = palResults.map((r, i) => r.type === "computer"
+    ? `<div class="pal-item pal-pc ${i === palSel ? "sel" : ""}" data-i="${i}"><span class="kind">Computer</span><span><b>Search this computer for “${esc(r.q)}”</b><div class="sub">Files saved on this PC and shared drives, not only in Vellum</div></span></div>`
+    : `<div class="pal-item ${i === palSel ? "sel" : ""}" data-i="${i}">
     <span class="kind">${r.type === "matter" ? "Matter" : "Document"}</span>
     <span><b>${esc(r.title)}</b> ${r.sensitive ? `<span class="pill lock">Confidential</span>` : ""}<div class="sub">${esc(r.sub)}</div></span></div>`).join("")
-    : `<div class="pal-item muted">Nothing found. Try a client's name, a ref, or words from the document.</div>`;
+    + (palResults.length === 1 && palResults[0].type === "computer" ? `<div class="pal-item muted">Nothing in Vellum. Try a client's name, a ref, or words from the document.</div>` : "");
   $("#palres").querySelectorAll("[data-i]").forEach((el) => (el.onclick = () => openResult(palResults[+el.dataset.i])));
 }
 function openResult(r) {
   if (!r) return;
   closePalette();
+  if (r.type === "computer") { const mm = location.hash.match(/^#\/matter\/(\d+)/); return searchComputer(r.q, mm ? +mm[1] : null); }
   location.hash = r.type === "matter" ? `#/matter/${r.id}` : `#/doc/${r.id}`;
 }
 $("#palq").oninput = (e) => { clearTimeout(palTimer); palTimer = setTimeout(() => runPalette(e.target.value), 180); };
@@ -3261,6 +3318,10 @@ async function viewStaff(sec) {
       <div class="set-card"><h3>Use Vellum from Claude</h3><p>Lets everyone ask Claude (the firm's Claude Team account, on the web, desktop or phone) things like <i>"what's on my to-do list?"</i> or <i>"find the Home Office letter for Amina and summarise it"</i>. Each person signs in with their own Vellum password and code, and everything is in the activity log.</p>
         <p><b>Set up once (Claude Team owner):</b> in Claude go to <b>Settings › Connectors › Add custom connector</b>, name it Vellum, and paste this address:</p><input readonly id="mcpurl" data-select>
         <p class="muted small">Vellum must be on its web address (the cloud set-up) for Claude to reach it. Then each person clicks <b>Connect</b> next to Vellum in Claude and signs in.</p></div>
+      <div class="set-card"><h3>Computer search</h3><p>Lets Vellum find files saved on each computer (Desktop, Documents, Downloads, OneDrive, Pictures) as well as in Vellum: search, then choose <b>Search this computer</b>. Files stay where they are unless someone adds one to a matter.</p>
+        <ol class="muted" style="padding-left:18px"><li>On each computer, signed in as the person who uses it, download the set-up below and double-click it.</li><li>If the browser asks to let Vellum look at devices on this computer, press <b>Allow</b>.</li></ol>
+        <a class="btn secondary" href="/finder/install-computer-search.cmd">Download the computer search set-up</a>
+        <form id="frf" data-nomic style="margin-top:12px"><label>Shared drives to search as well (one per line, e.g. S:\Clients)</label><textarea name="finder_roots" rows="2" placeholder="S:\Clients">${esc(fs.finder_roots || "")}</textarea><p class="right"><button>Save</button></p></form></div>
       <div class="set-card"><h3>Word add-in</h3><p>Puts <b>Save to Vellum</b> on Word's Home tab, so a letter is saved straight to its matter (and time recorded, which is required on family matters).</p>
         <ol class="muted" style="padding-left:18px"><li>On each office computer, download the installer below and double-click it.</li><li>Close Word completely and open it again.</li><li>Press <b>Save to Vellum</b> on the Home tab and sign in once.</li></ol>
         <a class="btn secondary" href="/office/install-word-addin.cmd">Download the Word add-in installer</a></div>`,
@@ -3284,6 +3345,8 @@ async function viewStaff(sec) {
     <section class="set-main"><h2>${title}</h2>${SET_SEC === "technical" ? S.technical + S.backups + S.moving : S[SET_SEC]}</section></div>`;
   const on = (id, ev, fn) => { const el = $("#" + id); if (el) el[ev] = fn; };
   on("ff", "onsubmit", async (e) => { e.preventDefault(); try { await api("/api/admin/settings", { method: "POST", body: Object.fromEntries(new FormData(e.target)) }); toast("Saved"); } catch (err) { toast(err.message, true); } });
+  on("frf", "onsubmit", async (e) => { e.preventDefault();
+    try { await api("/api/admin/settings", { method: "POST", body: { finder_roots: e.target.finder_roots.value.trim() } }); toast("Saved. Computer search will look in those folders too."); } catch (err) { toast(err.message, true); } });
   on("adf", "onsubmit", async (e) => { e.preventDefault(); const v = e.target.address_api_key.value.trim(); if (!v) return toast("Paste the key first", true);
     try { await api("/api/admin/settings", { method: "POST", body: { address_api_key: v } }); toast("Saved. Address boxes now find full addresses."); viewStaff(); } catch (err) { toast(err.message, true); } });
   on("uf", "onsubmit", async (e) => { e.preventDefault(); const body = { auto_update: e.target.auto.checked }; if (e.target.token.value) body.token = e.target.token.value;
@@ -4061,7 +4124,7 @@ function renderAsk(c) {
     if (m.role === "user") return `<div class="am user"><div class="bub">${esc(m.text)}</div></div>`;
     if (m.role === "decision") return `<div class="am sys ${m.decision === "no" ? "no" : "yes"}">${m.decision === "no" ? "Cancelled" : "Approved"}: ${m.summaries.map(esc).join("; ")}</div>`;
     const ui = (m.ui || []).map((b, i) => b.href ? `<a class="btn secondary small" href="${esc(b.href)}" data-pre="${b.prefill ? esc(JSON.stringify(b.prefill)) : ""}">${esc(b.label)}</a>`
-      : `<button type="button" class="secondary small" data-do="${esc(b.do)}" data-mid="${b.matter_id}" data-client="${esc(b.client || "")}">${esc(b.label)}</button>`).join("");
+      : `<button type="button" class="secondary small" data-do="${esc(b.do)}" data-mid="${b.matter_id || ""}" data-client="${esc(b.client || "")}" data-q="${esc(b.query || "")}">${esc(b.label)}</button>`).join("");
     const made = (m.made || []).map((d) => `<a class="ask-doc" href="#/doc/${d.id}">${ICON.check} ${esc(d.filename)}</a>`).join("");
     return `<div class="am bot">${m.steps && m.steps.length ? `<details class="ask-steps"><summary>${m.steps.length} step${m.steps.length === 1 ? "" : "s"}</summary><ul>${m.steps.map((s) => `<li>${esc(s)}</li>`).join("")}</ul></details>` : ""}
       <div class="md">${renderMd(m.text) || `<p class="muted">Done.</p>`}</div>${made ? `<div class="ask-made">${made}</div>` : ""}${ui ? `<div class="ask-ui">${ui}</div>` : ""}</div>`;
@@ -4075,7 +4138,9 @@ function renderAsk(c) {
     body.querySelectorAll("[data-dec]").forEach((x) => (x.disabled = true));
     try { await api(`/api/ask/${c.id}/decide`, { method: "POST", body: { decision: b.dataset.dec } }); pollAsk(); } catch (e) { toast(e.message, true); }
   }));
-  body.querySelectorAll("[data-do]").forEach((b) => (b.onclick = () => { const m = { id: +b.dataset.mid, client: { name: b.dataset.client } }; b.dataset.do === "chase" ? chaseClient(m) : updateClient(m); }));
+  body.querySelectorAll("[data-do]").forEach((b) => (b.onclick = () => {
+    if (b.dataset.do === "pcsearch") return searchComputer(b.dataset.q, +b.dataset.mid || null);
+    const m = { id: +b.dataset.mid, client: { name: b.dataset.client } }; b.dataset.do === "chase" ? chaseClient(m) : updateClient(m); }));
   body.querySelectorAll("a[data-pre]").forEach((a) => a.dataset.pre && (a.onclick = () => sessionStorage.setItem("fromEnquiry", a.dataset.pre)));
   $("#asksend").disabled = c.status !== "idle";
   body.scrollTop = body.scrollHeight;

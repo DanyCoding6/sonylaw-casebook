@@ -265,8 +265,13 @@ def run_tool(name, inp, chat):
             res = [r for r in res if r.get("matter_id") == inp["matter_id"] or (r["type"] == "matter" and r["id"] == inp["matter_id"])]
         if not res:
             return "Nothing found. Try other words, or matter_overview to see every document on a matter."
+        def when(r):
+            if r["type"] != "document":
+                return ""
+            d = db.one("SELECT d.uploaded_at, m.ref FROM documents d JOIN matters m ON m.id=d.matter_id WHERE d.id=?", r["id"])
+            return f" [on {d['ref']}, added {str(d['uploaded_at'])[:10]}]" if d else ""
         return "\n".join(f"{r['type']} id={r['id']}" + (f" matter_id={r['matter_id']}" if r.get("matter_id") else "")
-                         + f": {r['title']} ({r.get('sub', '')})" for r in res[:20])
+                         + f": {r['title']} ({r.get('sub', '')}){when(r)}" for r in res[:20])
     if name == "list_matters":
         t = f"%{inp.get('text', '')}%"
         rs = db.rows("""SELECT m.id, m.ref, m.title, m.status, m.area, c.name FROM matters m JOIN clients c ON c.id=m.client_id

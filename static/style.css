@@ -1286,3 +1286,9 @@ table.ffrows tr.ffmiss td { background: var(--warn-soft); }
 .flag-d { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .flag-d.open { display: block; }
 .flag-more { margin: 0 0 2px; }
+/* search this computer */
+.pctable { width: 100%; border-collapse: collapse; }
+.pctable td { padding: 8px 6px; border-top: 1px solid var(--line); vertical-align: top; }
+.pctable tr:first-child td { border-top: 0; }
+.pcpath { max-width: 560px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nowrap { white-space: nowrap; }

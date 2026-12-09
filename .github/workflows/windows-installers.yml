@@ -29,6 +29,32 @@ jobs:
           choco install tesseract -y --no-progress
           if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
 
+      - name: Build VellumFinder.exe (computer search helper)
+        run: |
+          pyinstaller --noconfirm --onefile --noconsole --name VellumFinder --icon packaging/casebook.ico vellum_finder.py
+          New-Item -ItemType Directory -Force static\finder | Out-Null
+          Copy-Item dist\VellumFinder.exe static\finder\VellumFinder.exe
+
+      - name: Test computer search on Windows
+        shell: pwsh
+        run: |
+          $dir = "$env:USERPROFILE\Documents\Clients\Khan Amira"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Set-Content "$dir\Barclays statement Nov 2026.txt" "test"
+          Set-Content "$env:USERPROFILE\Documents\Shopping list.txt" "test"
+          $p = Start-Process -FilePath "dist\VellumFinder.exe" -ArgumentList "--origin", "https://vellum.test:8765" -PassThru
+          Start-Sleep 4
+          $plan = '{"must":[["amira","khan"],["statement","barclays"]],"names":["amira","khan"],"boost":["november","nov"],"limit":10,"budget":4}'
+          $r = Invoke-RestMethod -Headers @{ Origin = "https://vellum.test:8765" } "http://localhost:8766/search?plan=$([uri]::EscapeDataString($plan))"
+          $r | ConvertTo-Json -Depth 5
+          $blocked = $false
+          try { Invoke-WebRequest -Headers @{ Origin = "https://other-site.test" } "http://localhost:8766/ping" | Out-Null } catch { $blocked = $true }
+          Stop-Process -Id $p.Id -Force
+          if (-not $blocked) { throw "another website was let in" }
+          if (-not ($r.results | Where-Object { $_.name -eq "Barclays statement Nov 2026.txt" })) { throw "the test file wasn't found" }
+          if ($r.results | Where-Object { $_.name -eq "Shopping list.txt" }) { throw "found a file that doesn't match" }
+          Write-Host "Computer search found the file and refused other websites"
+
       - name: Build CasebookServer.exe
         run: >
           pyinstaller --noconfirm --noconsole --name CasebookServer
@@ -105,6 +131,7 @@ jobs:
           # Vellum-named copies for people; the old names stay for the updater already installed on office PCs
           Copy-Item dist-installers\Casebook-Main-PC-Setup.exe dist-installers\Vellum-Main-PC-Setup.exe
           Copy-Item dist-installers\Casebook-App-Setup.exe dist-installers\Vellum-App-Setup.exe
+          Copy-Item dist\VellumFinder.exe dist-installers\VellumFinder.exe
           Get-ChildItem dist-installers
 
       - uses: actions/upload-artifact@v4

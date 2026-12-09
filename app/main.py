@@ -7,7 +7,7 @@ import secrets
 from datetime import date, timedelta
 
 from fastapi import FastAPI, HTTPException, Request, Response, UploadFile, File, Form, Depends
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
@@ -17,7 +17,7 @@ from . import ask as askv
 from . import export as exporter
 from . import currency as currency_mod
 from . import mcpserver, xero, compliance, address, calwatch, meetbot, agents, review, workflows, access, portal, billing, bankimport, forms
-from . import benefits, casesummary, payslips
+from . import benefits, casesummary, payslips, finder
 import urllib.parse
 
 app = FastAPI(openapi_url=None, title="Vellum", docs_url=None, redoc_url=None)
@@ -164,9 +164,10 @@ def _startup():
 
 
 # Only Vellum's own files may run as script, nothing may be loaded from other websites, and no other
-# site may frame Vellum or post to it. Inline styles stay allowed (they can't run code).
+# site may frame Vellum or post to it. Inline styles stay allowed (they can't run code). The one exception for
+# connecting is the computer search helper on the person's own PC (localhost only).
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
-       "media-src 'self' blob:; font-src 'self'; connect-src 'self'; frame-src 'self' blob:; worker-src 'self'; "
+       "media-src 'self' blob:; font-src 'self'; connect-src 'self' http://localhost:8766; frame-src 'self' blob:; worker-src 'self'; "
        "manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'")
 CSP_WORD = ("default-src 'self'; script-src 'self' 'unsafe-inline' https://appsforoffice.microsoft.com; "
             "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'")
@@ -1010,7 +1011,7 @@ def write_off_bill(iid: int, body: dict, u=Depends(user)):
 
 # ---------- firm settings & letter templates ----------
 
-SETTING_KEYS = ("firm_name", "firm_address", "firm_sra", "firm_vat", "firm_bank", "hourly_rate", "invoice_start", "phone_url", "bookings_ics_url", "oanda_api_key", "retention_years", "address_api_key", "idle_minutes", "payment_approval_over", "firm_phone", "firm_email", "bills_need_approval")
+SETTING_KEYS = ("firm_name", "firm_address", "firm_sra", "firm_vat", "firm_bank", "hourly_rate", "invoice_start", "phone_url", "bookings_ics_url", "oanda_api_key", "retention_years", "address_api_key", "idle_minutes", "payment_approval_over", "firm_phone", "firm_email", "bills_need_approval", "finder_roots")
 
 
 @app.get("/api/admin/settings")
@@ -1450,6 +1451,31 @@ def office_manifest(request: Request):
 def office_installer(request: Request):
     return Response(officeaddin.installer_cmd(_base_url(request)), media_type="application/octet-stream",
                     headers={"Content-Disposition": 'attachment; filename="Install Vellum for Word.cmd"'})
+
+
+@app.get("/api/finder/plan")
+def finder_plan(q: str, matter_id: int | None = None, u=Depends(user)):
+    """Turn "find Amira's bank statement" into a search the helper on this computer can run."""
+    if matter_id and not access.allowed(matter_id, u):
+        raise HTTPException(403, access.MESSAGE)
+    try:
+        return finder.plan(q, matter_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/finder/install-computer-search.cmd")
+def finder_installer(request: Request):
+    return Response(finder.installer_cmd(_base_url(request)), media_type="application/octet-stream",
+                    headers={"Content-Disposition": 'attachment; filename="Set up Vellum computer search.cmd"'})
+
+
+@app.get("/finder/VellumFinder.exe")
+def finder_exe():
+    f = os.path.join(STATIC, "finder", "VellumFinder.exe")
+    if os.path.isfile(f):
+        return FileResponse(f, media_type="application/octet-stream", filename="VellumFinder.exe")
+    return RedirectResponse(finder.RELEASE_URL)
 
 
 @app.get("/office/icon-{size}.png")

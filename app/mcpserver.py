@@ -511,6 +511,21 @@ PROMPTS = [
              "these columns: {columns}. Copy dates and amounts exactly; write - where a document doesn't show it, never guess. Then list "
              "what doesn't match (e.g. a payslip with no matching deposit, different employer names, net pay that differs from the amount "
              "paid in) and missing months or pages. Save it on the matter with write_document as \"Evidence table\"."},
+    {"name": "reuse_earlier_work", "title": "Reuse earlier work for this client",
+     "description": "Finds a document on another matter (e.g. an old cover letter), brings the law up to date and rewrites the part you want for this client.",
+     "args": [("earlier", "Which earlier document, e.g. \"Jeffrey's cover letter\"", True),
+              ("part", "Which part to reuse, e.g. \"the suitability section\" (blank for all of it)", False)],
+     "text": _FIND + "Then find {earlier} with search_vellum (it is on another matter; use matter_overview on that matter if search "
+             "misses it) and read it with read_document. Don't copy it onto this matter. Take {part} and write it again for THIS client:\n"
+             "1. Law: the earlier text may be years old. Check every rule, paragraph number, guidance and threshold it relies on against "
+             "GOV.UK and legislation.gov.uk as in force today (or on the planned application date shown on the matter). Rules get replaced "
+             "and renumbered (e.g. Part 9 and Appendix FM's own suitability paragraphs became Part Suitability from 11 November 2025). "
+             "Use the current wording and numbers.\n"
+             "2. Facts: use only this client's facts from this matter's documents. Where the file doesn't say, write [CHECK: ...].\n"
+             "3. Don't copy blindly: keep the structure and arguments that still fit, drop what doesn't, add what this client needs.\n"
+             "4. Nothing about the earlier client (names, dates, references, facts) may appear.\n"
+             "Save it on this matter with write_document, ending with a \"For checking\" list: what changed in the law (with the GOV.UK "
+             "page), this client's facts used and where they came from, what was left out, and anything to check."},
     {"name": "my_day", "title": "My day",
      "description": "Your to-do list, today's hearings and bookings, and deadlines in the next two weeks.",
      "text": "Use the Vellum connector. Show my to-do list (my_todo) and the calendar from today for 14 days (calendar). "
@@ -525,6 +540,8 @@ def prompt_text(name: str, args: dict) -> str:
     p = next(x for x in PROMPTS if x["name"] == name)
     vals = {"matter": (args.get("matter") or "").strip() or "the matter I mean (ask me which)",
             "letter": (args.get("letter") or "").strip() or "the latest letter, order or direction",
+            "earlier": (args.get("earlier") or "").strip() or "the earlier document I mean (ask me which)",
+            "part": (args.get("part") or "").strip() or "the whole document",
             "columns": (args.get("columns") or "").strip() or "type of document, date or period, name on it, employer or bank, "
                        "gross pay, net pay, paid into the bank (date and amount), closing balance"}
     return p["text"].format(**vals)
