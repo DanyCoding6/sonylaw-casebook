@@ -72,6 +72,7 @@ document.addEventListener("change", (e) => {
 });
 
 // ---------- login ----------
+const MARK = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="1.14 18.99 195.01 195.01" aria-hidden="true" fill="currentColor"><g transform="translate(32.79 64.0) scale(0.10239)"><path d="M274 0V4Q272 9 271.0 19.0Q270 29 270 37Q270 68 278.5 105.5Q287 143 311 199L754 1198L1182 207Q1197 170 1214.0 126.0Q1231 82 1231 37Q1231 25 1229.0 16.5Q1227 8 1225 4V0H1430V4Q1411 23 1384.0 72.0Q1357 121 1325 193L752 1465H672L129 242Q110 199 89.5 159.0Q69 119 51.0 86.5Q33 54 19.0 32.0Q5 10 0 4V0Z"/></g><g transform="translate(47.12 64.00) rotate(-28.81) scale(0.95)"><path fill-rule="evenodd" d="M0,0 C2.2,-6 8.6,-17 10.6,-29 C11.6,-35 10.4,-39.5 7.4,-43 L7.4,-50 L-7.4,-50 L-7.4,-43 C-10.4,-39.5 -11.6,-35 -10.6,-29 C-8.6,-17 -2.2,-6 0,0 Z M-0.75,-2.6 L0.75,-2.6 L0.75,-24 L-0.75,-24 Z M0,-29.1 A2.5,2.5 0 1 0 0,-24.1 A2.5,2.5 0 1 0 0,-29.1 Z M-9.4,-37.65 Q0,-33.65 9.4,-37.65 L9.4,-36.75 Q0,-32.75 -9.4,-36.75 Z"/></g></svg>`;   // the Vellum mark (V and pen nib), coloured by its box
 async function showLogin(note = "") {
   if (document.body.classList.contains("authed") || note) { try { closeModal(); closeAsk(); } catch {} }
   document.body.classList.remove("authed");
@@ -79,7 +80,7 @@ async function showLogin(note = "") {
   const st = await (await fetch("/api/setup-needed")).json();
   if (st.needed) return showSetup(st.code);
   setFirm(st.firm);
-  app.innerHTML = `<div class="card login"><div class="mark">V</div><h1>Sign in to Vellum</h1><p class="sub">${esc(FIRM)}</p>
+  app.innerHTML = `<div class="card login"><div class="mark">${MARK}</div><h1>Sign in to Vellum</h1><p class="sub">${esc(FIRM)}</p>
     ${note ? `<div class="notebox small">${esc(note)}</div>` : ""}
     <form id="lf"><label>Username</label><input name="u" autocomplete="username" autofocus>
     <label>Password</label><input name="p" type="password" autocomplete="current-password">
@@ -98,7 +99,7 @@ async function showLogin(note = "") {
 }
 
 function showSetup(needCode) {
-  app.innerHTML = `<div class="card login" style="max-width:440px"><div class="mark">V</div><h1>Welcome to Vellum</h1>
+  app.innerHTML = `<div class="card login" style="max-width:440px"><div class="mark">${MARK}</div><h1>Welcome to Vellum</h1>
     <p>First, create the office admin account. This person can add staff and see backups.</p>
     <form id="sf"><label>Your name</label><input name="name" required><label>Username</label><input name="username" required>
     <label>Password (at least 10 characters)</label><input name="password" type="password" required minlength="10">
@@ -112,7 +113,7 @@ function showSetup(needCode) {
 }
 
 function show2fa(tok) {
-  app.innerHTML = `<div class="card login" style="max-width:460px"><div class="mark">V</div><h1>One more step</h1>
+  app.innerHTML = `<div class="card login" style="max-width:460px"><div class="mark">${MARK}</div><h1>One more step</h1>
     <p>To keep client files safe, Vellum asks for a 6-digit code from your phone each time you sign in.</p>
     <ol style="line-height:1.7"><li>On your phone, install <b>Microsoft Authenticator</b> (or Google Authenticator).</li>
     <li>In the app, tap <b>+</b>, then <b>scan a QR code</b>, and point it at this:</li></ol>

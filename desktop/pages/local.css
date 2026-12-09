@@ -59,3 +59,6 @@ body.loading { background: var(--rail); -webkit-app-region: drag; }
 .splash .track i { display: block; width: 40%; height: 100%; background: var(--rail-ink); opacity: .75; border-radius: 2px; animation: slide 1.3s ease-in-out infinite; }
 @keyframes slide { 0% { transform: translateX(-110%); } 100% { transform: translateX(260%); } }
 @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+/* the logo mark (V and pen nib) is an inline SVG in its box's text colour */
+.mark svg { width: 86%; height: 86%; display: block; }

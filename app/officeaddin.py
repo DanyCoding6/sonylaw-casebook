@@ -8,6 +8,7 @@ Word documents downloaded from Vellum carry a hidden property, CasebookDocId, so
 document is saved back the add-in knows which matter and document it belongs to.
 """
 import io
+import os
 import re
 import uuid
 import zipfile
@@ -149,18 +150,10 @@ def stamp_docx(data: bytes, doc_id: int) -> bytes:
 
 
 def icon_png(size: int) -> bytes:
-    """Cream 'V' on ink navy, matching Vellum's logo."""
-    from PIL import Image, ImageDraw, ImageFont
-    img = Image.new("RGBA", (size, size), (24, 42, 69, 255))
-    d = ImageDraw.Draw(img)
-    font = None
-    for name in ("LiberationSerif-Regular.ttf", "times.ttf", "georgia.ttf", "DejaVuSerif.ttf"):
-        try:
-            font = ImageFont.truetype(name, int(size * 0.72))
-            break
-        except OSError:
-            continue
-    d.text((size / 2, size / 2), "V", fill=(239, 227, 194, 255), font=font or ImageFont.load_default(), anchor="mm")
+    """Vellum's logo (cream V and pen nib on ink navy), at the size Word asks for."""
+    from PIL import Image
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "static", "icon-512.png")
+    img = Image.open(src).convert("RGBA").resize((size, size), Image.LANCZOS)
     buf = io.BytesIO()
     img.save(buf, "PNG")
     return buf.getvalue()

@@ -1510,3 +1510,6 @@ p > button:not(.link) + button.link, p > button:not(.link) + a:not(.btn) { margi
 .repsub > label { margin: 0; }
 .subtabs button:focus-visible, .seg button:focus-visible, .tabs a:focus-visible { outline-offset: -2px; }
 .td-figs span { white-space: nowrap; }
+
+/* the logo mark (V and pen nib) is an inline SVG in its box's text colour */
+.mark svg { width: 86%; height: 86%; display: block; }
