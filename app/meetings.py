@@ -120,7 +120,7 @@ def _type_out(p):
         model = voice._get_model()
         window = 16000 * 300                                # long uploads go in 5-minute pieces so progress shows
         for at in range(0, len(audio), window):
-            hint = (voice.HINT + " " + re.sub(r"\[\d+:\d+\]\s*(\{\w+\}\s*)?", "", (prev or {}).get("text") or "")[-200:]).strip()
+            hint = (voice.hint() + " " + re.sub(r"\[\d+:\d+\]\s*(\{\w+\}\s*)?", "", (prev or {}).get("text") or "")[-200:]).strip()
             segs, info = model.transcribe(audio[at:at + window], beam_size=3, vad_filter=True,
                                           condition_on_previous_text=False, initial_prompt=hint)
             got = [(s.start, getattr(s, "end", s.start), s.text.strip()) for s in segs if s.text.strip()]

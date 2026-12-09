@@ -157,7 +157,7 @@ def merge_values(matter: dict, client: dict, recipient: dict | None = None) -> d
         "matter_title": matter.get("title") or "", "court_ref": matter.get("court_ref") or "",
         "court": matter.get("forum") or "", "fee_earner": matter.get("fee_earner") or "",
         "next_date": ukd(matter.get("next_date")), "today": ukdate(date.today()),
-        "firm_name": db.setting("firm_name", "Sony Law"),
+        "firm_name": db.setting("firm_name", ""),
         # the person or organisation the letter is to (a card on the matter); the client if none chosen
         "recipient_name": (recipient or {}).get("name") or client.get("name") or "",
         "recipient_organisation": (recipient or {}).get("organisation") or "",
@@ -272,7 +272,7 @@ def funds_request_pdf(matter: dict, client: dict, amount_pence: int, reason: str
     f = firm()
     st = getSampleStyleSheet()
     buf = io.BytesIO()
-    story = [Paragraph(e(f["firm_name"] or "Sony Law"), st["Title"])]
+    story = [Paragraph(e(f["firm_name"] or ""), st["Title"])]
     if f["firm_address"]:
         story.append(Paragraph(e(f["firm_address"]).replace("\n", "<br/>"), st["Normal"]))
     story += [Spacer(1, 8 * mm), Paragraph(ukdate(date.today()), st["Normal"]), Spacer(1, 4 * mm),
@@ -291,6 +291,6 @@ def funds_request_pdf(matter: dict, client: dict, amount_pence: int, reason: str
                   Spacer(1, 2 * mm), Paragraph("<b>We will never email you to change our bank details.</b> If you receive such an "
                                                "email, call us on a number you already know before paying.", st["Normal"])]
     story += [Spacer(1, 6 * mm), Paragraph("Yours sincerely,", st["Normal"]), Spacer(1, 10 * mm),
-              Paragraph(e(f["firm_name"] or "Sony Law"), st["Normal"])]
+              Paragraph(e(f["firm_name"] or ""), st["Normal"])]
     SimpleDocTemplate(buf, pagesize=A4, title=f"Request for funds {number}").build(story)
     return buf.getvalue()

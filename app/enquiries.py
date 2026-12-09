@@ -126,7 +126,7 @@ def quote_pdf(e: dict, q: dict) -> bytes:
     from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
     x = html.escape
     st = getSampleStyleSheet()
-    firm = db.setting("firm_name", "Sony Law")
+    firm = db.setting("firm_name", "")
     buf = io.BytesIO()
     story = [Paragraph(x(firm), st["Title"])]
     if db.setting("firm_address"):
@@ -205,7 +205,7 @@ def quote_email(eid: int) -> tuple[bytes, str]:
     e = db.one("SELECT * FROM enquiries WHERE id=?", eid)
     if not e or not e["quote_stored"]:
         raise ValueError("Make the quote first")
-    firm = db.setting("firm_name", "Sony Law")
+    firm = db.setting("firm_name", "")
     msg = EmailMessage()
     msg["X-Unsent"] = "1"
     if e["email"]:
@@ -257,7 +257,7 @@ def report() -> dict:
 
 def price_page() -> str:
     x = html.escape
-    firm = db.setting("firm_name", "Sony Law")
+    firm = db.setting("firm_name", "")
     items = [p for p in prices() if p["publish"]]
     staff = db.rows("SELECT name, job_title, experience FROM users WHERE COALESCE(job_title,'') != '' ORDER BY name")
     def fee(p):

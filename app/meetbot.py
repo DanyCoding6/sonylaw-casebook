@@ -1,6 +1,6 @@
 """The notetaker: joins a person's Google Meet calls from their calendar and records them for meeting notes.
 
-It runs on Vellum's own server in a hidden browser, joins under a plain name ("Sony Law notetaker"), says
+It runs on Vellum's own server in a hidden browser, joins under a plain name ("<firm> notetaker"), says
 in the chat that it is taking notes, and waits for the host to let it in. It records only the other
 people's sound (it never speaks or shows video), and reads Meet's captions for who is talking. The sound goes
 through the same path as any other meeting recording: typed out on Vellum's server, then the AI writes the

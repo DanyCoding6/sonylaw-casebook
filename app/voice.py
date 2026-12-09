@@ -24,7 +24,17 @@ _model = None
 DICTATE_MODEL = os.environ.get("CASEBOOK_DICTATE_MODEL", "distil-small.en")
 _dictate = None
 HINT = ("Home Office, asylum, appeal, tribunal, FLR(M), ILR, BRP, eVisa, Appendix FM, spouse visa, "
-        "C100, Form E, FHDRA, non-molestation order, Sony Law.")
+        "C100, Form E, FHDRA, non-molestation order.")
+
+
+def hint() -> str:
+    """Words the speech model should expect, with the firm's own name from Settings."""
+    from . import db
+    try:
+        firm = db.setting("firm_name", "")
+    except Exception:
+        firm = ""
+    return HINT[:-1] + (f", {firm}." if firm else ".")
 
 
 VOICE_TASK = """This is an automatic transcript of a voice note sent to the firm, spoken in {lang}. It may contain
@@ -83,7 +93,7 @@ def dictate(path: str) -> str:
     """Quick English typing-out for a few spoken sentences."""
     m = _get_dictate()
     segs, _ = m.transcribe(decode(path), language="en", beam_size=1, best_of=1, without_timestamps=True,
-                           vad_filter=True, condition_on_previous_text=False, initial_prompt=HINT)
+                           vad_filter=True, condition_on_previous_text=False, initial_prompt=hint())
     return " ".join(s.text.strip() for s in segs if s.text.strip())
 
 

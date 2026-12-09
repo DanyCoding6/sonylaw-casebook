@@ -185,7 +185,7 @@ def ics(user):
     mine = [e for e in evs if e["kind"] != "booking" and not e.get("done")
             and (e["kind"] == "key date" or not e["who"] or e["who"] == user["name"])]
     now = datetime.datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
-    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Sony Law//Vellum//EN", "CALSCALE:GREGORIAN",
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Vellum//Vellum//EN", "CALSCALE:GREGORIAN",
              "X-WR-CALNAME:Vellum", "REFRESH-INTERVAL;VALUE=DURATION:PT1H"]
     for i, e in enumerate(mine):
         d = e["date"].replace("-", "")

@@ -9,7 +9,7 @@ from . import db
 SECTIONS = [
     ("firm", "About the firm",
      "Who we are, who does what, and anything the AI should know about the firm.",
-     "Sony Law is a small firm in St Albans practising family, immigration, asylum and human rights law.\n"
+     "We are a small high-street firm practising family, immigration, asylum and human rights law.\n"
      "The principal solicitor supervises all work. Letters go out in the name of the fee earner on the matter."),
     ("style", "How we write",
      "Tone, spelling, layout and sign-off for everything we write.",

@@ -23,6 +23,8 @@ FMTID = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}"
 def manifest(base: str) -> str:
     base = base.rstrip("/")
     b = escape(base)
+    from . import db
+    firm = escape(db.setting("firm_name", "") or "Vellum")
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <OfficeApp xmlns="http://schemas.microsoft.com/office/appforoffice/1.1"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -30,7 +32,7 @@ def manifest(base: str) -> str:
   xmlns:ov="http://schemas.microsoft.com/office/taskpaneappversionoverrides" xsi:type="TaskPaneApp">
   <Id>{ADDIN_ID}</Id>
   <Version>1.0.0.0</Version>
-  <ProviderName>Sony Law</ProviderName>
+  <ProviderName>{firm}</ProviderName>
   <DefaultLocale>en-GB</DefaultLocale>
   <DisplayName DefaultValue="Vellum"/>
   <Description DefaultValue="Save documents to their matter in Vellum, and record the time spent."/>

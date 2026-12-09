@@ -16,7 +16,7 @@ from . import db, crypto, bundles, ai, commands, ocr, backup, search, emails, mi
 from . import ask as askv
 from . import export as exporter
 from . import currency as currency_mod
-from . import mcpserver, xero, compliance, address, calwatch, meetbot, agents, review, workflows, access, portal, billing, bankimport
+from . import mcpserver, xero, compliance, address, calwatch, meetbot, agents, review, workflows, access, portal, billing, bankimport, forms
 import urllib.parse
 
 app = FastAPI(openapi_url=None, title="Vellum", docs_url=None, redoc_url=None)
@@ -106,6 +106,7 @@ def _startup():
     accounts.init()
     billing.init()
     bankimport.init()
+    forms.init()
     lawupdates.init()
     currency.init()
     deadlines.init()
@@ -2617,6 +2618,89 @@ def record_statement_line(lid: int, body: dict, u=Depends(admin)):
 def ignore_statement_line(lid: int, body: dict, u=Depends(admin)):
     _bank_call(bankimport.ignore_line, lid, body.get("note") or "", u)
     return {"ok": True}
+
+
+# ---------- official forms filled from the matter ----------
+
+def _form_call(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except forms.FormError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/forms")
+def form_library(u=Depends(user)):
+    return {"templates": forms.templates(), "ai": ai.available(),
+            "links": [{"code": c, "what": w, "area": a, "url": url} for c, w, a, url in forms.FORM_LINKS],
+            "online": [{"id": o["id"], "name": o["name"], "area": o["area"]} for o in forms.ONLINE]}
+
+
+@app.post("/api/forms")
+async def add_form(file: UploadFile = File(...), name: str = Form(""), source_url: str = Form(""), area: str = Form(""),
+                   u=Depends(user)):
+    data = await file.read(forms.MAX_FORM_BYTES + 1)
+    r = _form_call(forms.add_template, file.filename or "form.pdf", data, u["name"], ai.available(), name, source_url, area)
+    db.audit(u["username"], "form_added", None, f"{r['name']}: {r['boxes']} boxes, {r['matched']} matched ({r['mapped_by']})")
+    return r
+
+
+@app.patch("/api/forms/{tid}")
+def edit_form(tid: int, body: dict, u=Depends(user)):
+    _form_call(forms.rename_template, tid, str(body.get("name") or ""), body.get("source_url"), body.get("area"))
+    return {"ok": True}
+
+
+@app.post("/api/forms/{tid}/rework")
+def rework_form(tid: int, u=Depends(admin)):
+    r = _form_call(forms.remap, tid, ai.available())
+    db.audit(u["username"], "form_reworked", None, f"form {tid}: {r['matched']} matched")
+    return r
+
+
+@app.delete("/api/forms/{tid}")
+def delete_form(tid: int, u=Depends(admin)):
+    t = _form_call(forms.template, tid)
+    forms.delete_template(tid)
+    db.audit(u["username"], "form_deleted", None, t["name"])
+    return {"ok": True}
+
+
+@app.get("/api/forms/{tid}/blank")
+def blank_form(tid: int, u=Depends(user)):
+    t = _form_call(forms.template, tid)
+    return Response(crypto.load(t["stored_name"]), media_type="application/pdf",
+                    headers={"Content-Disposition": _disp("inline", t["filename"] or (t["name"] + ".pdf"))})
+
+
+@app.get("/api/matters/{mid}/forms")
+def matter_forms(mid: int, u=Depends(user)):
+    matter_or_404(mid)
+    return {"filled": forms.fills(mid)}
+
+
+@app.get("/api/matters/{mid}/forms/{tid}")
+def form_proposal(mid: int, tid: int, client_is: str = "applicant", u=Depends(user)):
+    matter_or_404(mid)
+    return _form_call(forms.proposal, tid, mid, "respondent" if client_is == "respondent" else "applicant")
+
+
+@app.post("/api/matters/{mid}/forms/{tid}")
+def fill_form(mid: int, tid: int, body: dict, u=Depends(user)):
+    m = matter_or_404(mid)
+    if m.get("destroyed_at"):
+        raise HTTPException(400, "This file has been destroyed")
+    client_is = "respondent" if body.get("client_is") == "respondent" else "applicant"
+    rows = body.get("rows") if isinstance(body.get("rows"), list) else []
+    r = _form_call(forms.save_fill, tid, mid, client_is, rows, u, store_document)
+    db.audit(u["username"], "form_filled", mid, f"{r['filename']}: {r['filled']} boxes")
+    return r
+
+
+@app.get("/api/matters/{mid}/answer-sheets/{sid}")
+def answer_sheet(mid: int, sid: str, u=Depends(user)):
+    matter_or_404(mid)
+    return _form_call(forms.sheet, sid, mid)
 
 
 @app.get("/api/accounts/export")

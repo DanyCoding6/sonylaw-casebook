@@ -1218,3 +1218,30 @@ td.rag-red { box-shadow: inset 3px 0 0 var(--bad); background: rgba(163, 48, 42,
 .daterange { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; margin: 6px 0 14px; }
 .daterange .seg button { padding: 0 10px; }
 h2 .dl, .dl { font-size: 13px; font-weight: 500; margin-left: 10px; }
+
+/* official forms filled from the matter */
+.formlist { border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--card); }
+.formrow { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-top: 1px solid var(--line); }
+.formrow:first-child { border-top: 0; }
+.formrow > button { flex: none; }
+.formadd { margin-top: 14px; }
+.formadd summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+.formlinks { margin: 8px 0; padding-left: 18px; line-height: 1.9; }
+.ffhead { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.ffhead .grow { display: flex; align-items: center; gap: 8px; }
+.fftable { max-height: 58vh; overflow: auto; border: 1px solid var(--line); border-radius: var(--r-sm); margin-top: 6px; }
+table.ffrows th { position: sticky; top: 0; z-index: 1; background: var(--sunk); text-align: left; font-size: 12.5px; padding: 7px 10px; }
+table.ffrows td { border-top: 1px solid var(--line); padding: 7px 10px; vertical-align: top; }
+table.ffrows td input, table.ffrows td select, table.ffrows td textarea { width: 100%; }
+table.ffrows tr.ffmiss td { background: var(--warn-soft); }
+.ffkey { display: flex; justify-content: space-between; background: none; border: 1px solid var(--line-3); border-radius: var(--r-xs); padding: 3px 8px; min-height: 0; font-size: 13px; font-weight: 500; color: var(--ink); text-align: left; width: 100%; }
+.ffkey::after { content: " ▾"; color: var(--muted); }
+.ffkey.none { color: var(--muted); }
+.asgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.asgroup { margin: 0; padding: 12px 14px; }
+.asgroup h4 { margin: 0 0 6px; }
+.asrow { display: grid; grid-template-columns: 130px 1fr auto; gap: 8px; align-items: baseline; padding: 4px 0; border-top: 1px solid var(--line); }
+.asrow:first-of-type { border-top: 0; }
+.asval { overflow-wrap: anywhere; }
+.asask { display: grid; gap: 6px; margin-bottom: 8px; }
+.modal.wide:has(.formfill), .modal.wide:has(.answersheet) { max-width: 1120px; }

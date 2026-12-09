@@ -308,7 +308,7 @@ def _ukd(s: str) -> str:
 
 def _sign(m: dict) -> str:
     who = m.get("person_acting") or m.get("person_responsible") or m.get("fee_earner") or ""
-    return "Kind regards,\n\n" + (who + "\n" if who else "") + db.setting("firm_name", "Sony Law")
+    return "Kind regards,\n\n" + (who + "\n" if who else "") + db.setting("firm_name", "")
 
 
 def needs(mid: int, open_only=False) -> list[dict]:
@@ -339,7 +339,7 @@ def draft_update(m: dict, client: dict, stage: str | None = None) -> dict:
         main = msgs[stage]
     else:
         main = "We wanted to let you know where things stand. We are still waiting to hear back, and there is nothing you need to do right now. We will contact you as soon as there is news."
-    main = main.replace("{fee_earner}", who).replace("{firm}", db.setting("firm_name", "Sony Law"))
+    main = main.replace("{fee_earner}", who).replace("{firm}", db.setting("firm_name", ""))
     parts = [f"Dear {_first(client.get('name'))},", main]
     nd, note = m.get("next_date"), (m.get("next_date_note") or "")
     if nd and nd >= date.today().isoformat() and any(w in note.lower() for w in ("hearing", "interview", "appointment", "biometric")):
@@ -441,7 +441,7 @@ def draft_review_request(m: dict, client: dict) -> dict:
     link = db.setting("review_link")
     if not link:
         raise ValueError("Add the firm's Google review link in Settings > Client updates first")
-    firm = db.setting("firm_name", "Sony Law")
+    firm = db.setting("firm_name", "")
     body = "\n\n".join([f"Dear {_first(client.get('name'))},",
                         f"Thank you for choosing {firm}. We hope you were happy with how we handled your matter.",
                         "Most of our clients find us through recommendations. If you have a minute, a short review would help other people "

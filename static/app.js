@@ -681,10 +681,10 @@ async function viewMail() {
     ${mine.length ? "" : `<form id="mbf" class="form" autocomplete="off">
       <p class="muted" style="margin-top:0">Connect your work email once. Vellum only reads it, never sends or deletes, and never marks emails as read.
       Your email password is stored encrypted.</p>
-      <div class="row"><div><label>Email address</label><input name="address" type="email" required placeholder="e.g. fatima@sonylaw.com"></div>
+      <div class="row"><div><label>Email address</label><input name="address" type="email" required placeholder="e.g. name@yourfirm.co.uk"></div>
       <div><label>Email password</label><input name="password" type="password" required autocomplete="new-password"></div></div>
       <div class="row"><div><label>File emails from the last</label><select name="days_back"><option value="7">7 days</option><option value="30" selected>30 days</option><option value="90">3 months</option><option value="365">12 months</option></select></div>
-      <div><label>Mail server <span class="muted">(leave blank for Bluehost)</span></label><input name="host" placeholder="mail.sonylaw.com"></div></div>
+      <div><label>Mail server <span class="muted">(leave blank for Bluehost)</span></label><input name="host" placeholder="mail.yourfirm.co.uk"></div></div>
       <button>Connect my email</button></form>`}
   </div>`;
   app.querySelectorAll(".mailrow").forEach((row) => {
@@ -1863,6 +1863,7 @@ function newMenu(m) {
     { label: "New email (opens in Outlook)", fn: () => newEmail(m, {}) },
     { label: "Take notes of a meeting or call", fn: () => startMeeting(m) },
     { label: "Comment or file note", fn: () => newComment(m) },
+    { label: "Fill a court, tribunal or Home Office form", fn: () => formsPicker(m) },
     "-", "Add",
     { label: "Import files from this computer", fn: () => { const i = document.createElement("input"); i.type = "file"; i.multiple = true; i.onchange = () => uploadFiles(m.id, i.files, CORR.folder === "__notes" ? "" : CORR.folder); i.click(); } },
     { label: "Record time", fn: () => quickTime(m) },
@@ -2391,7 +2392,7 @@ async function xeroCard(box) {
   }
   const c = x.counts || {};
   box.innerHTML = `<h3>Xero</h3><p class="muted">Keep entering money here as usual. Vellum sends every bill, receipt and payment to Xero every 5 minutes, so the Barclays bank feed in Xero finds a match for each line.</p>
-    ${step(1, x.configured, "Create the Xero app (once)", x.configured ? "" : `Go to <a href="https://developer.xero.com/app/manage" target="_blank" rel="noopener">developer.xero.com</a> › New app › <b>Web app</b>. Name it "Vellum", company URL https://sonylaw.com, and for the redirect URI paste:<br><input readonly value="${esc(x.redirect_uri)}" data-select>Then paste its client id and secret here:
+    ${step(1, x.configured, "Create the Xero app (once)", x.configured ? "" : `Go to <a href="https://developer.xero.com/app/manage" target="_blank" rel="noopener">developer.xero.com</a> › New app › <b>Web app</b>. Name it "Vellum", company URL your firm's website, and for the redirect URI paste:<br><input readonly value="${esc(x.redirect_uri)}" data-select>Then paste its client id and secret here:
       <form id="xapp" class="row" style="margin-top:8px;align-items:flex-end"><div><label>Client id</label><input name="client_id" required></div><div><label>Client secret</label><input name="client_secret" type="password" required></div><div style="flex:0"><button>Save</button></div></form>`)}
     ${step(2, x.connected, x.connected ? `Connected to ${esc(x.org)}` : "Connect to the firm's Xero", x.configured && !x.connected ? `<button id="xconn">Connect to Xero</button>` : x.connected ? `<button class="link" id="xdisc">Disconnect</button>` : "")}
     ${step(3, x.mapped, "Match the accounts", x.connected ? mapping : "")}
@@ -4480,6 +4481,161 @@ async function checkCalls() {
   $("#cpyes") && ($("#cpyes").onclick = pick("now", "The notetaker is on its way. Let it in when Meet asks."));
   $("#cpno") && ($("#cpno").onclick = pick("no", "The notetaker won't join this call"));
   $("#cplocal") && ($("#cplocal").onclick = () => { done(); window.open(c.link, "_blank", "noopener"); startMeeting(c.matter_id ? { id: c.matter_id, ref: c.ref, client: c.client } : null, "video"); });
+}
+
+
+// ---------- official forms filled from the matter ----------
+// The firm keeps each blank form once. Vellum works out which detail from the file goes in each box (the AI only
+// reads the blank form's box labels, never the client's details), staff check every box, and the filled PDF goes in Drafts.
+async function formsPicker(m, tab) {
+  let L;
+  try { L = await api("/api/forms"); } catch (e) { return toast(e.message, true); }
+  const area = m.area === "family" ? "family" : "immigration";
+  tab = tab || "pdf";
+  const tpls = L.templates.slice().sort((a, b) => (b.area === area) - (a.area === area) || a.name.localeCompare(b.name));
+  const links = L.links.filter((x) => x.area === area || !x.area);
+  const online = L.online.filter((o) => o.area === area);
+  const b = openModal("Fill a form", `<div class="formspick">
+    <div class="seg" style="margin-bottom:12px"><button data-tab="pdf" class="${tab === "pdf" ? "on" : ""}">PDF forms</button><button data-tab="online" class="${tab === "online" ? "on" : ""}">Online forms</button></div>
+    ${tab === "pdf" ? `
+      <p class="muted small" style="margin-top:0">Vellum fills the form from ${esc(firstName(m))}'s file. You check every box before it's saved, and the filled form goes in Drafts, still editable.</p>
+      ${tpls.length ? `<div class="formlist">${tpls.map((t) => `<div class="formrow">
+          <div class="grow"><b>${esc(t.name)}</b> ${t.area ? `<span class="pill ${t.area === "family" ? "fam" : "imm"}">${t.area === "family" ? "Family" : "Immigration"}</span>` : ""}
+            <div class="muted small">${t.boxes} boxes · Vellum knows what goes in ${t.matched}${t.used ? ` · used ${t.used} time${t.used === 1 ? "" : "s"}` : ""}</div></div>
+          <button class="small" data-fill="${t.id}">Fill for this matter</button><button class="secondary small" data-more="${t.id}" aria-label="More">⋯</button></div>`).join("")}</div>`
+        : `<div class="notebox">No forms in the library yet. Download a blank form from gov.uk and add it below: Vellum keeps it for every matter after.</div>`}
+      <details class="formadd" ${tpls.length ? "" : "open"}><summary>Add a blank form</summary>
+        <div class="row" style="margin-top:8px"><div><label>The blank PDF</label><input type="file" id="fpdf" accept="application/pdf,.pdf"></div>
+          <div><label>Name <span class="muted">(optional)</span></label><input id="fname" placeholder="e.g. C100 child arrangements"></div>
+          <div style="max-width:170px"><label>Area</label><select id="farea"><option value="family" ${area === "family" ? "selected" : ""}>Family</option><option value="immigration" ${area === "immigration" ? "selected" : ""}>Immigration</option></select></div></div>
+        <p class="muted small">${L.ai ? "Vellum reads the boxes and the AI works out which detail goes in each. The AI sees only the blank form's box labels, never any client's details. It's done once per form." : "Vellum matches the boxes by their labels. With AI switched on it matches more of them."}</p>
+        <button id="fadd">Add to the library</button></details>
+      <details class="formadd"><summary>Where to get the blank forms</summary>
+        <ul class="formlinks">${links.map((x) => `<li><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.code)}</a> <span class="muted">${esc(x.what)}</span></li>`).join("")}</ul>
+        <p class="muted small">Take the fillable version (on gov.uk it often ends in "save.pdf"). Check gov.uk for whether the court or tribunal wants it made online instead.</p></details>`
+    : `<p class="muted small" style="margin-top:0">For applications made online: everything on file, ready to copy into the form, and a list of what the form will ask that the file doesn't have yet.</p>
+      <div class="formlist">${online.map((o) => `<div class="formrow"><div class="grow"><b>${esc(o.name)}</b></div><button class="small" data-sheet="${esc(o.id)}">Answer sheet</button></div>`).join("")}</div>`}
+  </div>`, { wide: true });
+  b.querySelectorAll("[data-tab]").forEach((x) => (x.onclick = () => formsPicker(m, x.dataset.tab)));
+  b.querySelectorAll("[data-fill]").forEach((x) => (x.onclick = () => formFill(m, +x.dataset.fill, "applicant")));
+  b.querySelectorAll("[data-sheet]").forEach((x) => (x.onclick = () => answerSheet(m, x.dataset.sheet)));
+  b.querySelectorAll("[data-more]").forEach((x) => (x.onclick = (e) => {
+    e.stopPropagation();
+    const t = tpls.find((y) => y.id === +x.dataset.more), r = x.getBoundingClientRect();
+    const items = [{ label: "Open the blank form", fn: () => window.open(`/api/forms/${t.id}/blank`, "_blank", "noopener") },
+      { label: "Rename…", fn: async () => { const n = prompt("Name for this form", t.name); if (!n) return; try { await api(`/api/forms/${t.id}`, { method: "PATCH", body: { name: n } }); formsPicker(m); } catch (er) { toast(er.message, true); } } }];
+    if (t.source_url) items.push({ label: "Check gov.uk for a newer version", fn: () => window.open(t.source_url, "_blank", "noopener") });
+    if (ME && ME.role === "admin") items.push("-",
+      { label: L.ai ? "Work out the boxes again with AI" : "Work out the boxes again", fn: async () => { toast("Working it out…"); try { const r2 = await api(`/api/forms/${t.id}/rework`, { method: "POST" }); toast(`Vellum knows what goes in ${r2.matched} boxes`); formsPicker(m); } catch (er) { toast(er.message, true); } } },
+      { label: "Remove from the library", fn: async () => { if (!confirm(`Remove ${t.name} from the form library? Forms already filled stay on their matters.`)) return; try { await api(`/api/forms/${t.id}`, { method: "DELETE" }); formsPicker(m); } catch (er) { toast(er.message, true); } } });
+    showMenu(r.left, r.bottom + 4, items);
+  }));
+  const add = b.querySelector("#fadd");
+  if (add) add.onclick = async () => {
+    const f = b.querySelector("#fpdf").files[0];
+    if (!f) return toast("Choose the blank PDF first", true);
+    const fd = new FormData();
+    fd.append("file", f); fd.append("name", b.querySelector("#fname").value.trim()); fd.append("area", b.querySelector("#farea").value);
+    add.disabled = true; add.textContent = L.ai ? "Reading the form (about a minute for a long one)…" : "Reading the form…";
+    try { const r = await api("/api/forms", { method: "POST", body: fd }); toast(`${r.name}: ${r.boxes} boxes, Vellum knows what goes in ${r.matched}`); formFill(m, r.id, "applicant"); }
+    catch (e) { add.disabled = false; add.textContent = "Add to the library"; toast(e.message, true); }
+  };
+}
+
+async function formFill(m, tid, clientIs) {
+  let P;
+  try { P = await api(`/api/matters/${m.id}/forms/${tid}?client_is=${clientIs}`); } catch (e) { return toast(e.message, true); }
+  const rows = P.rows.map((r) => ({ ...r, changed: false }));
+  const keyLabel = Object.fromEntries(P.keys.map((k) => [k.key, k.label]));
+  const keyOpts = `<option value="">Nothing from the file</option>` + P.keys.map((k) => `<option value="${esc(k.key)}">${esc(k.label)}</option>`).join("");
+  let show = "auto";
+  const b = openModal(P.template.name, `<div class="formfill">
+    <div class="ffhead"><div class="grow"><span class="muted small">${esc(firstName(m))} is the</span>
+      <div class="seg mini"><button data-ci="applicant" class="${clientIs === "applicant" ? "on" : ""}">Applicant</button><button data-ci="respondent" class="${clientIs === "respondent" ? "on" : ""}">Respondent</button></div></div>
+      <div class="seg mini" id="ffshow"></div></div>
+    <p class="muted small" id="ffsum"></p>
+    ${P.ask.length ? `<div class="notebox small ffask"><b>Not on file:</b> ${P.ask.map(esc).join(" · ")} <button class="link" id="ffask">Add to "ask the client for"</button></div>` : ""}
+    <div class="fftable"><table class="ffrows"><thead><tr><th style="width:44px">Page</th><th>Box on the form</th><th style="width:30%">Detail from the file</th><th style="width:30%">What goes in</th></tr></thead><tbody id="ffb"></tbody></table></div>
+    <div class="modal-foot"><a class="muted small" href="/api/forms/${tid}/blank" target="_blank" rel="noopener">Open the blank form</a><span class="grow"></span>
+      <button class="secondary" id="ffcancel">Cancel</button><button id="ffsave">Save filled form to Drafts</button></div></div>`, { wide: true });
+  const visible = (r) => show === "all" || (show === "auto" ? (r.value || r.key || r.missing) : (r.missing && !r.value));
+  const control = (r, i) => {
+    if (r.type === "checkbox" || r.type === "radio" || r.type === "choice") {
+      const opts = r.options.map((o) => `<option value="${esc(o)}" ${o === r.value ? "selected" : ""}>${esc(r.type === "choice" ? o : o.replace(/^\//, ""))}</option>`).join("");
+      return `<select data-v="${i}"><option value="">${r.type === "checkbox" ? "Leave unticked" : "Leave blank"}</option>${opts}</select>`;
+    }
+    return r.multiline || (r.value || "").length > 60 ? `<textarea data-v="${i}" rows="2"${r.max_len ? ` maxlength="${r.max_len}"` : ""}>${esc(r.value)}</textarea>`
+      : `<input data-v="${i}" value="${esc(r.value)}"${r.max_len ? ` maxlength="${r.max_len}"` : ""}>`;
+  };
+  const draw = () => {
+    const filled = rows.filter((r) => r.value).length, need = rows.filter((r) => r.missing && !r.value).length;
+    b.querySelector("#ffshow").innerHTML = [["auto", `Filled (${filled})`], ["need", `Not on file (${need})`], ["all", `All boxes (${rows.length})`]]
+      .map(([k, l]) => `<button data-show="${k}" class="${show === k ? "on" : ""}">${l}</button>`).join("");
+    b.querySelector("#ffsum").textContent = `Vellum filled ${filled} of ${rows.length} boxes from the file. Check each one; change anything, or type in any box. Boxes for signatures, payment and court use are left for you.`;
+    b.querySelector("#ffb").innerHTML = rows.map((r, i) => visible(r) ? `<tr class="${r.missing && !r.value ? "ffmiss" : ""}">
+      <td class="muted small">${r.page < 999 ? r.page : ""}</td>
+      <td><div>${esc(r.label)}</div>${r.path && r.path !== r.label && r.path.includes("›") ? `<div class="muted small">${esc(r.path)}</div>` : ""}</td>
+      <td>${r.type === "text" || r.type === "choice" ? `<button class="ffkey${r.key ? "" : " none"}" data-k="${i}">${esc(r.key ? keyLabel[r.key] || r.key : "Nothing from the file")}</button>` : `<span class="muted small">${r.key ? esc(keyLabel[r.key] || r.key) : "Tick box: your choice"}</span>`}
+        ${r.typed ? `<div class="muted small">Typed by hand last time</div>` : ""}</td>
+      <td>${control(r, i)}${r.missing && !r.value ? `<div class="muted small">Not on file yet</div>` : ""}</td></tr>` : "").join("")
+      || `<tr><td colspan="4" class="muted">Nothing to show here. Try "All boxes".</td></tr>`;
+    b.querySelectorAll("[data-show]").forEach((x) => (x.onclick = () => { show = x.dataset.show; draw(); }));
+    b.querySelectorAll("[data-v]").forEach((x) => (x.oninput = x.onchange = () => { rows[+x.dataset.v].value = x.value; rows[+x.dataset.v].typed = true; }));
+    b.querySelectorAll("[data-k]").forEach((x) => (x.onclick = () => {
+      const i = +x.dataset.k, r = rows[i];
+      const sel = document.createElement("select");
+      sel.innerHTML = keyOpts; sel.value = r.key || "";
+      x.replaceWith(sel); sel.focus();
+      sel.onchange = () => {
+        r.key = sel.value; r.changed = true; r.typed = false;
+        let v = r.key ? (P.facts[r.key] || "") : "";
+        if (r.type === "choice") v = r.options.find((o) => o.toLowerCase() === v.toLowerCase()) || "";
+        r.value = r.max_len ? v.slice(0, r.max_len) : v;
+        r.missing = !!r.key && !r.value;
+        draw();
+      };
+      sel.onblur = () => setTimeout(draw, 150);
+    }));
+  };
+  draw();
+  b.querySelectorAll("[data-ci]").forEach((x) => (x.onclick = () => x.dataset.ci !== clientIs && formFill(m, tid, x.dataset.ci)));
+  b.querySelector("#ffcancel").onclick = closeModal;
+  const ask = b.querySelector("#ffask");
+  if (ask) ask.onclick = async () => {
+    try { const r = await api(`/api/matters/${m.id}/needs`, { method: "POST", body: { items: P.ask } }); toast(r.added ? `Added ${r.added} to "ask the client for"` : "Already on the list"); ask.remove(); }
+    catch (e) { toast(e.message, true); }
+  };
+  const save = b.querySelector("#ffsave");
+  save.onclick = async () => {
+    save.disabled = true; save.textContent = "Filling the form…";
+    const body = { client_is: clientIs, rows: rows.filter((r) => r.value || r.key || r.changed || r.typed).map((r) => ({ name: r.name, key: r.key || "", value: r.value || "", changed: r.changed })) };
+    try {
+      const r = await api(`/api/matters/${m.id}/forms/${tid}`, { method: "POST", body });
+      closeModal(); toast(`Saved to Drafts: ${r.filename}${r.learned ? ". Vellum will remember your changes for this form" : ""}`);
+      window.open(`/api/documents/${r.document_id}/file`, "_blank", "noopener");
+      route();
+    } catch (e) { save.disabled = false; save.textContent = "Save filled form to Drafts"; toast(e.message, true); }
+  };
+}
+
+async function answerSheet(m, sid) {
+  let S;
+  try { S = await api(`/api/matters/${m.id}/answer-sheets/${encodeURIComponent(sid)}`); } catch (e) { return toast(e.message, true); }
+  const asks = [...S.ask.map((a) => ({ ...a, missing: true })), ...S.gather];
+  const b = openModal(S.name, `<div class="answersheet">
+    <p class="muted small" style="margin-top:0">Open the online form next to this and copy each answer across. <a href="${esc(S.url)}" target="_blank" rel="noopener">Open the form on gov.uk</a></p>
+    <div class="asgrid">${S.groups.map((g) => `<div class="card asgroup"><h4>${esc(g.label)}</h4>${g.items.map((it) => `<div class="asrow"><span class="muted small">${esc(it.label)}</span>
+      ${it.value ? `<span class="asval">${esc(it.value)}</span><button class="link small" data-copy="${esc(it.value)}">Copy</button>` : `<span class="muted small">Not on file</span>`}</div>`).join("")}</div>`).join("")}</div>
+    <h4 style="margin-top:18px">The form will also ask for</h4>
+    <div class="asask">${asks.map((a, i) => `<label class="tick"><input type="checkbox" data-a="${i}" ${a.listed ? "disabled" : a.missing ? "checked" : ""}> ${esc(a.item)}${a.listed ? ` <span class="pill">already asked</span>` : a.missing ? ` <span class="pill warn">not on file</span>` : ""}</label>`).join("")}</div>
+    <div class="modal-foot"><button class="secondary" id="asback">Back</button><span class="grow"></span><button id="asadd">Add ticked items to "ask the client for"</button></div></div>`, { wide: true });
+  b.querySelector("#asback").onclick = () => formsPicker(m, "online");
+  b.querySelector("#asadd").onclick = async () => {
+    const items = [...b.querySelectorAll("[data-a]:checked:not(:disabled)")].map((x) => asks[+x.dataset.a].item);
+    if (!items.length) return toast("Tick what to ask for first", true);
+    try { const r = await api(`/api/matters/${m.id}/needs`, { method: "POST", body: { items } }); toast(`Added ${r.added} to "ask the client for"`); answerSheet(m, sid); }
+    catch (e) { toast(e.message, true); }
+  };
 }
 
 boot();
