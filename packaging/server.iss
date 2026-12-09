@@ -31,6 +31,7 @@ Source: "..\dist\CasebookServer\*"; DestDir: "{app}"; Flags: recursesubdirs igno
 Source: "casebook.ico"; DestDir: "{app}"
 Source: "phone-access.ps1"; DestDir: "{app}"
 Source: "update.ps1"; DestDir: "{app}"
+Source: "server-task.ps1"; DestDir: "{app}"
 ; The Vellum app for Windows (built from desktop/). The server also offers it to the other office PCs from Settings.
 Source: "..\dist-desktop\Vellum-Setup.exe"; DestDir: "{app}\desktop"; Flags: ignoreversion
 ; what the app's quiet updates read from this server
@@ -62,8 +63,8 @@ Filename: "certutil.exe"; Parameters: "-f -addstore Root ""{commonappdata}\Caseb
 ; let the other office PCs reach it (private/office network only)
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Casebook"""; Flags: runhidden waituntilterminated; Check: not IsUpdate
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Casebook"" dir=in action=allow protocol=TCP localport=8765 profile=private,domain"; Flags: runhidden waituntilterminated; Check: not IsUpdate
-; start automatically whenever someone signs in to this PC
-Filename: "schtasks.exe"; Parameters: "/Create /F /TN ""Casebook Server"" /TR ""\""{app}\CasebookServer.exe\"""" /SC ONLOGON /RL LIMITED"; Flags: runhidden waituntilterminated; Check: not IsUpdate
+; start when someone signs in to this PC, check every 5 minutes that it's still running, never time it out
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\server-task.ps1"" -Create -Exe ""{app}\CasebookServer.exe"""; Flags: runhidden waituntilterminated; Check: not IsUpdate
 ; check for a new version every night at 3am (after the 1am backup) and install it
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\update.ps1"" -Register"; Flags: runhidden waituntilterminated; Check: not IsUpdate
 Filename: "{app}\CasebookServer.exe"; Flags: nowait runasoriginaluser; Check: not IsUpdate

@@ -107,6 +107,7 @@ jobs:
         run: |
           $env:CASEBOOK_HOME = "$env:RUNNER_TEMP\cbhome"
           $env:CASEBOOK_NO_BACKUP = "1"
+          $env:CASEBOOK_NO_SUPERVISOR = "1"
           $p = Start-Process -FilePath "dist\CasebookServer\CasebookServer.exe" -PassThru
           $ok = $false
           for ($i = 0; $i -lt 30; $i++) {

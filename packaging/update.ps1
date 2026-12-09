@@ -19,6 +19,10 @@ New-Item -ItemType Directory -Force -Path $Dir | Out-Null
 $Log = Join-Path $Dir "update.log"
 function Log($m) { "$(Get-Date -Format 'yyyy-MM-dd HH:mm')  $m" | Add-Content $Log }
 
+# keep the server task's settings right on older installs (checked every 5 minutes, no 3-day limit)
+$taskScript = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "server-task.ps1"
+if (Test-Path $taskScript) { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $taskScript }
+
 try {
   $app = Split-Path -Parent $MyInvocation.MyCommand.Path
   $installed = (Get-Content (Join-Path $app "version.txt") -ErrorAction SilentlyContinue | Select-Object -First 1)
