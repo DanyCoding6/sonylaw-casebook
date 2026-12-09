@@ -354,10 +354,13 @@ def draft_update(m: dict, client: dict, stage: str | None = None) -> dict:
     return {"subject": subject, "body": "\n\n".join(parts), "stage": stage}
 
 
-def set_stage(mid: int, stage: str, who: str):
+def set_stage(mid: int, stage: str, who: str) -> int:
+    """Move the matter to a stage and add that stage's usual to-dos. Returns how many to-dos were added."""
+    from . import workflows
     db.run("UPDATE matters SET stage=?, stage_at=? WHERE id=?", stage, date.today().isoformat(), mid)
     db.run("INSERT INTO client_contacts(matter_id, kind, stage, summary, by) VALUES (?,?,?,?,?)", mid, "stage", stage,
            f"Moved to {stage}", who)
+    return workflows.on_stage(mid, stage)
 
 
 def record_sent(mid: int, kind: str, channel: str, who: str, stage: str = "", summary: str = "", need_ids=()):

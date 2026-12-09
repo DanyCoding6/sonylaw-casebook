@@ -1136,3 +1136,31 @@ td.rag-red { box-shadow: inset 3px 0 0 var(--bad); background: rgba(163, 48, 42,
 .ragpick { display: flex; gap: 6px; } .chip-btn.rag-red.on { background: var(--bad); border-color: var(--bad); } .chip-btn.rag-amber.on { background: #b07d14; border-color: #b07d14; } .chip-btn.rag-green.on { background: var(--good); border-color: var(--good); }
 .pill.wait { background: var(--warn-soft); color: var(--warn); }
 .jobhead { margin-bottom: 18px; }
+
+/* ---------- deadlines worked out from the rules, and the usual to-dos ---------- */
+.cardhead > h3 { flex: 1; margin: 0; }
+.cardhead > h3 + button { flex: 0 0 auto; }
+.dlside { width: 100%; margin: 10px 0 4px; }
+.dl-out { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 14px; min-height: 60px; }
+.dl-res .dl-date { display: flex; flex-direction: column; gap: 2px; padding: 12px 14px; border: 1px solid var(--line); border-left: 3px solid var(--bad); border-radius: var(--r-sm); background: var(--field); margin-bottom: 12px; }
+.dl-res.reminder .dl-date { border-left-color: var(--good); }
+.dl-res .dl-date span { font-size: 13px; color: var(--muted); }
+.dl-res .dl-date b { font-family: var(--serif); font-size: 22px; font-weight: 600; color: var(--ink); }
+.dl-steps { margin: 0 0 10px; padding-left: 20px; line-height: 1.55; }
+.dl-steps li { margin: 2px 0; }
+.dl-auth { font-size: 12.5px; color: var(--muted); border-left: 2px solid var(--line); padding-left: 10px; margin: 8px 0 12px; }
+.tl { margin: 14px 0; }
+.tl-when { font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); margin: 18px 0 6px; }
+.tl-when:first-child { margin-top: 0; }
+.tl-row { border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--field); padding: 8px 10px; margin-bottom: 6px; }
+.tl-top { display: flex; gap: 6px; align-items: center; }
+.tl-top input { flex: 1; font-weight: 500; border-color: transparent; background: transparent; padding: 5px 6px; }
+.tl-top input:hover, .tl-top input:focus { border-color: var(--line); background: var(--card); }
+.tl-meta { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; margin-top: 4px; padding-left: 6px; font-size: 12.5px; color: var(--muted); }
+.tl-meta label { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-weight: 400; color: var(--muted); font-size: 12.5px; }
+.tl-meta select, .tl-meta input[type=number] { width: auto; padding: 3px 6px; font-size: 12.5px; }
+.tl-meta input[type=number] { width: 58px; }
+.tl-meta select[data-k=rule] { max-width: 260px; }
+.tl-meta .tick input { width: auto; }
+.tl-row .x { background: none; border: 0; color: var(--muted); font-size: 18px; cursor: pointer; padding: 2px 6px; }
+.tl-row .x:hover { color: var(--bad); }

@@ -13,27 +13,23 @@ def ukdate(d, short=False):
 
 # ---------- deadlines ----------
 
-def working_days_before(d: date, n: int) -> date:
-    """Counts back n working days (Mon-Fri). Bank holidays are not counted
-    yet, so check any date near a bank holiday."""
-    while n > 0:
-        d -= timedelta(days=1)
-        if d.weekday() < 5:
-            n -= 1
-    return d
+def working_days_before(d: date, n: int, cal: str = "office") -> date:
+    """Counts back n working days, skipping weekends and England and Wales bank holidays."""
+    from . import workflows
+    return workflows.add_working_days(d, -n, cal)
 
 
 def standard_deadlines(area: str, hearing: date):
     if area == "family":   # FPR PD27A (from 2 March 2026)
         return [
-            ("Agree bundle contents with other parties (PD27A)", working_days_before(hearing, 7)),
-            ("File and serve the bundle (PD27A)", working_days_before(hearing, 5)),
-            ("Preliminary documents by 11am (PD27A)", working_days_before(hearing, 1)),
+            ("Agree bundle contents with other parties (PD27A)", working_days_before(hearing, 7, "family")),
+            ("File and serve the bundle (PD27A)", working_days_before(hearing, 5, "family")),
+            ("Preliminary documents by 11am (PD27A)", working_days_before(hearing, 1, "family")),
         ]
     # Tribunal deadlines come from each case's directions; these are reminders only.
     return [
-        ("Check tribunal directions for bundle and skeleton deadlines", working_days_before(hearing, 15)),
-        ("Bundle and skeleton argument ready (check directions date)", working_days_before(hearing, 7)),
+        ("Check tribunal directions for bundle and skeleton deadlines", working_days_before(hearing, 15, "ftt")),
+        ("Bundle and skeleton argument ready (check directions date)", working_days_before(hearing, 7, "ftt")),
     ]
 
 

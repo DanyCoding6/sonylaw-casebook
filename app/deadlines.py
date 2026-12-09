@@ -31,16 +31,23 @@ Also add these dates even though the letter may not spell them out (say "calcula
 - A GRANT of leave, visa, eVisa or BRP that expires: "Visa expires: client's leave ends" on the expiry date
   (kind deadline), AND "Start the extension / settlement application" 3 months before the expiry date
   (kind deadline). Ignore the 800-day limit for these two.
-- A court order or tribunal direction with a time limit: the calculated date for each step."""
+- A court order or tribunal direction with a time limit: the calculated date for each step.
+
+Where a date is set by one of these rules, give its key as rule and the date the rule counts from as
+counted_from (YYYY-MM-DD); Vellum then counts it exactly, skipping weekends and bank holidays where the rule
+says so. Otherwise rule is "none" and counted_from is "".
+{rules}"""
 
 SCHEMA = {"type": "object", "additionalProperties": False, "required": ["items"], "properties": {"items": {
     "type": "array", "items": {"type": "object", "additionalProperties": False,
-                               "required": ["title", "due_date", "kind", "urgent", "quote"],
+                               "required": ["title", "due_date", "kind", "urgent", "quote", "rule", "counted_from"],
                                "properties": {"title": {"type": "string"},
                                               "due_date": {"type": "string", "description": "YYYY-MM-DD"},
                                               "kind": {"type": "string", "enum": ["deadline", "hearing", "appointment"]},
                                               "urgent": {"type": "boolean"},
-                                              "quote": {"type": "string", "description": "the words in the document that set this date"}}}}}}
+                                              "quote": {"type": "string", "description": "the words in the document that set this date"},
+                                              "rule": {"type": "string", "description": "a rule key from the list, or none"},
+                                              "counted_from": {"type": "string", "description": "YYYY-MM-DD the rule counts from, or empty"}}}}}}
 
 
 def init():
@@ -62,7 +69,10 @@ def _similar(a: str, b: str) -> bool:
 def find(text: str, name: str, area: str, client: dict) -> tuple[list[dict], float]:
     import anthropic
     today = datetime.date.today()
-    prompt = PROMPT.format(today=today.isoformat(), area=area or "", name=name)
+    from . import workflows
+    rules = "\n".join(f"- {r['key']}: {r['label']} (counts from: {r['start'].lower()})" for r in workflows.rules_for(area)
+                      if not r["key"].startswith("custom") and not r.get("start2"))
+    prompt = PROMPT.format(today=today.isoformat(), area=area or "", name=name, rules=rules)
     msg = anthropic.Anthropic().messages.create(
         model=ai.FAST_MODEL, max_tokens=4000,
         output_config={"effort": "low", "format": {"type": "json_schema", "schema": SCHEMA}},
@@ -72,6 +82,14 @@ def find(text: str, name: str, area: str, client: dict) -> tuple[list[dict], flo
     out = json.loads("".join(b.text for b in msg.content if getattr(b, "type", "") == "text") or "{}")
     items = []
     for it in out.get("items", []):
+        rule, start = it.get("rule") or "none", (it.get("counted_from") or "")[:10]
+        if rule in workflows.RULE and not rule.startswith("custom") and start:
+            try:
+                r = workflows.work_out(rule, start)
+                it["due_date"] = r["due"]
+                it["quote"] = (it.get("quote") or "") + " [Counted by Vellum: " + " ".join(r["steps"]) + f" {r['authority']}]"
+            except ValueError:
+                pass
         try:
             d = datetime.date.fromisoformat(it["due_date"][:10])
         except ValueError:
@@ -81,7 +99,7 @@ def find(text: str, name: str, area: str, client: dict) -> tuple[list[dict], flo
         it["due_date"] = d.isoformat()
         it["urgent"] = bool(it.get("urgent")) or (d - today).days <= 7
         it["title"] = ai.restore(it["title"], client)[:180]
-        it["quote"] = ai.restore(it.get("quote", ""), client)[:400]
+        it["quote"] = ai.restore(it.get("quote", ""), client)[:900]
         items.append(it)
     return items, ai.cost_gbp(ai.FAST_MODEL, msg.usage)
 

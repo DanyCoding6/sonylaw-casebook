@@ -277,6 +277,12 @@ TOOLS = [
      "inputSchema": _schema({"query": {"type": "string"}, "matter_id": {"type": "integer", "description": "Only search this matter"}}, ["query"])},
     {"name": "how_we_work", "description": "The firm's own instructions for how it does its work (style, letters, advice, checklists) and its examples of good work. Read it before drafting anything or advising on a matter, and follow it.",
      "inputSchema": _schema({"matter_id": {"type": "integer", "description": "The matter, to get the rules for its area and type"}})},
+    {"name": "work_out_deadline", "description": "Count a deadline exactly from the rule that sets it (First-tier and Upper Tribunal rules, Family Procedure Rules, Home Office rules), skipping weekends and England and Wales bank holidays where the rule says so. Call with no rule to list the rules. Use it instead of counting days yourself and quote its working and authority; then add the date with add_todo (kind deadline).",
+     "inputSchema": _schema({"rule": {"type": "string", "description": "rule key from the list"}, "start": {"type": "string", "description": "YYYY-MM-DD the rule counts from"},
+                             "start2": {"type": "string", "description": "YYYY-MM-DD, only where the rule needs a second date"},
+                             "n": {"type": "integer", "description": "days, only for custom_after / custom_before"},
+                             "counting": {"type": "string", "enum": ["ftt", "ut", "family", "office"], "description": "only for custom rules"},
+                             "matter_id": {"type": "integer", "description": "to list only the rules for this matter's area"}})},
     {"name": "read_example", "description": "Read one of the firm's examples of its own work (listed by how_we_work), to copy its style and layout.",
      "inputSchema": _schema({"example_id": {"type": "integer"}}, ["example_id"])},
     {"name": "list_matters", "description": "List matters whose client name, title or reference contains the text (empty for the latest).",
@@ -287,7 +293,7 @@ TOOLS = [
      "inputSchema": _schema({"document_id": {"type": "integer"}, "part": {"type": "integer"}}, ["document_id"])},
     {"name": "my_todo", "description": "The signed-in person's to-do list in Vellum (or someone else's, by name), with due dates.",
      "inputSchema": _schema({"person": {"type": "string"}})},
-    {"name": "add_todo", "description": "Add an item to a Vellum to-do list and calendar, optionally on a matter, with a due date (YYYY-MM-DD) and person (defaults to the signed-in person). Use kind 'deadline' or 'hearing' for key dates (shown in red on the calendar), e.g. an appeal deadline (14 days after a refusal is sent in-country, 28 days out of country) or a visa expiry.",
+    {"name": "add_todo", "description": "Add an item to a Vellum to-do list and calendar, optionally on a matter, with a due date (YYYY-MM-DD) and person (defaults to the signed-in person). Use kind 'deadline' or 'hearing' for key dates (shown in red on the calendar), e.g. an appeal deadline (count it with work_out_deadline first) or a visa expiry.",
      "inputSchema": _schema({"title": {"type": "string"}, "matter_id": {"type": "integer"}, "due_date": {"type": "string"},
                              "person": {"type": "string"}, "kind": {"type": "string", "enum": ["task", "deadline", "hearing", "appointment"]},
                              "urgent": {"type": "boolean"}}, ["title"])},
@@ -363,6 +369,10 @@ def call(name: str, a: dict, u: dict):
     chat = {"who": u["name"] + " via Claude", "made": []}
     if name == "search_vellum":
         return assistant.run_tool("find", {"query": a["query"], "matter_id": a.get("matter_id")}, chat)
+    if name == "work_out_deadline":
+        from . import workflows
+        m = db.one("SELECT area FROM matters WHERE id=?", a["matter_id"]) if a.get("matter_id") else None
+        return workflows.tool_text(a, m["area"] if m else None)
     if name == "how_we_work":
         m = db.one("SELECT area, matter_type FROM matters WHERE id=?", a["matter_id"]) if a.get("matter_id") else None
         t = playbook.text_for(m["area"] if m else None, m["matter_type"] if m else None)

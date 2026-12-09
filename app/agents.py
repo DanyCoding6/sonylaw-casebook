@@ -75,8 +75,8 @@ PREBUILT = [
     {"key": "refusal", "name": "Answer a Home Office refusal", "areas": ["immigration"], "careful": True,
      "description": "Every reason for refusal against the evidence on file, the appeal or review deadline, grounds in outline, evidence to get, and a plain-English email for the client.",
      "instructions": "Read the refusal decision in full. Note the decision date, how it was sent, the route (appeal, administrative "
-                     "review, fresh claim or none) and work out the deadline exactly (in-country appeal 14 days and out-of-country 28 days "
-                     "after the decision is sent, unless the letter says otherwise; say how you counted). Add it as a key date. Use "
+                     "review, fresh claim or none) and work out the deadline with work_out_deadline (say how it was counted). Add it as a "
+                     "key date. Use "
                      "review_documents to test each reason for refusal against the evidence on file. Draft (write_document) a refusal "
                      "review: each reason, the legal test, the evidence that answers it, how strong the point is. Then draft grounds of "
                      "appeal or review in outline. Add the evidence still needed to the list to ask the client for. Prepare a plain-English "
@@ -173,7 +173,7 @@ How you work:
   numbered paragraphs, lists and tables as suits it. Drafts wait in To check for a person.
 - To put the same questions to several documents, use review_documents: each answer comes back with the words it relied on,
   checked against the document. Treat answers marked "quote not found" with care.
-- Key dates: add_todo with kind 'deadline' or 'hearing' and the real date; say in the title how you counted it.
+- Key dates: count every rule-based deadline with work_out_deadline, then add_todo with kind 'deadline' or 'hearing' and the real date; say in the title how it was counted.
   Working days leave out weekends and bank holidays in England and Wales.
 - {mode_line}
 - You never send anything to anyone, never file anything and never delete anything. For the client, use draft_client_update
@@ -202,6 +202,12 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {}}},
     {"name": "how_we_work", "description": "The firm's own instructions for this kind of work. Read before drafting.",
      "input_schema": {"type": "object", "properties": {}}},
+    {"name": "work_out_deadline", "description": "Count a deadline exactly from the rule that sets it (tribunal or family court rules, Home Office rules), skipping weekends and England and Wales bank holidays where the rule says so. Call with no rule to list the rules. Always use this instead of counting days yourself, and quote its working and authority. Add the result with add_todo (kind deadline).",
+     "input_schema": {"type": "object", "properties": {"rule": {"type": "string", "description": "rule key from the list"},
+                                                       "start": {"type": "string", "description": "YYYY-MM-DD: the date the rule counts from"},
+                                                       "start2": {"type": "string", "description": "YYYY-MM-DD: second date, only where the rule asks for one"},
+                                                       "n": {"type": "integer", "description": "number of days, only for custom_after / custom_before"},
+                                                       "counting": {"type": "string", "enum": ["ftt", "ut", "family", "office"], "description": "only for custom rules"}}}},
     {"name": "review_documents", "description": "Put the same questions to several documents on this matter. Returns a table: one row per document, one column per question, every answer quoted and checked against the document. The table is saved on the matter for staff to check.",
      "input_schema": {"type": "object", "properties": {"title": {"type": "string"}, "document_ids": {"type": "array", "items": {"type": "integer"}},
                                                        "questions": {"type": "array", "items": {"type": "string"}, "description": "Short questions, e.g. 'Date of the decision', 'Closing balance'"}},
@@ -637,6 +643,11 @@ def _call(jid, j, c, u, prs):
             event(jid, None, "read", {"client_progress": "Checking the client's progress", "money": "Checking the money",
                                       "how_we_work": "Reading how the firm works"}[name])
             out = ask._read(name, {"matter_id": mid}, u, {"made": [], "ui": []})
+        elif name == "work_out_deadline":
+            from . import workflows
+            out = workflows.tool_text(a, (db.one("SELECT area FROM matters WHERE id=?", mid) or {}).get("area"))
+            if a.get("rule"):
+                event(jid, None, "read", "Working out a deadline")
         elif name == "key_dates":
             rows = db.rows("SELECT id, title, due_date, done, kind, assigned_to, urgent FROM tasks WHERE matter_id=? AND COALESCE(dismissed,0)=0 ORDER BY done, due_date IS NULL, due_date", mid)
             out = "\n".join(f"- task id={r['id']}: {r['title']}" + (f" (due {r['due_date']})" if r["due_date"] else "") + (f" [{r['kind']}]" if r["kind"] else "")

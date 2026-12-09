@@ -90,6 +90,9 @@ TOOLS = [
      "input_schema": _s({"page": {"type": "string", "enum": ["matter", "new_matter", "todo", "calendar", "enquiries", "accounts", "reports", "time", "check"]},
                          "matter_id": _MID, "label": {"type": "string"},
                          "prefill": {"type": "object", "description": "For new_matter: name, phone, email, language, area (immigration|family|other), matter_type, summary"}}, ["page"])},
+    {"name": "work_out_deadline", "description": "Count a deadline exactly from the rule that sets it (tribunal, family court or Home Office rules), skipping weekends and bank holidays where the rule says so. Call with no rule to list the rules. Use it instead of counting days yourself; then offer add_todo with kind deadline.",
+     "input_schema": _s({"rule": {"type": "string"}, "start": {"type": "string", "description": "YYYY-MM-DD"}, "start2": {"type": "string"},
+                         "n": {"type": "integer"}, "counting": {"type": "string", "enum": ["ftt", "ut", "family", "office"]}, "matter_id": _MID})},
     # changes: each one waits for Approve
     {"name": "add_todo", "description": "Add a to-do (shown on the to-do list and calendar). kind 'deadline' or 'hearing' for key dates.",
      "input_schema": _s({"title": {"type": "string"}, "due_date": {"type": "string"}, "person": {"type": "string"}, "matter_id": _MID,
@@ -237,6 +240,10 @@ def _read(name, a, u, chat):
         return "\n".join(f"- enquiry id={r['id']} {r['name']} ({r['status']}): {r['matter_type'] or 'not sure'}, came in {r['created_at'][:10]}"
                          + (f", follow up {r['follow_up']}" if r["follow_up"] else "") + (f", with {r['assigned_to']}" if r["assigned_to"] else "")
                          + (f". {r['summary'][:160]}" if r["summary"] else "") for r in rows) or "No enquiries."
+    if name == "work_out_deadline":
+        from . import workflows
+        m = db.one("SELECT area FROM matters WHERE id=?", a["matter_id"]) if a.get("matter_id") else None
+        return workflows.tool_text(a, m["area"] if m else None)
     if name == "how_we_work":
         m = db.one("SELECT area, matter_type FROM matters WHERE id=?", a["matter_id"]) if a.get("matter_id") else None
         return playbook.text_for(m["area"] if m else None, m["matter_type"] if m else None) or "No firm instructions written yet."

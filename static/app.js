@@ -34,7 +34,7 @@ async function api(path, opts = {}) {
 // Buttons and rows in generated markup name their action in data attributes, never in inline
 // script, so the page can refuse to run any script that isn't Vellum's own (see the server's CSP).
 const CALLABLE = new Set(["closeModal", "print", "closeComplaint", "delTask", "delTime", "delTpl", "destroyFile", "discharge",
-  "dismissTask", "reverseTx", "reviewById", "rmItem", "signOff", "xeroRetry"]);
+  "dismissTask", "reverseTx", "reviewById", "rmItem", "signOff", "xeroRetry", "workOutTask"]);
 document.addEventListener("click", (e) => {
   const c = e.target.closest("[data-call]");
   if (c && CALLABLE.has(c.dataset.call) && typeof window[c.dataset.call] === "function") {
@@ -254,14 +254,18 @@ function matterTable(ms, cols = "full") {
 function todoRow(t, showMatter = true) {
   const t0 = today();
   const late = t.due_date && t.due_date < t0;
+  if (t.rule && t.workflow && t.matter_id) TASK_CTX[t.id] = { id: t.matter_id, area: t.area, ref: t.ref, rule: t.rule };
   return `<div class="todo ${t.urgent ? "urgent" : ""} ${late ? "late" : ""}" data-id="${t.id}">
     <input type="checkbox" title="Done" data-done-task="${t.id}">
     <div class="grow"><div class="tt">${t.urgent ? `<span class="pill bad">Urgent</span> ` : ""}${esc(t.title)}</div>
       <div class="muted small">${showMatter && t.ref ? `<a href="#/matter/${t.matter_id}">${esc(t.client)} · ${esc(t.ref)}</a>` : ""}
       ${t.auto ? ` · Vellum found this in <a href="#/doc/${t.source_doc_id}">${esc(t.source_name || "a document")}</a>${t.source_quote ? `: “${esc(t.source_quote.slice(0, 160))}”` : ""}` : ""}</div></div>
     <div class="due ${late ? "owed" : ""}">${t.due_date ? ukDate(t.due_date) : ""}</div>
+    ${t.rule && t.workflow && t.matter_id ? `<button class="link small" data-call="workOutTask" data-a1="${t.id}">Work it out</button>` : ""}
     ${t.auto ? `<button class="link small" data-call="dismissTask" data-a1="${t.id}" title="Not a real task">Not needed</button>` : ""}</div>`;
 }
+const TASK_CTX = {};
+window.workOutTask = (id) => { const c = TASK_CTX[id]; if (c) deadlineModal(c, { rule: c.rule, task_id: +id }); };
 window.dismissTask = async (id) => { await api(`/api/tasks/${id}/dismiss`, { method: "POST" }); toast("Removed"); route(); };
 function todoGroups(tasks) {
   const t0 = today(); const wk = new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10);
@@ -848,6 +852,7 @@ async function viewCalendar() {
     <div class="gcal-body">
       <aside class="gcal-side">
         <button class="gcreate" id="gcreate"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>Add</button>
+        <button class="secondary small dlside" id="cdl">Work out a deadline</button>
         <div class="mini">${mini}</div>
         <h4>Show</h4>
         ${sw("meet", "Meetings and calls")}${sw("key", "Hearings and deadlines")}${sw("task", "Tasks")}${sw("booking", "Bookings")}
@@ -858,6 +863,7 @@ async function viewCalendar() {
     </div></div>`;
 
   const go = (d) => { S.anchor = d; S.mini = new Date(d.getFullYear(), d.getMonth(), 1); viewCalendar(); };
+  $("#cdl").onclick = () => deadlineModal(null);
   const step = S.view === "day" ? 1 : S.view === "week" ? 7 : 0;
   $("#cprev").onclick = () => go(step ? addD(a, -step) : new Date(a.getFullYear(), a.getMonth() - 1, 1));
   $("#cnext").onclick = () => go(step ? addD(a, step) : new Date(a.getFullYear(), a.getMonth() + 1, 1));
@@ -1424,7 +1430,7 @@ async function viewNew() {
         }
       }
       if (fromEnq && fromEnq.id) await api("/api/enquiries/" + fromEnq.id, { method: "PATCH", body: { status: "Instructed", matter_id: r.id } }).catch(() => {});
-      toast(`Matter ${r.ref} opened`); location.hash = "#/matter/" + r.id;
+      toast(`Matter ${r.ref} opened${r.todos_added ? `, with ${r.todos_added} to-dos from the usual list` : ""}`); location.hash = "#/matter/" + r.id;
     } catch (err) { toast(err.message, true); }
   };
 }
@@ -2021,7 +2027,7 @@ function taskList(ts, showMatter = false) {
   return `<table>${ts.map((t) => `<tr><td style="width:28px"><input type="checkbox" ${t.done ? "checked" : ""} data-done-task="${t.id}" style="width:auto"></td>
     <td ${t.done ? `style="text-decoration:line-through;color:#98a2b3"` : ""}>${esc(t.title)}${showMatter && t.ref ? `<div class="muted"><a href="#/matter/${t.matter_id}/work">${esc(t.client)} · ${esc(t.matter_title)}</a></div>` : ""}</td>
     <td class="${!t.done && t.due_date && t.due_date < t0 ? "owed" : ""}">${ukDate(t.due_date)}</td><td class="muted">${esc(t.assigned_to || "")}</td>
-    <td class="right"><button class="link" data-call="delTask" data-a1="${t.id}">remove</button></td></tr>`).join("")}</table>`;
+    <td class="right">${t.rule && t.workflow && !t.done && TASK_CTX[t.id] ? `<button class="link" data-call="workOutTask" data-a1="${t.id}" style="margin-right:14px">Work it out</button>` : ""}<button class="link" data-call="delTask" data-a1="${t.id}">remove</button></td></tr>`).join("")}</table>`;
 }
 window.doneTask = async (id, v) => { await api("/api/tasks/" + id, { method: "PATCH", body: { done: v ? 1 : 0 } }); route(); };
 window.delTask = async (id) => { await api("/api/tasks/" + id, { method: "DELETE" }); route(); };
@@ -2048,12 +2054,16 @@ async function tabWork(el, m) {
   const ppl = await api("/api/people");
   const unbilled = m.time.filter((t) => !t.invoice_id);
   const val = unbilled.reduce((a, t) => a + Math.round((t.minutes / 60) * t.rate_pence), 0);
-  el.innerHTML = `<div class="card"><h3>Tasks</h3>${m.tasks.length ? taskList(m.tasks) : `<p class="muted">No tasks yet.</p>`}
+  m.tasks.forEach((t) => { if (t.rule) TASK_CTX[t.id] = { id: m.id, area: m.area, ref: m.ref, rule: t.rule }; });
+  const hasList = m.tasks.some((t) => t.workflow);
+  el.innerHTML = `<div class="card"><div class="cardhead"><h3>Tasks</h3>${!hasList && m.status !== "Closed" ? `<button class="secondary small" id="stdtodo">Add the usual to-dos${m.matter_type ? ` for ${esc(m.matter_type.toLowerCase())}` : ""}</button>` : ""}</div>${m.tasks.length ? taskList(m.tasks) : `<p class="muted">No tasks yet.</p>`}
     <form id="tf" class="row" style="margin-top:10px"><div style="flex:3"><label>New task</label><input name="title" required placeholder="e.g. Chase client for bank statements"></div>
     <div><label>Due</label><input type="date" name="due_date"></div><div><label>Who</label><select name="assigned_to">${ppl.map((p) => `<option ${p === ME.name ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></div>
     <div style="flex:0"><button>Add</button></div></form></div>
-  <div class="card"><h3>Court deadlines</h3><p class="muted">Enter the hearing date and Vellum adds the usual deadlines as tasks (${m.area === "family" ? "from the family bundle rules, PD27A" : "reminders to check the tribunal's directions"}). Weekends are skipped; bank holidays aren't yet, so check dates near them.</p>
-    <form id="hf" class="row"><div><label>Hearing date</label><input type="date" name="hearing_date" required></div><div style="flex:0"><button>Add deadlines</button></div></form></div>
+  <div class="card"><div class="cardhead"><h3>Deadlines</h3><button id="dlwork">Work out a deadline</button></div>
+    <p class="muted" style="margin-top:0">Vellum counts from the rule that sets the deadline (${m.area === "family" ? "Family Procedure Rules, Matrimonial Causes Act" : m.area === "immigration" ? "tribunal rules, Immigration Rules" : "tribunal, family court or Home Office rules"}), skips weekends and bank holidays where the rule says so, and shows its working.</p>
+    <form id="hf" class="row" style="align-items:flex-end"><div style="flex:0 0 220px"><label>Hearing date</label><input type="date" name="hearing_date" required></div><div style="flex:0 0 auto"><button class="secondary" style="white-space:nowrap">Add the bundle deadlines</button></div></form>
+    <p class="muted small" style="margin:6px 0 0">${m.area === "family" ? "From the family bundle rules, PD27A." : "Reminders to check the tribunal's directions for the bundle and skeleton argument."} Counted in working days, leaving out weekends and bank holidays.</p></div>
   <div class="card" style="display:flex;gap:16px;align-items:center;flex-wrap:wrap"><div class="grow"><h3 style="margin:0">Forgot to record time?</h3><p class="muted" style="margin:4px 0 0">Vellum can look at everything on the file and suggest the time in 6-minute units.</p></div><button id="tff">Work out time from the file</button></div>
   <div class="card"><h3>Time recorded</h3><p>Not yet billed: <b>${Math.floor(unbilled.reduce((a, t) => a + t.minutes, 0) / 60)}h ${unbilled.reduce((a, t) => a + t.minutes, 0) % 60}m</b> worth <b>${money(val)}</b>. Use the ⏱ timer at the top, or add time here.</p>${unbilled.some((t) => !t.rate_pence) ? `<p class="warn">Some time has no hourly rate yet. Ask the admin to set the standard rate in Settings; it's applied when you invoice.</p>` : ""}
     <form id="wf" class="row"><div><label>Minutes</label><input name="minutes" type="number" min="1" required></div><div style="flex:3"><label>What did you do?</label><input name="description" required placeholder="e.g. Call with client re witness statement"></div>
@@ -2062,6 +2072,8 @@ async function tabWork(el, m) {
     ${m.time.map((t) => `<tr><td>${ukDate(t.entry_date)}</td><td>${esc(t.user_name)}</td><td>${esc(t.description)}</td><td class="num">${t.minutes}m</td><td class="num">${money(Math.round((t.minutes / 60) * t.rate_pence))}</td>
       <td>${t.invoice_id ? `<span class="pill">Billed</span>` : `<button class="link" data-call="delTime" data-a1="${t.id}">remove</button>`}</td></tr>`).join("")}</table></div>`;
   $("#tff").onclick = () => timeFromFile(m);
+  $("#dlwork").onclick = () => deadlineModal(m);
+  const sb = $("#stdtodo"); if (sb) sb.onclick = async () => { const r = await api(`/api/matters/${m.id}/todos/standard`, { method: "POST" }); toast(r.added ? `Added ${r.added} to-dos` : "Nothing to add"); route(); };
   $("#tf").onsubmit = async (e) => { e.preventDefault(); await api(`/api/matters/${m.id}/tasks`, { method: "POST", body: Object.fromEntries(new FormData(e.target)) }); route(); };
   $("#hf").onsubmit = async (e) => { e.preventDefault(); const r = await api(`/api/matters/${m.id}/deadlines`, { method: "POST", body: Object.fromEntries(new FormData(e.target)) }); toast(`Added ${r.length} deadlines`); route(); };
   $("#wf").onsubmit = async (e) => { e.preventDefault(); const v = Object.fromEntries(new FormData(e.target)); v.minutes = +v.minutes; await api(`/api/matters/${m.id}/time`, { method: "POST", body: v }); route(); };
@@ -2810,7 +2822,7 @@ async function viewPhone() {
 }
 
 // ---------- staff & backups (admin only) ----------
-const SET_SECS = [["firm", "Firm details"], ["people", "Staff and rates"], ["templates", "Letter templates"], ["clientupdates", "Client updates"], ["connections", "AI and connections"], ["backups", "Backups and updates"], ["moving", "Moving from another system"]];
+const SET_SECS = [["firm", "Firm details"], ["people", "Staff and rates"], ["templates", "Letter templates"], ["clientupdates", "Client updates"], ["todolists", "To-do lists"], ["connections", "AI and connections"], ["backups", "Backups and updates"], ["moving", "Moving from another system"]];
 let SET_SEC = "firm";
 async function viewStaff(sec) {
   if (sec) SET_SEC = sec;
@@ -2863,6 +2875,7 @@ async function viewStaff(sec) {
         <p>Once Tailscale is set up on this PC (see the guide), paste the private address it gives you here. Staff then scan a QR code on the <a href="#/phone">On your phone</a> page.</p>
         <form id="pf" class="row"><div><label>Phone address</label><input name="phone_url" placeholder="https://casebook-pc.tail1234.ts.net" value="${esc(fs.phone_url)}"></div><div style="flex:0"><button>Save</button></div></form></div>`}`,
     clientupdates: `<div id="cubox"><p class="muted">Loading…</p></div>`,
+    todolists: `<div id="tlbox"><p class="muted">Loading…</p></div>`,
     moving: `<div class="set-card"><h3>Bring everything across from your old system</h3><p>Matters, clients, balances and documents, from your old system's export. Nothing in the old system is changed.</p><a class="btn" href="#/import">Start bringing files across</a></div>`,
   };
   const title = SET_SECS.find(([k]) => k === SET_SEC)[1];
@@ -2880,6 +2893,7 @@ async function viewStaff(sec) {
     toast(r.unknown.length ? `Added, but these fields aren't recognised: ${r.unknown.join(", ")}` : `Added (${r.fields.length} fields)`, !!r.unknown.length); viewStaff(); } catch (err) { toast(err.message, true); } });
   on("kf", "onsubmit", async (e) => { e.preventDefault(); try { const r = await api("/api/admin/ai-key", { method: "POST", body: { key: e.target.key.value } }); ME.ai = r.ai; toast(r.ai ? "AI switched on" : "AI switched off"); viewStaff(); } catch (err) { toast(err.message, true); } });
   if ($("#cubox")) clientUpdateSettings($("#cubox"));
+  if ($("#tlbox")) todoListSettings($("#tlbox"));
   if ($("#exportcard")) exportCard($("#exportcard"));
   if ($("#mcpurl")) api("/api/claude-connector").then((r) => { if ($("#mcpurl")) $("#mcpurl").value = r.url; });
   on("bk", "onclick", async () => { $("#bk").disabled = true; try { const r = await api("/api/admin/backup", { method: "POST" }); toast("Backed up: " + r.file); viewStaff(); } catch (e) { toast(e.message, true); } });
@@ -2998,6 +3012,7 @@ function wireProgress(el, m) {
     if (stage === m.progress.stage) return updateClient(m, stage);
     try { const r = await api(`/api/matters/${m.id}/stage`, { method: "POST", body: { stage } });
       m.progress.stage = stage; m.progress.index = m.progress.stages.indexOf(stage);
+      if (r.todos_added) toast(`Added ${r.todos_added} to-do${r.todos_added === 1 ? "" : "s"} for “${stage}”`);
       el.querySelector(".prog").outerHTML = progressStrip(m); wireProgress(el, m);
       sendToClient(m, r.draft, { kind: "update", stage, title: `Moved to "${stage}". Tell ${(m.client.name || "the client").split(" ")[0]}?` });
     } catch (e) { toast(e.message, true); }
@@ -3257,6 +3272,98 @@ async function exportCard(box) {
   };
   const poll = async () => { const s = await api("/api/admin/export"); if (!box.isConnected) return; draw(s); if (s.state === "running") setTimeout(poll, 1500); };
   draw(await api("/api/admin/export")); poll();
+}
+
+// ---------- Deadlines counted from the rules, and the usual to-dos for each type of matter ----------
+async function deadlineModal(m, preset = {}) {
+  const r = await api("/api/deadline-rules" + (m && m.area ? "?area=" + encodeURIComponent(m.area) : ""));
+  const groups = {}; r.rules.forEach((x) => (groups[x.group] = groups[x.group] || []).push(x));
+  const body = openModal("Work out a deadline", `<form id="dlf" class="form" data-nomic>
+      <label>Which deadline?</label>
+      <select name="rule">${Object.entries(groups).map(([g, xs]) => `<optgroup label="${esc(g)}">${xs.map((x) => `<option value="${x.key}" ${x.key === preset.rule ? "selected" : ""}>${esc(x.label)}</option>`).join("")}</optgroup>`).join("")}</select>
+      <div class="row"><div><label id="dls1">Date</label><input type="date" name="start" value="${esc(preset.start || "")}"></div>
+        <div id="dls2w" hidden><label id="dls2">Second date</label><input type="date" name="start2"></div>
+        <div id="dlnw" hidden><label>Number of days</label><input type="number" name="n" min="1" max="400"></div>
+        <div id="dlcw" hidden><label>Count it the way of the</label><select name="cal"><option value="ftt">First-tier Tribunal (IAC)</option><option value="ut">Upper Tribunal</option><option value="family" ${m && m.area === "family" ? "selected" : ""}>Family Court</option><option value="office">Office (no weekends or bank holidays)</option></select></div></div>
+    </form><div id="dlout" class="dl-out"><p class="muted">Enter the date and Vellum works it out.</p></div>`, { wide: true });
+  const f = $("#dlf", body), out = $("#dlout", body);
+  let seq = 0, last = null;
+  const show = async () => {
+    const rule = r.rules.find((x) => x.key === f.rule.value);
+    $("#dls1", body).textContent = rule.start;
+    $("#dls2w", body).hidden = !rule.start2; if (rule.start2) $("#dls2", body).textContent = rule.start2;
+    const custom = rule.key.startsWith("custom"); $("#dlnw", body).hidden = !custom; $("#dlcw", body).hidden = !custom;
+    if (!f.start.value || (custom && !f.n.value)) { out.innerHTML = `<p class="muted">Enter the ${esc(rule.start.toLowerCase())}${custom ? " and the number of days" : ""} and Vellum works it out.</p>${rule.authority ? `<p class="dl-auth">${esc(rule.authority)}</p>` : ""}`; last = null; return; }
+    const v = Object.fromEntries(new FormData(f)); if (v.n) v.n = +v.n; else delete v.n; if (!v.start2) delete v.start2;
+    const mine = ++seq;
+    try {
+      const res = await api("/api/deadlines/work-out", { method: "POST", body: v });
+      if (mine !== seq) return; last = v;
+      out.innerHTML = `<div class="dl-res ${res.kind}">
+        <div class="dl-date"><span>${esc(res.title)}</span><b>${esc(res.due_nice)}</b></div>
+        <ol class="dl-steps">${res.steps.map((x) => `<li>${esc(x)}</li>`).join("")}</ol>
+        ${res.warnings.map((w) => `<p class="warn">${esc(w)}</p>`).join("")}
+        ${res.note ? `<p class="muted">${esc(res.note)}</p>` : ""}
+        ${res.authority ? `<p class="dl-auth">${esc(res.authority)}</p>` : ""}
+        ${m ? `<div class="btnrow"><button id="dladd">Add to ${esc(m.ref || "the matter")}'s to-dos and calendar</button></div>` : `<p class="muted small">Open a matter to add this to its to-dos and calendar.</p>`}</div>`;
+      const add = $("#dladd", out);
+      if (add) add.onclick = async () => {
+        add.disabled = true;
+        try { await api(`/api/matters/${m.id}/deadlines/add`, { method: "POST", body: { ...last, task_id: preset.task_id || null } });
+          toast(`Added: ${res.title}, ${ukDate(res.due)}`); closeModal(); route(); } catch (e) { add.disabled = false; toast(e.message, true); }
+      };
+    } catch (e) { if (mine === seq) out.innerHTML = `<p class="warn">${esc(e.message)}</p>`; }
+  };
+  f.addEventListener("input", show); f.addEventListener("change", show); f.onsubmit = (e) => e.preventDefault();
+  show();
+}
+
+async function todoListSettings(box, pick) {
+  const s = await api("/api/settings/todo-lists");
+  const areas = {}; s.types.forEach((t) => (areas[t.area_label] = areas[t.area_label] || []).push(t));
+  const cur = s.types.find((t) => t.type === (pick || box.dataset.type)) || s.types[0];
+  box.dataset.type = cur.type;
+  let rows = cur.steps.map((x) => ({ ...x }));
+  const whenOpts = [["open", "When the matter opens"], ...cur.stages.map((st) => [st, `At “${st}”`])];
+  const rules = s.rules.filter((x) => x.area === cur.area || cur.area === "other");
+  const order = (w) => { const i = whenOpts.findIndex(([k]) => k === w); return i < 0 ? 999 : i; };
+  const whenLabel = (w) => (whenOpts.find(([k]) => k === w) || [w, `At “${w}” (no longer a stage)`])[1];
+  const draw = () => {
+    rows.sort((a, b) => order(a.when) - order(b.when));
+    let lastWhen = null;
+    $("#tlrows", box).innerHTML = rows.map((x, i) => {
+      const head = x.when !== lastWhen ? `<h4 class="tl-when">${esc(whenLabel(x.when))}</h4>` : ""; lastWhen = x.when;
+      return `${head}<div class="tl-row" data-i="${i}">
+        <div class="tl-top"><input data-k="title" value="${esc(x.title)}" placeholder="What needs doing"><button class="x" data-rm="${i}" title="Remove this to-do" aria-label="Remove">×</button></div>
+        <div class="tl-meta">
+          <label>When <select data-k="when">${whenOpts.map(([k, l]) => `<option value="${esc(k)}" ${k === x.when ? "selected" : ""}>${esc(l)}</option>`).join("")}${order(x.when) === 999 ? `<option selected value="${esc(x.when)}">${esc(whenLabel(x.when))}</option>` : ""}</select></label>
+          <label>Due <input data-k="days" type="number" min="0" max="365" value="${x.days}"> working days later</label>
+          <label>For <select data-k="who">${Object.entries(s.who).map(([k, l]) => `<option value="${k}" ${k === x.who ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></label>
+          <label>Deadline to work out <select data-k="rule"><option value="">None</option>${rules.map((r) => `<option value="${r.key}" ${r.key === x.rule ? "selected" : ""}>${esc(r.label)}</option>`).join("")}</select></label>
+          <label class="tick"><input type="checkbox" data-k="urgent" ${x.urgent ? "checked" : ""}> Urgent</label>
+          <label class="tick" title="Leave this out on pro bono matters"><input type="checkbox" data-k="paid" ${x.paid ? "checked" : ""}> Paid work only</label>
+        </div></div>`; }).join("");
+  };
+  box.innerHTML = `<div class="set-card"><h3>The usual to-dos for each type of matter</h3>
+      <p class="set-sub">Vellum adds these when a matter opens and when it moves to a stage in Client updates. Due dates are counted in working days from that day. A to-do with a deadline to work out gets a <b>Work it out</b> button that counts the deadline from the rules.</p>
+      <div class="row"><div><label>Type of matter</label><select id="tltype">${Object.entries(areas).map(([a, ts]) => `<optgroup label="${esc(a)}">${ts.map((t) => `<option ${t.type === cur.type ? "selected" : ""}>${esc(t.type)}</option>`).join("")}</optgroup>`).join("")}</select></div>
+        <div style="flex:2;align-self:end" class="muted small">${cur.custom ? "This list has been changed for the firm." : "This is Vellum's standard list."}</div></div>
+      <div class="tl" id="tlrows"></div>
+      <div class="btnrow"><button class="secondary" id="tladd">Add a to-do</button><div style="flex:1"></div>${cur.custom ? `<button class="link" id="tlreset">Go back to the standard list</button>` : ""}<button id="tlsave">Save the list</button></div></div>
+    <div class="set-card"><h3>Bank holidays</h3><p class="set-sub">Deadlines and due dates skip England and Wales bank holidays. Vellum knows them up to the end of ${s.bank_holidays_known_until} and checks gov.uk for new ones every week${s.bank_holidays_checked ? ` (last checked ${ukDate(s.bank_holidays_checked)})` : ""}.</p>
+      <button class="secondary" id="bhcheck">Check gov.uk now</button></div>`;
+  draw();
+  const tb = $("#tlrows", box);
+  tb.addEventListener("input", (e) => { const tr = e.target.closest("[data-i]"); const k = e.target.dataset.k; if (!tr || !k) return;
+    const x = rows[+tr.dataset.i]; x[k] = e.target.type === "checkbox" ? e.target.checked : k === "days" ? +e.target.value : e.target.value; });
+  tb.addEventListener("change", (e) => { const tr = e.target.closest("[data-i]"); const k = e.target.dataset.k; if (!tr || !k) return;
+    const x = rows[+tr.dataset.i]; x[k] = e.target.type === "checkbox" ? e.target.checked : k === "days" ? +e.target.value : e.target.value; if (k === "when") draw(); });
+  tb.addEventListener("click", (e) => { const b = e.target.closest("[data-rm]"); if (b) { rows.splice(+b.dataset.rm, 1); draw(); } });
+  $("#tltype", box).onchange = (e) => todoListSettings(box, e.target.value);
+  $("#tladd", box).onclick = () => { rows.push({ title: "", when: "open", days: 2, who: "acting", urgent: false, rule: null, paid: false }); draw(); const ins = tb.querySelectorAll('input[data-k="title"]'); const last = [...ins].find((x) => !x.value); if (last) last.focus(); };
+  $("#tlsave", box).onclick = async () => { try { await api("/api/settings/todo-lists", { method: "PUT", body: { matter_type: cur.type, steps: rows.filter((x) => x.title.trim()) } }); toast("List saved"); todoListSettings(box, cur.type); } catch (e) { toast(e.message, true); } };
+  const rs = $("#tlreset", box); if (rs) rs.onclick = async () => { await api("/api/settings/todo-lists?matter_type=" + encodeURIComponent(cur.type), { method: "DELETE" }); toast("Back to the standard list"); todoListSettings(box, cur.type); };
+  $("#bhcheck", box).onclick = async (e) => { e.target.disabled = true; try { const r2 = await api("/api/admin/bank-holidays/refresh", { method: "POST" }); toast(`Up to date: bank holidays known to the end of ${r2.known_until}`); todoListSettings(box, cur.type); } catch (er) { e.target.disabled = false; toast(er.message, true); } };
 }
 
 // ---------- Ask Vellum: ask a question or say a job; every change waits for an OK ----------

@@ -15,7 +15,7 @@ from . import db, crypto, bundles, ai, commands, ocr, backup, search, emails, mi
 from . import ask as askv
 from . import export as exporter
 from . import currency as currency_mod
-from . import mcpserver, xero, compliance, address, calwatch, meetbot, agents, review
+from . import mcpserver, xero, compliance, address, calwatch, meetbot, agents, review, workflows
 import urllib.parse
 
 app = FastAPI(title="Vellum", docs_url=None, redoc_url=None)
@@ -41,6 +41,7 @@ def _startup():
     askv.init()
     review.init()
     agents.init()
+    workflows.init()
     meetings.init()
     calwatch.init()
     if os.environ.get("CASEBOOK_NO_CALWATCH") != "1":
@@ -67,6 +68,7 @@ def _startup():
         backup.start_nightly()
     if os.environ.get("CASEBOOK_NO_LAWUPDATES") != "1":
         lawupdates.start_daily()
+    workflows.start_weekly()
     if os.environ.get("CASEBOOK_NO_MAILSYNC") != "1":
         mailsync.start(_file_email)
     if os.environ.get("CASEBOOK_NO_XERO") != "1":
@@ -609,6 +611,81 @@ def add_deadlines(mid: int, body: Hearing, u=Depends(user)):
         db.run("UPDATE matters SET next_date=?, next_date_note=? WHERE id=?", made[0]["due_date"], made[0]["title"], mid)
     db.audit(u["username"], "deadlines_added", mid, body.hearing_date)
     return made
+
+
+# ---------- deadline rules and the usual to-dos for each type of matter ----------
+
+class WorkOut(BaseModel):
+    rule: str
+    start: str
+    start2: str | None = None
+    n: int | None = None
+    cal: str | None = None
+    task_id: int | None = None
+
+
+@app.get("/api/deadline-rules")
+def deadline_rules(area: str = "", u=Depends(user)):
+    return {"rules": workflows.rules_for(area or None), "known_until": workflows.known_until()}
+
+
+@app.post("/api/deadlines/work-out")
+def deadline_work_out(body: WorkOut, u=Depends(user)):
+    try:
+        return workflows.work_out(body.rule, body.start, body.start2, body.n, body.cal)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/matters/{mid}/deadlines/add")
+def deadline_add(mid: int, body: WorkOut, u=Depends(user)):
+    matter_or_404(mid)
+    try:
+        res = workflows.work_out(body.rule, body.start, body.start2, body.n, body.cal)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    tid = workflows.add_deadline(mid, res, u["name"], u["name"], body.task_id)
+    db.audit(u["username"], "deadline_worked_out", mid, f"{res['title']}: {res['due']}")
+    return {**res, "task_id": tid}
+
+
+@app.post("/api/matters/{mid}/todos/standard")
+def standard_todos(mid: int, u=Depends(user)):
+    matter_or_404(mid)
+    n = workflows.catch_up(mid)
+    db.audit(u["username"], "standard_todos_added", mid, str(n))
+    return {"added": n}
+
+
+@app.get("/api/settings/todo-lists")
+def todo_lists(u=Depends(admin)):
+    return workflows.settings_view()
+
+
+@app.put("/api/settings/todo-lists")
+def todo_lists_save(body: dict, u=Depends(admin)):
+    t = body.get("matter_type") or ""
+    if t not in {x for a in practice.MATTER_TYPES.values() for x, _ in a["types"]}:
+        raise HTTPException(400, "Unknown matter type")
+    workflows.save_steps(t, body.get("steps") or [])
+    db.audit(u["username"], "todo_list_changed", None, t)
+    return {"ok": True, "steps": workflows.steps(t)}
+
+
+@app.delete("/api/settings/todo-lists")
+def todo_lists_reset(matter_type: str, u=Depends(admin)):
+    workflows.reset_steps(matter_type)
+    db.audit(u["username"], "todo_list_reset", None, matter_type)
+    return {"ok": True, "steps": workflows.steps(matter_type)}
+
+
+@app.post("/api/admin/bank-holidays/refresh")
+def bank_holidays_refresh(u=Depends(admin)):
+    try:
+        n = workflows.refresh()
+    except Exception as e:
+        raise HTTPException(502, f"Couldn't reach gov.uk: {e}")
+    return {"known": n, "known_until": workflows.known_until()}
 
 
 # ---------- time & invoices ----------
@@ -1328,7 +1405,8 @@ def create_matter(body: MatterIn, u=Depends(user)):
                "Conflict check", f"Names checked: {', '.join(names)}.\n" + (
                    "No matches found in Vellum." if not hits else "Matches found and reviewed before opening:\n" +
                    "\n".join("- " + h["detail"] for h in hits)), u["name"])
-    return {"id": mid, "ref": ref}
+    added = workflows.on_open(mid)
+    return {"id": mid, "ref": ref, "todos_added": added}
 
 
 @app.get("/api/matters/{mid}")
@@ -3077,10 +3155,10 @@ def matter_stage(mid: int, body: dict, u=Depends(user)):
     stage = (body.get("stage") or "").strip()
     if stage not in clientcare.stage_names(m):
         raise HTTPException(400, "Pick one of this matter's stages")
-    clientcare.set_stage(mid, stage, u["name"])
+    added = clientcare.set_stage(mid, stage, u["name"])
     db.audit(u["username"], "stage_changed", mid, stage)
     m = matter_or_404(mid)
-    return {"ok": True, "draft": clientcare.draft_update(m, _client_of(m), stage)}
+    return {"ok": True, "todos_added": added, "draft": clientcare.draft_update(m, _client_of(m), stage)}
 
 
 @app.get("/api/matters/{mid}/client-update")
